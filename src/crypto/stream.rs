@@ -229,8 +229,8 @@ impl Opener {
 pub fn seal(key: &Key, mode: Mode, data: &[u8]) -> Vec<u8> {
     Sealer::new(key, mode)
         .frames(Bytes::copy_from_slice(data))
-        .flatten()
-        .collect()
+        .collect::<Vec<_>>()
+        .concat()
 }
 
 /// Reads a short message made by [`seal`].

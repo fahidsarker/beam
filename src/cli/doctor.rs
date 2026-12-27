@@ -6,17 +6,17 @@ use std::sync::Arc;
 use anyhow::{Result, bail};
 use serde::Serialize;
 
-use super::background::{check_port, clock_warning};
+use super::background::{SET_CLOCK, check_port, clock_warning};
 use super::config::is_same;
 use super::print_json;
 use crate::client::Client;
 use crate::config::{Config, Home};
 use crate::control::{self, Ask, Checked, ClipboardChecked, Connection, Contacted, Status};
 use crate::db::Peer;
-use crate::health::Access;
-use crate::health::macos::firewall_problem;
+use crate::health::{Access, Firewall, firewall};
 use crate::net::is_url;
 use crate::node::Node;
+use crate::words;
 
 #[derive(Debug, Serialize)]
 struct Finding {
@@ -49,7 +49,7 @@ impl Finding {
 
 pub async fn run(home: &Home, json: bool) -> Result<()> {
     if !json {
-        println!("Checking. macOS may ask you to allow something.\n");
+        println!("{}\n", words::CHECKING);
     }
     let findings = examine(home).await?;
     if json {
@@ -117,14 +117,11 @@ async fn examine(home: &Home) -> Result<Vec<Finding>> {
             ),
         }
     });
-    findings.push(match firewall_problem(&std::env::current_exe()?) {
-        None => Finding::good("Firewall", "doesn't block beam"),
-        Some(problem) => Finding::bad(
-            "Firewall",
-            problem,
-            "Open System Settings > Network > Firewall > Options, turn off \"Block all incoming \
-             connections\", and allow incoming connections for beam.",
-        ),
+    let port = running.as_ref().map_or(config.port, |running| running.port);
+    findings.push(match firewall(&std::env::current_exe()?, port) {
+        Firewall::Open => Finding::good("Firewall", "doesn't block beam"),
+        Firewall::On(note) => Finding::good("Firewall", note),
+        Firewall::Blocks { problem, fix } => Finding::bad("Firewall", problem, fix),
     });
     if running.is_some() {
         let checked: Checked = ask(home, &Ask::Check).await?;
@@ -144,8 +141,7 @@ async fn examine(home: &Home) -> Result<Vec<Finding>> {
     }
     for peer in &peers {
         if let Some(warning) = clock_warning(peer) {
-            let fix = "Turn on \"Set time and date automatically\" in System Settings on both.";
-            findings.push(Finding::bad("Clock", warning, fix));
+            findings.push(Finding::bad("Clock", warning, format!("{SET_CLOCK}.")));
         }
     }
     Ok(findings)
@@ -202,25 +198,16 @@ fn approved_folder((folder, access): (PathBuf, Access)) -> Finding {
         Access::Denied => Finding::bad(
             &check,
             "beam may not save files there",
-            "Open System Settings > Privacy & Security > Files & Folders, and allow the folder for \
-             beam, or choose another folder.",
+            format!("{}, or choose another folder.", words::ALLOW_FOLDER),
         ),
-        Access::Waiting => Finding::bad(
-            &check,
-            "macOS is asking whether beam may save files there",
-            "Click Allow in the window that macOS shows, then run `beam doctor` again.",
-        ),
+        Access::Waiting => Finding::bad(&check, words::FOLDER_WAITING, words::ANSWER_FOLDER),
     }
 }
 
 fn permissions(checked: ClipboardChecked) -> Vec<Finding> {
     let mut findings = vec![match checked.problem {
         None => Finding::good("Clipboard", "can be read"),
-        Some(problem) => Finding::bad(
-            "Clipboard",
-            problem,
-            "Open System Settings > Privacy & Security > Paste from Other Apps, and allow beam.",
-        ),
+        Some(problem) => Finding::bad("Clipboard", problem, words::ALLOW_CLIPBOARD),
     }];
     for (folder, access) in checked.folders {
         let check = format!("Files in {}", folder.display());
@@ -230,14 +217,12 @@ fn permissions(checked: ClipboardChecked) -> Vec<Finding> {
             Access::Denied | Access::Missing => Finding::bad(
                 &check,
                 "can't be read, so files copied there are not synced",
-                "Open System Settings > Privacy & Security > Files & Folders, and allow the folder \
-                 for beam. You can still send files by hand with `beam send`.",
+                format!(
+                    "{}. You can still send files by hand with `beam send`.",
+                    words::ALLOW_FOLDER
+                ),
             ),
-            Access::Waiting => Finding::bad(
-                &check,
-                "macOS is asking whether beam may read them",
-                "Click Allow in the window that macOS shows, then run `beam doctor` again.",
-            ),
+            Access::Waiting => Finding::bad(&check, words::FOLDER_WAITING, words::ANSWER_FOLDER),
         });
     }
     findings
@@ -248,10 +233,9 @@ fn connection(contacted: Contacted) -> Finding {
     let Some(problem) = contacted.problem else {
         return Finding::good(&check, "works");
     };
-    // What macOS answers when a program may not use the local network.
+    // Also what macOS answers when a program may not use the local network.
     let fix = if problem.contains("No route to host") {
-        "Open System Settings > Privacy & Security > Local Network, and allow beam. Also check \
-         that the other device is awake and on the same network."
+        words::NO_ROUTE
     } else if problem.contains("isn't paired") {
         "Pair the two devices again with: beam pair"
     } else {
@@ -301,11 +285,11 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_local_network_permission_is_recognized() {
+    fn a_network_that_does_not_let_beam_through_is_recognized() {
         let finding = connection(Contacted {
             name: "b".into(),
             problem: Some("can't reach it (10.0.0.2:7568: No route to host (os error 65))".into()),
         });
-        assert!(finding.fix.unwrap().contains("Local Network"));
+        assert_eq!(finding.fix.unwrap(), words::NO_ROUTE);
     }
 }

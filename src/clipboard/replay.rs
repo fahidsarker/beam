@@ -15,6 +15,8 @@ use crate::protocol::Offer;
 /// replaces it.
 const UNSAVED_PAUSE: Duration = Duration::from_secs(120);
 const AFTER_ERROR: Duration = Duration::from_secs(10);
+/// How often to look for a clipboard while there is none.
+const CHECK_AGAIN: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 5000 });
 
 pub struct Replay {
     node: Arc<Node>,
@@ -40,6 +42,11 @@ impl Replay {
     /// Looks for waiting items again.
     pub fn wake(&self) {
         self.board.news.notify_one();
+    }
+
+    /// Why nothing can be put on the clipboard right now, if so. May block.
+    pub fn unavailable(&self) -> Option<&'static str> {
+        self.board.unavailable()
     }
 
     pub async fn run(self: Arc<Self>) -> Result<()> {
@@ -83,6 +90,9 @@ impl Replay {
                 None => return Ok(Next::Idle),
             },
         };
+        if self.unavailable().is_some() {
+            return Ok(Next::Wait(Instant::now() + CHECK_AGAIN));
+        }
         let mut from = not_before;
         // A newer item replaces the user's copy at once, like any copy does. An older one is only
         // passing through, so it waits until the user is done with theirs.

@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy, split};
 use tokio::net::{TcpListener, TcpStream};
 
+use super::requests::plain_http;
+
 pub fn contains(traffic: &[u8], text: &str) -> bool {
     traffic
         .windows(text.len())
@@ -97,7 +99,7 @@ pub async fn limit_uploads(target: String, limit: u64) -> String {
     use axum::response::{IntoResponse, Response};
     use futures_util::StreamExt;
 
-    let http = reqwest::Client::new();
+    let http = plain_http();
     let forward = move |request: Request| async move {
         let (parts, body) = request.into_parts();
         let mut data = Vec::new();

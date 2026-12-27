@@ -13,6 +13,7 @@ devices you choose. If you like, beam also syncs the clipboard and keeps a histo
 - [Reach a device over the internet](#reach-a-device-over-the-internet)
 - [Sync the clipboard](#sync-the-clipboard)
 - [Keep a history](#keep-a-history)
+- [Linux](#linux)
 - [Commands](#commands)
 - [Settings](#settings)
 - [Security](#security)
@@ -21,7 +22,8 @@ devices you choose. If you like, beam also syncs the clipboard and keeps a histo
 
 ## Install
 
-beam needs macOS and, to build it, [Rust](https://rustup.rs) 1.90 or newer.
+beam runs on macOS and Linux. To build it, you need [Rust](https://rustup.rs) 1.90 or newer, and on
+Linux also a C compiler, like the package `build-essential` or `gcc`.
 
 ```sh
 cargo install --path . --locked
@@ -29,13 +31,14 @@ cargo install --path . --locked
 
 This puts `beam` in `~/.cargo/bin`. Install it on every device you want to use.
 
-To complete commands with the Tab key, add this to `~/.zshrc`, after `compinit`:
+To complete commands with the Tab key, add this to `~/.zshrc`, after `compinit`, or to
+`~/.bashrc` with `bash` instead of `zsh`:
 
 ```sh
 source <(beam completions zsh)
 ```
 
-`bash`, `fish`, `elvish` and `powershell` work too.
+`fish`, `elvish` and `powershell` work too.
 
 ## Set up
 
@@ -85,8 +88,11 @@ becomes `dir (2)`.
 If the other device can't be reached or doesn't accept the transfer, `beam send` says so and stops.
 Nothing is sent later. A transfer that breaks off leaves nothing behind and has to be started again.
 
-Received files are marked as downloaded, so macOS checks programs before it opens them for the first
-time. Extra attributes, like Finder tags, are not sent.
+On a Mac, received files are marked as downloaded, so macOS checks programs before it opens them for
+the first time. Extra attributes, like Finder tags, are not sent.
+
+A file whose name doesn't work on the receiving device stops the transfer, and the error names it.
+That can happen with names that only differ in upper and lower case, which most Macs can't tell apart.
 
 ## Always receive from a device
 
@@ -108,7 +114,7 @@ beam receive --stop-from laptop        # ends it
 - If you also have a `beam receive` open, it gets the items first.
 - If the folder is gone, for example because its disk is unplugged, transfers are declined. beam
   doesn't create it again.
-- For folders like Desktop and Documents, macOS asks once whether beam may use them.
+- On a Mac, folders like Desktop and Documents need your permission. macOS asks once.
 
 ## Reach a device over the internet
 
@@ -180,8 +186,8 @@ beam clipboard on
 If a device can't be reached, beam tries again for about 2 minutes and then drops the copy. With the
 history on, the device gets what it missed when it is back, for up to 7 days.
 
-The first time you copy files from a folder like Desktop, macOS asks whether beam may read it.
-Allow it, then copy the files again.
+The first time you copy files from a folder like Desktop on a Mac, macOS asks whether beam may read
+it. Allow it, then copy the files again.
 
 ## Keep a history
 
@@ -207,12 +213,46 @@ are. When it is full, the oldest items go first.
 
 While the history is off, beam keeps no record of what was sent and received.
 
+## Linux
+
+Sending, receiving and the history work the same everywhere, also on servers without a screen.
+
+**In the background.** `beam start` sets up a systemd service for your user, `beam.service`, which
+starts when you log in and stops when you log out. On a server, let it run all the time:
+
+```sh
+loginctl enable-linger
+```
+
+Without systemd, like in a container, `beam start` works too, but you have to run it again after a
+restart.
+
+**The clipboard** needs a desktop session:
+
+| Desktop | |
+|---|---|
+| X11, any desktop | Works |
+| Wayland with KDE Plasma, Sway, Hyprland and others that have the "data control" protocol | Works |
+| Wayland with GNOME | GNOME doesn't let background programs use the clipboard. beam goes through XWayland instead, which can miss copies. `beam doctor` says if that is the case |
+
+- Text, HTML, RTF, PNG images and copied files are synced. Text that is only selected with the mouse
+  is not.
+- Items that a password manager marks as private, like KeePassXC does, are left alone.
+- On Linux, the clipboard belongs to the program that filled it. What beam put there is gone when
+  beam stops.
+- beam finds the desktop by itself, also if you log in after beam started. That works if your desktop
+  tells systemd about itself, as most do. If not, add this to what your desktop runs at login:
+
+  ```sh
+  systemctl --user import-environment DISPLAY XAUTHORITY WAYLAND_DISPLAY
+  ```
+
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `setup` | Sets up this device step by step |
-| `start`, `stop`, `restart` | Controls the background program. `start` also starts it at every login, `stop` turns that off |
+| `start`, `stop`, `restart` | Controls the background program. `start` also starts it at every login, `stop` turns that off. See also [Linux](#linux) |
 | `status` | Shows whether beam is running, what is turned on, and its peers |
 | `logs`, `logs --follow` | Shows what beam has been doing. File names and content are never logged |
 | `doctor` | Finds problems and says how to fix them |
@@ -304,16 +344,26 @@ beam --home ~/.config/beam-2 status
 Start with `beam doctor`. It checks the settings, permissions, the firewall, the port, the folders
 you receive into and the connection to every peer.
 
-**"No route to host", but the other device is online.** macOS doesn't let beam use the local
-network. Allow it in System Settings > Privacy & Security > Local Network. macOS may ask again after
-you update beam.
+**"No route to host", but the other device is online.** On a Mac, macOS doesn't let beam use the
+local network. Allow it in System Settings > Privacy & Security > Local Network. macOS may ask again
+after you update beam. If the other device runs Linux, its firewall can be the reason too.
+
+**Other devices can't reach a Linux device.** A firewall is probably on. Open beam's port:
+
+```sh
+sudo ufw allow 7568/tcp                # Ubuntu, Debian
+sudo firewall-cmd --permanent --add-port=7568/tcp && sudo firewall-cmd --reload    # Fedora
+```
+
+**"There is no clipboard" on Linux.** beam found no desktop session, or one that doesn't let
+background programs use the clipboard. See [Linux](#linux).
 
 **Copies don't arrive.** Check with `beam status` that beam is running and clipboard sync is on, on
 both devices. To see the reason for each item, run `beam history on`, copy something again and run
 `beam history --status waiting`.
 
-**Copied files don't arrive, but text does.** macOS doesn't let beam read that folder. Allow it in
-System Settings > Privacy & Security > Files & Folders, or send the files with `beam send`.
+**Copied files don't arrive, but text does.** On a Mac, macOS doesn't let beam read that folder. Allow
+it in System Settings > Privacy & Security > Files & Folders, or send the files with `beam send`.
 
 **A URL doesn't work.** `beam doctor` tries each one and explains the answer. Usually beam isn't
 running behind the tunnel, the proxy limits uploads to less than 33MB, or a login page is in front.
@@ -321,8 +371,8 @@ running behind the tunnel, the proxy limits uploads to less than 33MB, or a logi
 **The port is in use.** Choose another one with `beam start --port 7569`, or with
 `beam restart --port 7569` if beam is running.
 
-**Items arrive in the wrong order.** The clocks of the two devices differ. Turn on "Set time and date
-automatically" on both.
+**Items arrive in the wrong order.** The clocks of the two devices differ. Let both set their date and
+time automatically.
 
 **"It isn't paired with this device."** One of the devices was removed or has a new key. Run
 `beam pair` again.

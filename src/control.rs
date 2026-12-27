@@ -43,6 +43,8 @@ pub enum Ask {
     Receive(Options),
     /// Finds out what the system lets the background program do.
     Check,
+    /// Finds out why there is no clipboard, if so.
+    Clipboard,
     /// Says that clipboard sync was turned on or off.
     Switched,
     /// Finds out whether the background program can save something in this folder.
@@ -275,11 +277,18 @@ async fn answer(mut connection: Connection, parts: &Parts) -> Result<()> {
             connection.send(&contacted).await
         }
         Ask::Receive(options) => {
+            let no_clipboard = match options.clipboard {
+                true => no_clipboard(&parts.board).await?,
+                false => None,
+            };
             let from = match &options.from {
                 Some(name) => node.db.peer_named(name).map(|peer| Some(peer.id)),
                 None => Ok(None),
             };
             let session = from.and_then(|from| {
+                if let Some(reason) = no_clipboard {
+                    bail!(reason);
+                }
                 let session = parts.inbox.open(options, from);
                 session.context("another `beam receive` is already running on this device")
             });
@@ -301,6 +310,10 @@ async fn answer(mut connection: Connection, parts: &Parts) -> Result<()> {
                 }
             }
         }
+        Ask::Clipboard => {
+            let reason = no_clipboard(&parts.board).await?;
+            connection.send(&reason).await
+        }
         Ask::Check => connection.send(&check(parts).await?).await,
         Ask::Switched => {
             let (node, board) = (node.clone(), parts.board.clone());
@@ -319,7 +332,13 @@ async fn answer(mut connection: Connection, parts: &Parts) -> Result<()> {
         }
         Ask::Pick { id } => {
             let (node, board) = (node.clone(), parts.board.clone());
-            let copy = move || history::copy_again(&node, &board, &id);
+            let copy = move || {
+                // Before anything is changed in the history.
+                if let Some(reason) = board.unavailable() {
+                    bail!("there is no clipboard: {reason}");
+                }
+                history::copy_again(&node, &board, &id)
+            };
             let copied = tokio::task::spawn_blocking(copy).await?;
             if copied.is_ok() {
                 parts.delivery.tell_all(Event::Copied);
@@ -330,11 +349,18 @@ async fn answer(mut connection: Connection, parts: &Parts) -> Result<()> {
     }
 }
 
+async fn no_clipboard(board: &Arc<Board>) -> Result<Option<String>> {
+    let board = board.clone();
+    let reason = tokio::task::spawn_blocking(move || board.unavailable()).await?;
+    Ok(reason.map(|reason| format!("there is no clipboard: {reason}")))
+}
+
 async fn check(parts: &Parts) -> Result<Checked> {
     let (node, health) = (&parts.node, &parts.health);
     let clipboard = if node.db.switches()?.clipboard {
         let board = parts.board.clone();
-        let problem = tokio::task::spawn_blocking(move || board.problem()).await?;
+        let find = move || board.unavailable().or_else(|| board.problem());
+        let problem = tokio::task::spawn_blocking(find).await?;
         Some(ClipboardChecked {
             problem: problem.map(str::to_owned),
             folders: health.folder_access().await,

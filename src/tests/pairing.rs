@@ -78,7 +78,7 @@ async fn an_expired_code_fails() {
     let server = Arc::new(Server::new(
         node.clone(),
         Arc::new(Health::new(node.clone(), Box::new(b.machine.clone()))),
-        Arc::new(Delivery::new(node.clone(), Arc::new(b.client()))),
+        Arc::new(Delivery::new(node.clone(), b.client().clone())),
         Arc::new(Replay::new(node.clone(), Arc::new(board))),
         Arc::default(),
     ));

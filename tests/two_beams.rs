@@ -14,11 +14,22 @@ struct Beam {
     /// Its settings, if they are outside of its folder.
     config: Option<PathBuf>,
     port: u16,
+    /// Variables that are different for its programs.
+    environment: Vec<(&'static str, String)>,
     running: Option<Child>,
 }
 
 impl Beam {
     fn new(folder: &Path, name: &str, config: Option<PathBuf>) -> Self {
+        Self::with(folder, name, config, Vec::new())
+    }
+
+    fn with(
+        folder: &Path,
+        name: &str,
+        config: Option<PathBuf>,
+        environment: Vec<(&'static str, String)>,
+    ) -> Self {
         // Free right now, and never the usual one.
         let port = loop {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -31,6 +42,7 @@ impl Beam {
             home: folder.join(name),
             config,
             port,
+            environment,
             running: None,
         };
         for (setting, value) in [
@@ -47,6 +59,7 @@ impl Beam {
     fn command(&self, arguments: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_beam"));
         command.env_remove("BEAM_HOME").env_remove("BEAM_CONFIG");
+        command.envs(self.environment.iter().cloned());
         command.arg("--home").arg(&self.home);
         if let Some(config) = &self.config {
             command.arg("--config").arg(config);
@@ -236,4 +249,176 @@ fn forgetting_the_settings_file_of_a_running_beam_is_explained() {
         (&"Settings".into(), &false.into())
     );
     assert!(settings["fix"].as_str().unwrap().contains(&hint));
+}
+
+/// On Linux, desktops can run without a screen, and the background program doesn't need systemd.
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    /// Variables that keep beam away from the desktop and the systemd of whoever runs the tests.
+    fn nothing(folder: &Path) -> Vec<(&'static str, String)> {
+        let folder = folder.display().to_string();
+        vec![
+            ("DISPLAY", String::new()),
+            ("WAYLAND_DISPLAY", String::new()),
+            ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/no/such/bus".into()),
+            ("XDG_RUNTIME_DIR", folder.clone()),
+            ("XDG_CONFIG_HOME", folder),
+        ]
+    }
+
+    /// Stops a beam that runs on its own, also if the test fails.
+    struct Started(Beam);
+
+    impl Drop for Started {
+        fn drop(&mut self) {
+            let _ = self.0.command(&["stop"]).output();
+        }
+    }
+
+    #[test]
+    fn beam_runs_without_systemd_and_without_a_desktop() {
+        let temp = tempfile::tempdir().unwrap();
+        let [a, mut b] = ["a", "b"].map(|name| {
+            let mut environment = nothing(temp.path());
+            // The option wins, also in the background program.
+            environment.push(("BEAM_CONFIG", "/no/such/folder/beam.toml".into()));
+            let config = temp.path().join(name).join("config.toml");
+            Started(Beam::with(temp.path(), name, Some(config), environment))
+        });
+        for beam in [&a.0, &b.0] {
+            let answer = beam.succeeds(&["start"]);
+            assert!(answer.contains("won't start when you log in"), "{answer}");
+            assert!(beam.succeeds(&["start"]).contains("already running"));
+            let log = fs::metadata(beam.home.join("beam.log")).unwrap();
+            assert_eq!(log.permissions().mode() & 0o777, 0o600);
+        }
+        let (a, b) = (&a.0, &mut b.0);
+        pair(a, b);
+
+        let reason = "no desktop session is running here";
+        for command in [
+            &["clipboard", "on"][..],
+            &["receive", "--clipboard"],
+            &["receive", "--clipboard", "--auto-approve-from=a"],
+            &["send", "a"],
+        ] {
+            assert!(b.fails(command).contains(reason), "{command:?}");
+        }
+        let inbox = temp.path().join("inbox");
+        b.succeeds(&["receive", inbox.to_str().unwrap(), "--auto-approve-from=a"]);
+        a.succeeds(&["send", "b", "--text", "hello"]);
+        assert_eq!(fs::read(inbox.join("text.txt")).unwrap(), b"hello");
+
+        let port = TcpListener::bind("127.0.0.1:0").unwrap();
+        let taken = port.local_addr().unwrap().port().to_string();
+        let error = b.fails(&["restart", "--port", &taken]);
+        assert!(error.contains("two_beams"), "names this test: {error}");
+        assert!(b.succeeds(&["status"]).contains("is running"));
+        drop(port);
+        b.succeeds(&["restart", "--port", &taken]);
+        let status: serde_json::Value =
+            serde_json::from_str(&b.succeeds(&["status", "--json"])).unwrap();
+        assert_eq!(status["running"]["port"].to_string(), taken);
+
+        // The other one is not affected.
+        assert!(b.succeeds(&["stop"]).contains("beam is stopped"));
+        assert!(b.succeeds(&["status"]).contains("isn't running"));
+        assert!(b.succeeds(&["stop"]).contains("isn't running"));
+        assert!(a.succeeds(&["status"]).contains("is running"));
+        a.succeeds(&["uninstall", "--yes"]);
+        assert!(!a.home.exists());
+    }
+
+    /// An X11 desktop of its own.
+    struct Screen {
+        display: String,
+        running: Child,
+    }
+
+    impl Screen {
+        fn start() -> Self {
+            let mut running = Command::new("Xvfb")
+                .args(["-displayfd", "1", "-nolisten", "tcp"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("this test needs Xvfb");
+            let mut number = String::new();
+            let mut output = BufReader::new(running.stdout.take().unwrap());
+            output.read_line(&mut number).unwrap();
+            let display = format!(":{}", number.trim());
+            Self { display, running }
+        }
+
+        fn xclip(&self, arguments: &[&str]) -> Command {
+            let mut command = Command::new("xclip");
+            command.args(["-selection", "clipboard"]).args(arguments);
+            command.env("DISPLAY", &self.display).stderr(Stdio::null());
+            command
+        }
+
+        fn copy(&self, text: &str) {
+            let mut command = self.xclip(&["-i"]);
+            let command = command.stdin(Stdio::piped()).stdout(Stdio::null());
+            let mut running = command.spawn().unwrap();
+            let mut input = running.stdin.take().unwrap();
+            input.write_all(text.as_bytes()).unwrap();
+            drop(input);
+            assert!(running.wait().unwrap().success());
+        }
+
+        fn paste(&self) -> String {
+            let output = self.xclip(&["-o"]).output().unwrap();
+            String::from_utf8(output.stdout).unwrap()
+        }
+    }
+
+    impl Drop for Screen {
+        fn drop(&mut self) {
+            let _ = self.running.kill();
+            let _ = self.running.wait();
+        }
+    }
+
+    fn until(what: &str, check: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !check() {
+            assert!(start.elapsed() < Duration::from_secs(10), "no {what}");
+            sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn a_copy_in_one_program_can_be_pasted_on_another_desktop() {
+        let temp = tempfile::tempdir().unwrap();
+        let screens = [Screen::start(), Screen::start()];
+        let [mut a, mut b] = [("a", &screens[0]), ("b", &screens[1])].map(|(name, screen)| {
+            let mut environment = nothing(temp.path());
+            environment[0].1 = screen.display.clone();
+            Beam::with(temp.path(), name, None, environment)
+        });
+        a.run();
+        b.run();
+        pair(&a, &b);
+        screens[0].copy("copied before");
+        for beam in [&a, &b] {
+            beam.succeeds(&["clipboard", "on"]);
+        }
+        for (beam, peer) in [(&a, "b"), (&b, "a")] {
+            until("answer from the peer", || {
+                let shown = beam.succeeds(&["clipboard"]);
+                shown.contains(&format!("With:       {peer}"))
+            });
+        }
+        for (from, to, text) in [(0, 1, "from a ü"), (1, 0, "from b"), (0, 1, "again")] {
+            screens[from].copy(text);
+            until("copy on the other desktop", || screens[to].paste() == text);
+        }
+        assert_eq!(screens[0].paste(), "again");
+    }
 }

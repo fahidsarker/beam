@@ -10,6 +10,11 @@ use crate::crypto::{Head, Nonce, Purpose};
 use crate::protocol::*;
 use crate::util::{now_ms, random};
 
+/// For requests without TLS. Doesn't read the certificates, which takes a while on Linux.
+pub fn plain_http() -> Client {
+    Client::builder().tls_certs_only([]).build().unwrap()
+}
+
 /// A request that can be changed after it was signed.
 pub struct Forged {
     method: Method,
@@ -76,7 +81,7 @@ impl Forged {
             mode: Mode::Encrypted,
             reply_mode: Mode::Encrypted,
         });
-        let response = Client::new()
+        let response = plain_http()
             .request(
                 self.method.clone(),
                 format!("http://{}{}", to.address(), self.path),
@@ -168,7 +173,7 @@ async fn unsigned_changed_and_unknown_requests_are_rejected() {
     request.path = CLIPS.into();
     assert_eq!(request.send(&a, &b).await, denied);
 
-    let response = Client::new()
+    let response = plain_http()
         .post(format!("http://{}{HELLO}", b.address()))
         .body(hello())
         .send()

@@ -1,5 +1,4 @@
 use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread::sleep;
@@ -10,6 +9,7 @@ use ring::digest;
 
 use super::Service;
 use crate::config::Home;
+use crate::util::ignore_missing;
 
 const LABEL: &str = "com.beam.agent";
 
@@ -61,7 +61,7 @@ impl LaunchAgent {
 }
 
 impl Service for LaunchAgent {
-    fn start(&self) -> Result<()> {
+    fn start(&self) -> Result<String> {
         self.unload()?;
         let path = self.plist.display();
         if let Some(folder) = self.plist.parent() {
@@ -70,17 +70,15 @@ impl Service for LaunchAgent {
         fs::write(&self.plist, plist(&self.label, &self.program, &self.home))
             .with_context(|| format!("can't write {path}"))?;
         launchctl(&["bootstrap", &Self::domain(), &path.to_string()])
-            .context("macOS did not start the background program")
+            .context("macOS did not start the background program")?;
+        Ok("beam is running, and will start when you log in.".into())
     }
 
     fn stop(&self) -> Result<bool> {
         let was_loaded = self.unload()?;
-        match fs::remove_file(&self.plist) {
-            Err(error) if error.kind() != ErrorKind::NotFound => {
-                Err(error).with_context(|| format!("can't remove {}", self.plist.display()))
-            }
-            _ => Ok(was_loaded),
-        }
+        ignore_missing(fs::remove_file(&self.plist))
+            .with_context(|| format!("can't remove {}", self.plist.display()))?;
+        Ok(was_loaded)
     }
 }
 

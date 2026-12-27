@@ -5,6 +5,7 @@ mod always_receiving;
 mod catching_up;
 mod memory;
 mod names;
+mod no_desktop;
 mod pairing;
 mod pieces;
 mod proxy;
@@ -16,7 +17,8 @@ mod urls;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -38,6 +40,28 @@ use crate::node::Node;
 use crate::service::Service;
 use crate::store::Store;
 
+/// Outside the range that the system picks from, so that no other test gets it.
+pub fn free_port() -> u16 {
+    static NEXT: AtomicU16 = AtomicU16::new(20_000);
+    loop {
+        let port = NEXT.fetch_add(1, Ordering::Relaxed);
+        if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+            close(listener);
+            return port;
+        }
+    }
+}
+
+/// Closes a port. A program that another test starts right now can have it too for a moment.
+pub fn close(listener: std::net::TcpListener) {
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    // Opening it again to find out would only make another one that can be copied.
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// Long enough for a change to be noticed and sent, when checking that nothing happens.
 const QUIET: Duration = Duration::from_millis(600);
 
@@ -46,6 +70,8 @@ pub struct TestDevice {
     machine: FakeMachine,
     daemon: Daemon,
     node: Arc<Node>,
+    /// Made once, because that takes a while on Linux, which reads all certificates.
+    client: OnceLock<Arc<Client>>,
     pub home: Home,
     _folder: TempDir,
 }
@@ -92,6 +118,7 @@ impl TestDevice {
         Self {
             daemon,
             node,
+            client: OnceLock::new(),
             clipboard,
             machine,
             home,
@@ -106,6 +133,7 @@ impl TestDevice {
             Config::set(&self.home, key, value).unwrap();
         }
         (self.daemon, self.node) = run(&self.home, &self.clipboard, &self.machine).await;
+        self.client = OnceLock::new();
     }
 
     pub async fn stop(&mut self) {
@@ -120,8 +148,9 @@ impl TestDevice {
         format!("127.0.0.1:{}", self.node().port)
     }
 
-    fn client(&self) -> Client {
-        Client::new(self.node().clone()).unwrap()
+    fn client(&self) -> &Arc<Client> {
+        self.client
+            .get_or_init(|| Arc::new(Client::new(self.node().clone()).unwrap()))
     }
 
     /// This device's record of a peer.
@@ -179,7 +208,7 @@ impl TestDevice {
 pub struct NoService;
 
 impl Service for NoService {
-    fn start(&self) -> Result<()> {
+    fn start(&self) -> Result<String> {
         bail!("not in tests")
     }
 

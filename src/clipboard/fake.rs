@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 
 use super::{Clipboard, Content, Found};
 use crate::protocol::Format;
@@ -19,6 +19,7 @@ struct Fake {
     concealed: bool,
     change_during_read: bool,
     reads: usize,
+    unavailable: bool,
     /// Everything beam wrote, oldest first.
     written: Vec<Content>,
 }
@@ -46,6 +47,11 @@ impl FakeClipboard {
 
     pub fn change_during_next_read(&self) {
         self.0.lock().unwrap().change_during_read = true;
+    }
+
+    /// Like a desktop session that ends or begins.
+    pub fn set_available(&self, available: bool) {
+        self.0.lock().unwrap().unavailable = !available;
     }
 
     pub fn content(&self) -> Option<Content> {
@@ -90,6 +96,10 @@ pub fn describe(content: &Content) -> String {
 }
 
 impl Clipboard for FakeClipboard {
+    fn unavailable(&self) -> Option<&'static str> {
+        self.0.lock().unwrap().unavailable.then_some("no desktop")
+    }
+
     fn problem(&self) -> Option<&'static str> {
         None
     }
@@ -117,6 +127,7 @@ impl Clipboard for FakeClipboard {
     }
 
     fn write(&self, content: &Content, tag: &str) -> Result<()> {
+        ensure!(self.unavailable().is_none(), "there is no clipboard");
         self.set(Some(content.clone()), Some(tag.to_owned()), false);
         self.0.lock().unwrap().written.push(content.clone());
         Ok(())

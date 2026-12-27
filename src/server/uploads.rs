@@ -23,7 +23,7 @@ use crate::receiving::{Arrived, Incoming, Place, Transfer, Turn, stopped};
 use crate::store::{Added, Keep};
 
 /// How long the sender may take to start with the next piece.
-const QUIET: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
+const QUIET: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 60 });
 
 pub type SharedUpload = Arc<AsyncMutex<Upload>>;
 

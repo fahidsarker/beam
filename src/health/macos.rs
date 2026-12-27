@@ -1,17 +1,16 @@
-use std::ffi::{CString, OsStr};
-use std::io;
+use std::ffi::OsStr;
 use std::mem::MaybeUninit;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result};
 
-use super::{Battery, Machine};
+use super::{Battery, Firewall, Machine};
+use crate::util::{c_path, check};
 
-pub struct Mac;
+pub struct ThisMachine;
 
-impl Machine for Mac {
+impl Machine for ThisMachine {
     fn battery(&self) -> Option<Battery> {
         let output = Command::new("/usr/bin/pmset")
             .args(["-g", "batt"])
@@ -21,13 +20,12 @@ impl Machine for Mac {
     }
 
     fn free_space(&self, folder: &Path) -> Result<u64> {
-        let path = CString::new(folder.as_os_str().as_bytes())?;
+        let path = c_path(folder)?;
         let mut found = MaybeUninit::<libc::statfs>::uninit();
         // SAFETY: the path ends in a zero byte, and `found` is only read after a success.
         let found = unsafe {
-            if libc::statfs(path.as_ptr(), found.as_mut_ptr()) != 0 {
-                return Err(io::Error::last_os_error()).context("can't read the free space");
-            }
+            check(libc::statfs(path.as_ptr(), found.as_mut_ptr()))
+                .context("can't read the free space")?;
             found.assume_init()
         };
         Ok(found.f_bavail * u64::from(found.f_bsize))
@@ -41,8 +39,8 @@ impl Machine for Mac {
     }
 }
 
-/// How the firewall keeps other devices from reaching this program, if it does.
-pub fn firewall_problem(program: &Path) -> Option<&'static str> {
+/// Whether the firewall keeps other devices from reaching this program.
+pub fn firewall(program: &Path, _: u16) -> Firewall {
     let ask = |arguments: &[&OsStr]| {
         let output = Command::new("/usr/libexec/ApplicationFirewall/socketfilterfw")
             .args(arguments)
@@ -53,7 +51,11 @@ pub fn firewall_problem(program: &Path) -> Option<&'static str> {
     };
     let state = ask(&["--getglobalstate".as_ref()]);
     let program = ask(&["--getappblocked".as_ref(), program.as_os_str()]);
-    parse_firewall(&state, &program)
+    parse_firewall(&state, &program).map_or(Firewall::Open, |problem| Firewall::Blocks {
+        problem,
+        fix: "Open System Settings > Network > Firewall > Options, turn off \"Block all incoming \
+              connections\", and allow incoming connections for beam.",
+    })
 }
 
 fn parse_firewall(state: &str, program: &str) -> Option<&'static str> {
@@ -64,6 +66,18 @@ fn parse_firewall(state: &str, program: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// The name and process ID of the program listening on a port, if macOS tells us.
+pub fn port_owner(port: u16) -> Option<String> {
+    let output = Command::new("/usr/sbin/lsof")
+        .args(["-nP", "-sTCP:LISTEN", "-Fpc"])
+        .arg(format!("-iTCP:{port}"))
+        .output()
+        .ok()?;
+    let output = String::from_utf8(output.stdout).ok()?;
+    let field = |name| output.lines().find_map(|line| line.strip_prefix(name));
+    Some(format!("{} (process {})", field('c')?, field('p')?))
 }
 
 /// Reads a line like `-InternalBattery-0 (id=123) 63%; discharging; 4:11 remaining`.
@@ -119,7 +133,11 @@ mod tests {
 
     #[test]
     fn free_space_is_found() {
-        assert!(Mac.free_space(Path::new("/")).unwrap() > 0);
-        assert!(Mac.free_space(Path::new("/no/such/folder")).is_err());
+        assert!(ThisMachine.free_space(Path::new("/")).unwrap() > 0);
+        assert!(
+            ThisMachine
+                .free_space(Path::new("/no/such/folder"))
+                .is_err()
+        );
     }
 }

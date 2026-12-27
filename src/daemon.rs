@@ -15,25 +15,25 @@ use tokio::time::timeout;
 use crate::cleanup;
 use crate::client::Client;
 use crate::clipboard::replay::Replay;
-use crate::clipboard::{Board, Clipboard, Content, Copied};
+use crate::clipboard::{Board, Clipboard, Content, Copied, SystemClipboard};
 use crate::config::Home;
 use crate::content::files::{self, Snapshot};
 use crate::control;
 use crate::delivery::{Delivery, Event};
-use crate::health::{Health, Machine};
+use crate::health::{Health, Machine, ThisMachine};
 use crate::node::Node;
 use crate::presence;
 use crate::protocol::Offer;
 use crate::receiving::Inbox;
 use crate::server::Server;
 use crate::store::Keep;
-use crate::util;
+use crate::{util, words};
 
 /// The log is emptied at startup once it is larger than this.
 const MAX_LOG: u64 = 5_000_000;
 
 /// How long copied files may take to be read. It takes forever if macOS asks for permission and
-/// nobody answers, and later copies have to wait.
+/// nobody answers, or if a network share is gone, and later copies have to wait.
 const FILE_ACCESS: Duration = Duration::from_secs(30);
 
 /// A running background program. Dropping it stops everything.
@@ -92,7 +92,10 @@ impl Daemon {
         tasks.spawn(presence::announce(delivery));
         tasks.spawn(cleanup::daily(node.clone()));
         tasks.spawn(cleanup::give_up(node.clone()));
-        board.turn(node.db.switches()?.clipboard);
+        let is_on = node.db.switches()?.clipboard;
+        // Looking at the clipboard can take a while.
+        let turned = board.clone();
+        spawn_blocking(move || turned.turn(is_on)).await?;
         board.watch(Duration::from_millis(node.config.poll_interval_ms));
         Ok(Self { tasks })
     }
@@ -186,11 +189,9 @@ async fn in_time(
     }
     let names: Vec<_> = paths.iter().filter_map(|path| path.file_name()).collect();
     let names: Vec<_> = names.into_iter().map(OsStr::to_owned).collect();
-    let reason = "it took too long to read. If macOS asks whether beam may read it, allow it, \
-                  then copy it again. See: beam doctor";
     Ok(Snapshot {
         kept: None,
-        left_out: vec![(files::named(&names, 0), reason.into())],
+        left_out: vec![(files::named(&names, 0), words::SLOW_FILE.into())],
     })
 }
 
@@ -216,9 +217,9 @@ pub async fn run(home: &Home) -> Result<()> {
     let listener = TcpListener::bind(place)
         .await
         .with_context(|| format!("can't listen on port {}", node.config.port))?;
-    let clipboard = Box::new(crate::clipboard::macos::MacClipboard::default());
+    let clipboard = Box::new(SystemClipboard::default());
     let mut terminate = signal(SignalKind::terminate())?;
-    let machine = Box::new(crate::health::macos::Mac);
+    let machine = Box::new(ThisMachine);
     let mut daemon = Daemon::start(home, node, listener, clipboard, machine).await?;
     tracing::info!("beam {} is running", env!("CARGO_PKG_VERSION"));
     tokio::select! {
@@ -255,7 +256,7 @@ mod tests {
         assert!(given_up.kept.is_none());
         let (part, reason) = &given_up.left_out[0];
         assert_eq!(part.name.as_deref(), Some("report.pdf"));
-        assert!(reason.contains("beam doctor"));
+        assert_eq!(reason, words::SLOW_FILE);
 
         // The user allows it later. The copy is not needed any more.
         answer.send(()).unwrap();

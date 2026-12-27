@@ -18,7 +18,7 @@ use anyhow::{Context, Result, ensure};
 use tar::{Builder, EntryType, Header};
 
 use super::files::numbered;
-use super::macos::quarantine;
+use super::system::quarantine;
 use crate::crypto::stream::CHUNK;
 use crate::protocol::{Format, Part};
 
@@ -63,7 +63,7 @@ impl Archive {
             left_out: Vec::new(),
             starts: Vec::new(),
         };
-        // Without telling upper and lower case apart, because the other Mac may not.
+        // Without telling upper and lower case apart, because the other device may not.
         let mut taken = HashSet::new();
         for path in paths {
             let cant_read = || format!("can't read {}", path.display());
@@ -321,15 +321,24 @@ impl fmt::Display for Problem {
 impl std::error::Error for Problem {}
 
 impl Problem {
-    fn saving(error: io::Error) -> Self {
+    fn saving(error: io::Error, name: &Path) -> Self {
+        let name = name.display();
         match error.kind() {
-            // The folder was empty, so the stream has the name twice.
-            ErrorKind::AlreadyExists => Self::Invalid("it has two files with the same name".into()),
-            ErrorKind::InvalidInput | ErrorKind::InvalidFilename => {
-                Self::Invalid("it has a file name that can't be used".into())
-            }
+            // The folder was empty, so the stream has the name twice, at least to this disk.
+            ErrorKind::AlreadyExists => Self::Invalid(format!(
+                "it has two files with the same name, as far as this device can tell: {name}"
+            )),
+            ErrorKind::InvalidInput | ErrorKind::InvalidFilename => Self::unusable(&name),
+            // How macOS refuses names that are not valid text.
+            _ if error.raw_os_error() == Some(libc::EILSEQ) => Self::unusable(&name),
             _ => Self::Local(error),
         }
+    }
+
+    fn unusable(name: &impl fmt::Display) -> Self {
+        Self::Invalid(format!(
+            "it has a file name that this device can't use: {name}"
+        ))
     }
 }
 
@@ -412,7 +421,7 @@ pub fn unpack(stream: impl Read, into: &Path, announced: &Part) -> Result<Unpack
         match entry.header().entry_type() {
             EntryType::Directory => {
                 let created = DirBuilder::new().mode(0o700).create(&path);
-                created.map_err(Problem::saving)?;
+                created.map_err(|error| Problem::saving(error, &name))?;
                 folders.insert(name.clone());
                 unpacked.folders.push(Folder {
                     name,
@@ -424,7 +433,7 @@ pub fn unpack(stream: impl Read, into: &Path, announced: &Part) -> Result<Unpack
                 let target = entry.link_name().map_err(damaged)?;
                 match target {
                     Some(target) if stays_inside(&name, &target) => {
-                        symlink(target, &path).map_err(Problem::saving)?;
+                        symlink(target, &path).map_err(|error| Problem::saving(error, &name))?;
                     }
                     _ => return invalid("it has a link that leaves its folder"),
                 }
@@ -443,7 +452,7 @@ pub fn unpack(stream: impl Read, into: &Path, announced: &Part) -> Result<Unpack
                     file.set_permissions(Permissions::from_mode(mode))?;
                     Ok(copied)
                 };
-                if save().map_err(Problem::saving)? != expected {
+                if save().map_err(|error| Problem::saving(error, &name))? != expected {
                     return invalid("it was cut off");
                 }
             }
@@ -585,6 +594,7 @@ mod tests {
         lock(&result.join("Contents/Versions/A"), 0o700);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn received_files_are_quarantined() {
         let temp = tempfile::tempdir().unwrap();
@@ -680,6 +690,59 @@ mod tests {
         }) {
             assert!(refused(&twice, &part).contains("same name"));
         }
+    }
+
+    #[test]
+    fn a_name_that_does_not_work_here_is_named_and_nothing_is_overwritten() {
+        use EntryType::{Directory, Regular};
+        let (stream, part) = forged(&[
+            ("dir", Directory, ""),
+            ("dir/Read", Regular, "1"),
+            ("dir/read", Regular, "2"),
+        ]);
+        let (target, result) = try_unpack(&stream, &part);
+        let [first, second] = ["dir/Read", "dir/read"].map(|name| target.path().join(name));
+        assert_eq!(fs::read(first).unwrap(), b"1");
+        match result {
+            Ok(_) => assert_eq!(fs::read(second).unwrap(), b"2"),
+            // Most Macs don't tell upper and lower case apart.
+            Err(error) => assert!(error.to_string().contains("dir/read"), "{error}"),
+        }
+        // Too long for any system.
+        let long = "x".repeat(256);
+        let (stream, part) = pack_named(&long);
+        assert!(refused(&stream, &part).contains(&long));
+    }
+
+    /// Names that are not valid text exist on Linux only.
+    #[test]
+    fn a_name_that_is_not_text_only_fails_on_a_mac() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let name = OsStr::from_bytes(b"caf\xe9.txt");
+        let (stream, part) = pack_named(name);
+        if cfg!(target_os = "macos") {
+            assert!(refused(&stream, &part).contains(".txt"));
+        } else {
+            let (target, result) = try_unpack(&stream, &part);
+            assert_eq!(result.unwrap().names, [name]);
+            assert!(target.path().join(name).exists());
+        }
+    }
+
+    /// One file with a name that this device may not be able to create.
+    fn pack_named(name: impl AsRef<Path>) -> (Vec<u8>, Part) {
+        let mut tar = Builder::new(Vec::new());
+        let mut header = Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_mtime(1);
+        header.set_size(1);
+        tar.append_data(&mut header, name, &b"x"[..]).unwrap();
+        let part = Part {
+            entries: 1,
+            ..Part::data(Format::Files, 1)
+        };
+        (tar.into_inner().unwrap(), part)
     }
 
     #[test]

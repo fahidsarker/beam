@@ -1,8 +1,9 @@
 //! `clipboard`: syncing what is copied, which is off until the user turns it on.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use clap::Subcommand;
 
+use crate::clipboard::{Clipboard, SystemClipboard};
 use crate::config::Home;
 use crate::control::{Ask, Connection, Contacted};
 use crate::db::{Peer, Switches};
@@ -74,6 +75,21 @@ fn show_peers(peers: &[Peer]) {
     }
 }
 
+/// Fails if there is no clipboard, and says why. The background program knows best, because this
+/// command can be running outside of the desktop session.
+pub async fn ensure_available(home: &Home) -> Result<()> {
+    let reason = match Connection::open(home).await? {
+        Some(mut connection) => {
+            connection.send(&Ask::Clipboard).await?;
+            connection.receive::<Option<String>>().await?
+        }
+        None => SystemClipboard::default()
+            .unavailable()
+            .map(|reason| format!("there is no clipboard: {reason}")),
+    };
+    reason.map_or(Ok(()), |reason| bail!(reason))
+}
+
 /// Turns syncing on or off, here and in the background program. Returns whether that is running.
 pub async fn switch(home: &Home, node: &Node, on: bool) -> Result<bool> {
     node.store.set_clipboard(on)?;
@@ -86,6 +102,9 @@ pub async fn switch(home: &Home, node: &Node, on: bool) -> Result<bool> {
 }
 
 async fn turn(home: &Home, node: &Node, on: bool) -> Result<()> {
+    if on {
+        ensure_available(home).await?;
+    }
     let is_running = switch(home, node, on).await?;
     if !on {
         println!("What you copy isn't synced any more. Files you send by hand still arrive.");

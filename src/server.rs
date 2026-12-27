@@ -223,6 +223,9 @@ impl Server {
                 return deny(LOW_SPACE);
             }
         } else {
+            if let Some(reason) = self.replay.unavailable() {
+                return deny(&format!("it has no clipboard right now: {reason}"));
+            }
             let limit = self.node.config.max_item_size.0;
             if size > limit {
                 return Ok(Err(Answer::TooLarge { limit }));

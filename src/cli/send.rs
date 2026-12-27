@@ -12,7 +12,7 @@ use clap::Args;
 
 use super::receive::describe;
 use crate::client::{CallError, Client, Payload};
-use crate::clipboard::{Clipboard, Content, Found, macos::MacClipboard};
+use crate::clipboard::{Clipboard, Content, Found, SystemClipboard};
 use crate::config::{Home, Size};
 use crate::content::archive::Archive;
 use crate::db::items::Origin;
@@ -38,7 +38,7 @@ pub async fn run(home: &Home, send: Send) -> Result<()> {
     node.db.peer_named(&send.peer)?;
     let content = match send.text {
         Some(text) => Content::text(&text),
-        None if send.paths.is_empty() => on_clipboard(&MacClipboard::default())?,
+        None if send.paths.is_empty() => on_clipboard(&SystemClipboard::default())?,
         None => Content::Files(send.paths),
     };
     let sent = deliver(node, &send.peer, content, true).await?;
@@ -47,6 +47,9 @@ pub async fn run(home: &Home, send: Send) -> Result<()> {
 }
 
 fn on_clipboard(clipboard: &impl Clipboard) -> Result<Content> {
+    if let Some(reason) = clipboard.unavailable() {
+        bail!("there is no clipboard to send: {reason}");
+    }
     match clipboard.read()? {
         Found::Content { content, .. } => Ok(content),
         Found::Nothing => bail!("there is nothing on the clipboard that was copied on this device"),

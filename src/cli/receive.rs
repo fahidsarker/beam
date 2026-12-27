@@ -9,6 +9,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::Args;
 use tokio::signal::unix::{SignalKind, signal};
 
+use super::clipboard::ensure_available;
 use super::{print_json, readable_size};
 use crate::config::{Config, Home};
 use crate::content::files;
@@ -18,6 +19,7 @@ use crate::db::{Approval, Db};
 use crate::health::Access;
 use crate::protocol::{Part, kind, name};
 use crate::receiving::{Arrived, Options};
+use crate::words;
 
 #[derive(Args)]
 pub struct Receive {
@@ -94,6 +96,9 @@ pub async fn approve(
     clipboard: bool,
     peers: Vec<String>,
 ) -> Result<()> {
+    if clipboard {
+        ensure_available(home).await?;
+    }
     let db = Db::open(home)?;
     // Nothing is changed if one of the names is wrong.
     for peer in &peers {
@@ -118,19 +123,17 @@ pub async fn approve(
         return Ok(());
     };
     let Some(folder) = folder else { return Ok(()) };
-    println!("Checking that beam can save files there. macOS may ask you to allow it.");
+    println!("{}", words::TRYING_FOLDER);
     connection.send(&Ask::TryFolder(folder.clone())).await?;
     let folder = folder.display();
     match connection.receive().await? {
         Access::Allowed => println!("It can."),
-        Access::Waiting => println!(
-            "macOS is still asking whether beam may save files in {folder}. Allow it, then check \
-             it with: beam doctor"
-        ),
+        Access::Waiting => println!("{}. {}", words::FOLDER_WAITING, words::ANSWER_FOLDER),
         Access::Missing => bail!("{folder} is gone"),
         Access::Denied => bail!(
-            "beam may not save files in {folder}, so nothing will arrive there yet. Allow it in \
-             System Settings > Privacy & Security > Files & Folders, or choose another folder"
+            "beam may not save files in {folder}, so nothing will arrive there yet. {}, or choose \
+             another folder",
+            words::ALLOW_FOLDER
         ),
     }
     Ok(())

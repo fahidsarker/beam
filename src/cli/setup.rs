@@ -77,7 +77,10 @@ pub async fn run(
     let is_on = node.db.switches()?.clipboard;
     let clipboard = questions.yes("Sync the clipboard?", is_on)?;
     if clipboard != is_on {
-        clipboard::switch(home, &node, clipboard).await?;
+        match clipboard::ensure_available(home).await {
+            Err(reason) if clipboard => println!("It stays off, because {reason}."),
+            _ => drop(clipboard::switch(home, &node, clipboard).await?),
+        }
     }
 
     println!();
@@ -173,7 +176,7 @@ impl<R: FnMut() -> io::Result<String>> Questions<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{NoService, TestDevice};
+    use crate::tests::{NoService, TestDevice, close, free_port};
 
     fn answers(answers: &[&str]) -> impl FnMut() -> io::Result<String> {
         let mut answers: Vec<_> = answers
@@ -247,13 +250,13 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let home = Home::open(Some(temp.path().join("home"))).unwrap();
         Config::set(&home, "listen", "127.0.0.1").unwrap();
-        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = other.local_addr().unwrap().port();
+        let port = free_port();
+        let other = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
         let try_port = || run(&home, &NoService, Some(port), answers(&[]));
         let error = try_port().await.unwrap_err().to_string();
         assert!(error.contains("already used"), "{error}");
         assert_ne!(Config::load(&home).unwrap().port, port);
-        drop(other);
+        close(other);
         let error = try_port().await.unwrap_err().to_string();
         assert!(error.contains("needs an answer"), "{error}");
         assert_eq!(Config::load(&home).unwrap().port, port);

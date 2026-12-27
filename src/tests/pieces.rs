@@ -214,7 +214,7 @@ async fn a_sender_that_goes_quiet_counts_as_interrupted() {
     setup.piece(&id, 0, true, "ab").await.unwrap();
     assert_eq!(left(), 1);
     // A piece that comes much too late.
-    sleep(Duration::from_secs(3)).await;
+    sleep(Duration::from_secs(6)).await;
     let late = setup.piece(&id, 1, true, "cd").await;
     assert_eq!(late, Err(Refusal::Interrupted));
 }

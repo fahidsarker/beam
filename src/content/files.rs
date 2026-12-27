@@ -10,16 +10,16 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 use super::archive::{Archive, Unpacked, label, unpack};
-use super::macos::{quarantine, rename_new, unlock};
 use super::pipe::PipeReader;
+use super::system::{quarantine, rename_new, unlock};
 use crate::clipboard::Formats;
 use crate::config::Size;
 use crate::protocol::{Format, Part, files};
 use crate::store::{Draft, Store};
+use crate::words;
 
 /// Why a copied folder is not sent.
 pub const FOLDER: &str = "folders are only sent by hand, with: beam send";
-const NOT_ALLOWED: &str = "macOS doesn't let beam read it. See: beam doctor";
 
 /// What became of files that were copied together.
 #[derive(Default)]
@@ -106,7 +106,7 @@ pub fn named(names: &[OsString], size: u64) -> Part {
 fn unreadable(error: &std::io::Error) -> String {
     match error.kind() {
         ErrorKind::NotFound => "it is gone".into(),
-        ErrorKind::PermissionDenied => NOT_ALLOWED.into(),
+        ErrorKind::PermissionDenied => words::CANT_READ_FILE.into(),
         _ => error.to_string(),
     }
 }
@@ -228,9 +228,11 @@ mod tests {
         for path in &paths {
             fs::write(path, "before").unwrap();
         }
+        // Only macOS lets users lock their files.
         let chflags = |flag| {
             let mut command = Command::new("/usr/bin/chflags");
-            assert!(command.arg(flag).arg(&paths[1]).status().unwrap().success());
+            let command = command.arg(flag).arg(&paths[1]);
+            assert!(cfg!(not(target_os = "macos")) || command.status().unwrap().success());
         };
         chflags("uchg");
         let snapshot = snapshot(&store, &paths, Size(100), |_| Ok(None)).unwrap();
@@ -280,7 +282,10 @@ mod tests {
         });
         assert_eq!(full.unwrap().left_out[0].1, "low disk space");
         assert_eq!(try_with(&["gone"]).1, "gone: it is gone");
-        assert_eq!(try_with(&["private"]).1, format!("private: {NOT_ALLOWED}"));
+        assert_eq!(
+            try_with(&["private"]).1,
+            format!("private: {}", words::CANT_READ_FILE)
+        );
     }
 
     #[test]

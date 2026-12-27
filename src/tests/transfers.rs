@@ -265,6 +265,9 @@ async fn a_folder_sent_by_hand_arrives_identical_and_replaces_nothing() {
     assert_eq!(fs::read(output.join("note (2).txt")).unwrap(), b"mine");
     assert_eq!(fs::read(output.join("text.txt")).unwrap(), b"some text");
     for name in ["note (2).txt", "text.txt"] {
+        if cfg!(not(target_os = "macos")) {
+            break;
+        }
         let marked = Command::new("/usr/bin/xattr")
             .args(["-p", "com.apple.quarantine"])
             .arg(output.join(name))

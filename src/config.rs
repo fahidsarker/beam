@@ -12,13 +12,13 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use toml_edit::{Array, DocumentMut, Item, Value};
 
-use crate::{net, util};
+use crate::{net, util, words};
 
 /// The folder that holds everything beam stores, and the settings file, which can be elsewhere.
 #[derive(Clone, Debug)]
 pub struct Home {
     dir: PathBuf,
-    /// Set when the folder is not the usual one, so two copies can run on one Mac.
+    /// Set when the folder is not the usual one, so two copies can run on one computer.
     custom: bool,
     config: PathBuf,
 }
@@ -381,7 +381,12 @@ fn suggested_name() -> String {
     let mut name = words.join("-");
     name.truncate(32);
     let name = name.trim_end_matches('-');
-    if name.is_empty() { "my-mac" } else { name }.to_owned()
+    if name.is_empty() {
+        words::DEFAULT_NAME
+    } else {
+        name
+    }
+    .to_owned()
 }
 
 fn template(config: &Config) -> String {

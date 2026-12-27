@@ -17,12 +17,14 @@ use super::{ago, count, print_json, readable_size};
 use crate::config::{Config, Home, Size};
 use crate::control;
 use crate::db::Peer;
+use crate::health::port_owner;
 use crate::node::Node;
 use crate::service::Service;
 use crate::util;
 
 /// Clocks further apart than this can put items from two devices in the wrong order.
 const CLOCK_WARNING_MS: i64 = 30_000;
+pub const SET_CLOCK: &str = "Let both devices set their date and time automatically";
 
 /// `port` is saved in the settings, if it can be used.
 pub async fn start(home: &Home, service: &impl Service, port: Option<u16>) -> Result<()> {
@@ -55,13 +57,13 @@ pub async fn start(home: &Home, service: &impl Service, port: Option<u16>) -> Re
     if port.is_some() {
         Config::set(home, "port", &config.port.to_string())?;
     }
-    // Otherwise macOS creates the log, readable by everyone.
+    // Otherwise the system creates the log, readable by everyone.
     util::private_file(&home.log())?;
-    service.start()?;
+    let started = service.start()?;
     for _ in 0..100 {
         // An error means it is still starting, or stopped while answering.
         if let Ok(Some(_)) = control::status(home).await {
-            println!("beam is running, and will start when you log in.");
+            println!("{started}");
             if Node::open(home)?.db.peers()?.is_empty() {
                 println!("Next, pair another device with: beam pair");
             }
@@ -71,7 +73,7 @@ pub async fn start(home: &Home, service: &impl Service, port: Option<u16>) -> Re
     }
     let log = fs::read_to_string(home.log()).unwrap_or_default();
     let last = log.lines().last().unwrap_or("it left no message");
-    // Without this, macOS would keep trying.
+    // Without this, the system would keep trying.
     service.stop()?;
     bail!("beam did not start: {last}\nSee more with: beam logs");
 }
@@ -167,18 +169,6 @@ pub fn check_port(config: &Config, command: &str) -> Result<()> {
     }
 }
 
-/// The name and process ID of the program listening on a port, if macOS tells us.
-fn port_owner(port: u16) -> Option<String> {
-    let output = Command::new("/usr/sbin/lsof")
-        .args(["-nP", "-sTCP:LISTEN", "-Fpc"])
-        .arg(format!("-iTCP:{port}"))
-        .output()
-        .ok()?;
-    let output = String::from_utf8(output.stdout).ok()?;
-    let field = |name| output.lines().find_map(|line| line.strip_prefix(name));
-    Some(format!("{} (process {})", field('c')?, field('p')?))
-}
-
 pub async fn status(home: &Home, json: bool) -> Result<()> {
     let running = control::status(home).await?;
     let node = Node::open(home)?;
@@ -271,8 +261,7 @@ pub fn clock_warning(peer: &Peer) -> Option<String> {
     let direction = if offset > 0 { "ahead of" } else { "behind" };
     Some(format!(
         "the clock of {} is {difference} {direction} this one. Items may arrive in the wrong \
-         order, or not at all above 10 minutes. Turn on \"Set time and date automatically\" in \
-         System Settings on both",
+         order, or not at all above 10 minutes. {SET_CLOCK}",
         peer.name
     ))
 }
@@ -281,7 +270,7 @@ pub fn logs(home: &Home, follow: bool, lines: u32) -> Result<()> {
     if !home.log().exists() {
         bail!("there's no log yet. Start beam with: beam start");
     }
-    let mut tail = Command::new("/usr/bin/tail");
+    let mut tail = Command::new("tail");
     tail.args(["-n", &lines.to_string()]);
     if follow {
         tail.arg("-F");
@@ -298,7 +287,7 @@ mod tests {
 
     use super::*;
 
-    use crate::tests::TestDevice;
+    use crate::tests::{TestDevice, close, free_port};
 
     #[derive(Default)]
     struct FakeService {
@@ -309,14 +298,14 @@ mod tests {
     }
 
     impl Service for FakeService {
-        fn start(&self) -> Result<()> {
+        fn start(&self) -> Result<String> {
             self.starts.set(self.starts.get() + 1);
             let Some(home) = &self.broken_program else {
                 bail!("not in tests");
             };
             let listener = std::os::unix::net::UnixListener::bind(home.socket())?;
             std::thread::spawn(move || listener.incoming().for_each(drop));
-            Ok(())
+            Ok(String::new())
         }
 
         fn stop(&self) -> Result<bool> {
@@ -329,8 +318,8 @@ mod tests {
     async fn a_port_conflict_is_explained_before_anything_starts() {
         let temp = tempfile::tempdir().unwrap();
         let home = Home::open(Some(temp.path().join("home"))).unwrap();
-        let other = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = other.local_addr().unwrap().port();
+        let port = free_port();
+        let other = TcpListener::bind(("127.0.0.1", port)).unwrap();
         Config::set(&home, "listen", "127.0.0.1").unwrap();
         Config::set(&home, "port", &port.to_string()).unwrap();
         let service = FakeService::default();
@@ -348,7 +337,7 @@ mod tests {
         assert!(error.contains(&next), "{error}");
         assert_eq!(service.starts.get(), 0);
 
-        drop(other);
+        close(other);
         assert!(start(&home, &service, None).await.is_err());
         assert_eq!(service.starts.get(), 1);
     }
@@ -358,10 +347,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let home = Home::open(Some(temp.path().join("home"))).unwrap();
         Config::set(&home, "listen", "127.0.0.1").unwrap();
-        let free = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = free.local_addr().unwrap().port().to_string();
-        drop(free);
-        Config::set(&home, "port", &port).unwrap();
+        Config::set(&home, "port", &free_port().to_string()).unwrap();
         let service = FakeService {
             broken_program: Some(home.clone()),
             ..FakeService::default()
@@ -390,11 +376,6 @@ mod tests {
         assert_eq!(warning(5_000), None);
         assert!(warning(45_000).unwrap().contains("45 seconds ahead of"));
         assert!(warning(-300_000).unwrap().contains("5 minutes behind"));
-    }
-
-    fn free_port() -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
     }
 
     #[tokio::test]

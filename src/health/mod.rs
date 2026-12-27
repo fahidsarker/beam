@@ -3,8 +3,10 @@
 
 #[cfg(test)]
 pub mod fake;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
-pub mod macos;
+mod macos;
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -17,6 +19,11 @@ use tokio::time::{sleep, timeout};
 
 use crate::delivery::{Delivery, Event};
 use crate::node::Node;
+
+#[cfg(target_os = "linux")]
+pub use linux::{ThisMachine, firewall, port_owner};
+#[cfg(target_os = "macos")]
+pub use macos::{ThisMachine, firewall, port_owner};
 
 /// How often to check whether this device recovered after it declined an item.
 const CHECK_EVERY: Duration = if cfg!(test) {
@@ -45,6 +52,26 @@ pub trait Machine: Send + Sync + 'static {
     fn free_space(&self, folder: &Path) -> Result<u64>;
     /// The folders that programs may only read if the user allows it.
     fn protected_folders(&self) -> Vec<PathBuf>;
+}
+
+/// What the firewall of this computer does with connections to beam.
+#[derive(Debug)]
+#[cfg_attr(
+    target_os = "macos",
+    expect(dead_code, reason = "macOS tells what it blocks")
+)]
+#[cfg_attr(
+    target_os = "linux",
+    expect(dead_code, reason = "Linux doesn't tell what it blocks")
+)]
+pub enum Firewall {
+    Open,
+    /// It may block them, but beam can't find out. Says what to do in that case.
+    On(String),
+    Blocks {
+        problem: &'static str,
+        fix: &'static str,
+    },
 }
 
 /// Whether this program may use a folder.

@@ -2,8 +2,10 @@
 
 #[cfg(test)]
 pub mod fake;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
-pub mod macos;
+mod macos;
 pub mod replay;
 
 use std::path::PathBuf;
@@ -19,6 +21,11 @@ use tokio::time::Instant;
 
 use crate::protocol::{Format, Part};
 use crate::util::now_ms;
+
+#[cfg(target_os = "linux")]
+pub use linux::{LinuxClipboard as SystemClipboard, has_desktop};
+#[cfg(target_os = "macos")]
+pub use macos::MacClipboard as SystemClipboard;
 
 /// What was copied.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,6 +131,10 @@ pub enum Found {
 
 /// The operating system's clipboard.
 pub trait Clipboard: Send + Sync + 'static {
+    /// Why there is no clipboard right now, if so. Without a desktop there is none.
+    fn unavailable(&self) -> Option<&'static str> {
+        None
+    }
     /// Why the system keeps beam from reading the clipboard, if it does.
     fn problem(&self) -> Option<&'static str>;
     /// A number that changes whenever the clipboard does.
@@ -250,6 +261,11 @@ impl Board {
         });
         state.user_copy = None;
         Ok(())
+    }
+
+    /// Why there is no clipboard right now, if so. May block.
+    pub fn unavailable(&self) -> Option<&'static str> {
+        self.clipboard.unavailable()
     }
 
     /// Why the clipboard can't be read, if that is so.

@@ -12,6 +12,7 @@ use crate::config::Home;
 use crate::control;
 use crate::service::Service;
 use crate::store;
+use crate::util::ignore_missing;
 
 /// Stops beam and removes everything it stored.
 pub async fn run(home: &Home, service: &impl Service, yes: bool) -> Result<()> {
@@ -97,13 +98,6 @@ fn remove_if_empty(folder: &Path) -> io::Result<()> {
     match fs::remove_dir(folder) {
         Err(error) if error.kind() == ErrorKind::DirectoryNotEmpty => Ok(()),
         result => ignore_missing(result),
-    }
-}
-
-fn ignore_missing(result: io::Result<()>) -> io::Result<()> {
-    match result {
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        result => result,
     }
 }
 
