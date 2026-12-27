@@ -1,21 +1,22 @@
-//! The `ipclip` command.
+//! The `beam` command.
 
 mod background;
+pub(crate) mod clipboard;
 mod config;
 mod doctor;
+pub(crate) mod history;
 mod pair;
 mod peers;
 pub(crate) mod receive;
 pub(crate) mod send;
 mod setup;
-mod syncs;
 mod uninstall;
 
-use std::io::{stdin, stdout};
+use std::io::{IsTerminal, Write, stdin, stdout};
 use std::path::PathBuf;
 
-use anyhow::Result;
-use clap::{CommandFactory, Parser, Subcommand};
+use anyhow::{Result, ensure};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
 use serde::Serialize;
 
@@ -23,13 +24,16 @@ use crate::config::Home;
 use crate::util::now_ms;
 use crate::{daemon, service};
 
-/// Copy on one device, paste on your others.
+/// Beam any files anywhere
 #[derive(Parser)]
 #[command(version, arg_required_else_help = true)]
 struct Cli {
-    /// Keep settings and data in this folder instead of ~/.config/ipclip
-    #[arg(long, env = "IPCLIP_HOME", global = true, value_name = "FOLDER")]
+    /// Keep settings and data in this folder instead of ~/.config/beam
+    #[arg(long, env = "BEAM_HOME", global = true, value_name = "FOLDER")]
     home: Option<PathBuf>,
+    /// Use this settings file instead of config.toml in that folder
+    #[arg(long, env = "BEAM_CONFIG", global = true, value_name = "FILE")]
+    config: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -37,14 +41,14 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Set up this device step by step
-    Setup,
-    /// Start ipclip in the background, now and at every login
-    Start,
-    /// Stop ipclip, and don't start it at login
+    Setup(Port),
+    /// Start beam in the background, now and at every login
+    Start(Port),
+    /// Stop beam, and don't start it at login
     Stop,
-    /// Stop and start ipclip, for example after changing a setting
-    Restart,
-    /// Show whether ipclip is running, and its peers
+    /// Stop and start beam, for example after changing a setting
+    Restart(Port),
+    /// Show whether beam is running, what is turned on, and its peers
     Status {
         /// Print as JSON. Times are in milliseconds since 1970
         #[arg(long)]
@@ -56,7 +60,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Show what ipclip has been doing
+    /// Show what beam has been doing
     Logs {
         /// Keep showing new lines until Ctrl+C
         #[arg(short, long)]
@@ -67,7 +71,7 @@ enum Command {
     },
     /// Pair with another device. Run it without arguments on one, then as shown on the other
     Pair {
-        /// The other device's address
+        /// The other device's address, or a URL that leads to it
         #[arg(requires = "code")]
         address: Option<String>,
         /// The code shown on the other device
@@ -85,26 +89,18 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Send files, folders, text or the clipboard to a peer that runs `ipclip receive`
+    /// Send files, folders, text or the clipboard to a peer
     Send(send::Send),
-    /// Accept what your peers send with `ipclip send`, until Ctrl+C
+    /// Accept what your peers send with `beam send`, until Ctrl+C or always
     Receive(receive::Receive),
-    /// List what was sent and received, and what is still waiting
-    Syncs(syncs::Syncs),
-    /// Contact a peer now and send what it missed
-    Sync {
-        /// The peer's name
-        #[arg(required_unless_present = "all", conflicts_with = "all")]
-        peer: Option<String>,
-        /// Contact every peer
-        #[arg(long)]
-        all: bool,
+    /// Sync what you copy with your peers. Shows whether that is on
+    Clipboard {
+        #[command(subcommand)]
+        action: Option<clipboard::Action>,
     },
-    /// Stop sending and receiving for now. Items wait until `ipclip resume`
-    Pause,
-    /// Continue after `ipclip pause`
-    Resume,
-    /// Remove old entries and unneeded files now. This also happens every day
+    /// Choose something from the history to copy it again
+    History(history::History),
+    /// Remove expired items and unneeded files now. This also happens every day
     Cleanup,
     /// List and change settings
     #[command(args_conflicts_with_subcommands = true)]
@@ -115,38 +111,57 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Print a script that completes ipclip commands in your shell when you press Tab
+    /// Print a script that completes beam commands in your shell when you press Tab
     Completions { shell: Shell },
-    /// Stop ipclip and delete its settings, paired devices and history
+    /// Stop beam and delete its settings, paired devices and history
     Uninstall {
         /// Don't ask
         #[arg(long)]
         yes: bool,
     },
-    /// The background program itself. `ipclip start` runs this
+    /// The background program itself. `beam start` runs this
     #[command(hide = true)]
     Daemon,
+}
+
+#[derive(Args)]
+struct Port {
+    /// Listen on this port from now on. It is saved in the settings
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+    port: Option<u16>,
 }
 
 pub fn run() -> Result<()> {
     let cli = Cli::parse();
     if let Command::Completions { shell } = cli.command {
-        clap_complete::generate(shell, &mut Cli::command(), "ipclip", &mut stdout());
+        clap_complete::generate(shell, &mut Cli::command(), "beam", &mut stdout());
         return Ok(());
     }
-    let home = Home::open(cli.home)?;
+    let mut home = Home::open(cli.home)?;
+    let chosen = cli.config.is_some();
+    if let Some(file) = &cli.config {
+        home = home.with_config(file)?;
+    }
     let runtime = tokio::runtime::Runtime::new()?;
     runtime.block_on(async {
+        if cli.command.uses_settings() {
+            config::note_other_file(&home).await;
+        }
         match cli.command {
-            Command::Start => background::start(&home, &service::for_home(&home)?).await,
+            Command::Start(Port { port }) => {
+                background::start(&home, &service::for_home(&home)?, port).await
+            }
             Command::Stop => background::stop(&home, &service::for_home(&home)?).await,
-            Command::Restart => background::restart(&home, &service::for_home(&home)?).await,
-            Command::Setup => {
+            Command::Restart(Port { port }) => {
+                background::restart(&home, &service::for_home(&home)?, port, chosen).await
+            }
+            Command::Setup(Port { port }) => {
+                config::refuse_other_file(&home, chosen).await?;
                 let read = || {
                     let mut line = String::new();
                     stdin().read_line(&mut line).map(|_| line)
                 };
-                setup::run(&home, &service::for_home(&home)?, read).await
+                setup::run(&home, &service::for_home(&home)?, port, read).await
             }
             Command::Status { json } => background::status(&home, json).await,
             Command::Doctor { json } => doctor::run(&home, json).await,
@@ -162,12 +177,10 @@ pub fn run() -> Result<()> {
             Command::Peers { action, json } => peers::run(&home, action, json),
             Command::Send(send) => send::run(&home, send).await,
             Command::Receive(receive) => receive::run(&home, receive).await,
-            Command::Syncs(syncs) => syncs::run(&home, syncs),
-            Command::Sync { peer, .. } => syncs::sync(&home, peer).await,
-            Command::Pause => syncs::pause(&home),
-            Command::Resume => syncs::resume(&home).await,
-            Command::Cleanup => syncs::cleanup(&home),
-            Command::Config { action, json } => config::run(&home, action, json).await,
+            Command::Clipboard { action } => clipboard::run(&home, action).await,
+            Command::History(history) => history::run(&home, history).await,
+            Command::Cleanup => history::cleanup(&home),
+            Command::Config { action, json } => config::run(&home, action, json, chosen).await,
             Command::Completions { .. } => unreachable!("handled above"),
             Command::Uninstall { yes } => {
                 uninstall::run(&home, &service::for_home(&home)?, yes).await
@@ -175,6 +188,39 @@ pub fn run() -> Result<()> {
             Command::Daemon => daemon::run(&home).await,
         }
     })
+}
+
+impl Command {
+    /// Whether it reads settings that the running program should use too. The others deal with
+    /// that themselves.
+    fn uses_settings(&self) -> bool {
+        match self {
+            Self::Config { action, .. } => !matches!(action, Some(config::Action::Set { .. })),
+            Self::Status { .. }
+            | Self::Pair { .. }
+            | Self::Peers { .. }
+            | Self::Send(_)
+            | Self::Receive(_) => true,
+            _ => false,
+        }
+    }
+}
+
+/// Asks before deleting something. Without a terminal, `--yes` is needed.
+fn confirm() -> Result<bool> {
+    ensure!(
+        stdin().is_terminal(),
+        "add --yes to do this without being asked"
+    );
+    print!("Continue? [y/N]: ");
+    stdout().flush()?;
+    let mut answer = String::new();
+    stdin().read_line(&mut answer)?;
+    let yes = matches!(answer.trim(), "y" | "Y" | "yes");
+    if !yes {
+        println!("Nothing was changed.");
+    }
+    Ok(yes)
 }
 
 /// How long ago something happened, like `5 minutes ago`.
@@ -220,8 +266,25 @@ mod tests {
     #[test]
     fn arguments_are_defined_correctly() {
         Cli::command().debug_assert();
-        assert!(Cli::try_parse_from(["ipclip", "pair", "10.0.0.1"]).is_err());
-        assert!(Cli::try_parse_from(["ipclip", "pair", "10.0.0.1", "1234-5678"]).is_ok());
+        assert!(Cli::try_parse_from(["beam", "pair", "10.0.0.1"]).is_err());
+        assert!(Cli::try_parse_from(["beam", "pair", "10.0.0.1", "1234-5678"]).is_ok());
+        for command in ["start", "restart", "setup"] {
+            let port = |port| Cli::try_parse_from(["beam", command, "--port", port]).is_ok();
+            assert!(port("1") && port("65535"));
+            assert!(!port("0") && !port("65536") && !port("x"));
+        }
+    }
+
+    #[test]
+    fn no_command_or_setting_mentions_a_cache() {
+        fn check(command: &mut clap::Command) {
+            let help = command.render_long_help().to_string().to_lowercase();
+            assert!(!help.contains("cache"), "{help}");
+            command.get_subcommands_mut().for_each(check);
+        }
+        check(&mut Cli::command());
+        let settings = crate::config::Config::default().entries().unwrap();
+        assert!(settings.iter().all(|(name, _)| !name.contains("cache")));
     }
 
     #[test]

@@ -48,10 +48,7 @@ impl Keys {
 }
 
 fn identities() -> (Identity, Identity) {
-    (
-        Identity::new(b"ipclip joiner"),
-        Identity::new(b"ipclip host"),
-    )
+    (Identity::new(b"beam joiner"), Identity::new(b"beam host"))
 }
 
 /// The side that typed the code.

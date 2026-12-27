@@ -5,7 +5,8 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions};
-use std::io::{self, ErrorKind, Read, Write, empty};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write, empty};
+use std::ops::Range;
 use std::os::unix::fs::{
     DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink,
 };
@@ -18,6 +19,7 @@ use tar::{Builder, EntryType, Header};
 
 use super::files::numbered;
 use super::macos::quarantine;
+use crate::crypto::stream::CHUNK;
 use crate::protocol::{Format, Part};
 
 /// Tar streams are made of blocks of this size.
@@ -31,6 +33,8 @@ pub struct Archive {
     names: Vec<OsString>,
     /// What can't be sent, like sockets.
     pub left_out: Vec<PathBuf>,
+    /// Where each entry starts in the stream, and at the end, where the last one stops.
+    starts: Vec<u64>,
 }
 
 struct Source {
@@ -57,6 +61,7 @@ impl Archive {
             size: 0,
             names: Vec::new(),
             left_out: Vec::new(),
+            starts: Vec::new(),
         };
         // Without telling upper and lower case apart, because the other Mac may not.
         let mut taken = HashSet::new();
@@ -82,6 +87,12 @@ impl Archive {
             if archive.entries.len() > before {
                 archive.names.push(name);
             }
+        }
+        let mut position = 0;
+        archive.starts.push(position);
+        for source in &archive.entries {
+            position += source.header()?.len() as u64 + source.size.next_multiple_of(BLOCK as u64);
+            archive.starts.push(position);
         }
         Ok(archive)
     }
@@ -150,49 +161,129 @@ impl Archive {
         }
     }
 
-    /// Writes the stream, adding to `sent` as the content of the files goes out. Fails if a file
+    /// The length of the stream.
+    pub fn length(&self) -> u64 {
+        self.end() + END.len() as u64
+    }
+
+    /// Where the entries end.
+    fn end(&self) -> u64 {
+        *self
+            .starts
+            .last()
+            .expect("there is always one more start than entries")
+    }
+
+    /// Writes this part of the stream. `sent` follows the position in the stream. Fails if a file
     /// is not the same any more.
-    pub fn write(&self, out: impl Write, sent: &AtomicU64) -> Result<()> {
-        let mut tar = Builder::new(out);
-        for source in &self.entries {
-            let mut header = Header::new_gnu();
-            header.set_mode(source.mode);
-            let modified = source.modified.duration_since(UNIX_EPOCH);
-            header.set_mtime(modified.map_or(0, |time| time.as_secs()));
-            header.set_size(0);
-            match &source.kind {
-                Kind::Folder => {
-                    header.set_entry_type(EntryType::Directory);
-                    tar.append_data(&mut header, &source.name, empty())?;
-                }
-                Kind::Link(target) => {
-                    header.set_entry_type(EntryType::Symlink);
-                    tar.append_link(&mut header, &source.name, target)?;
-                }
-                Kind::File => {
-                    header.set_size(source.size);
-                    let path = source.path.display();
-                    let file =
-                        File::open(&source.path).with_context(|| format!("can't read {path}"))?;
-                    let changed = || format!("{path} changed while it was being sent. Try again");
-                    ensure!(source.is_same(&file)?, changed());
-                    let mut reader = Counted {
-                        content: (&file).take(source.size),
-                        sent,
-                    };
-                    tar.append_data(&mut header, &source.name, &mut reader)
-                        .with_context(|| format!("can't send {path}"))?;
-                    let complete = reader.content.limit() == 0;
-                    ensure!(complete && source.is_same(&file)?, changed());
-                }
+    pub fn write(&self, range: Range<u64>, out: impl Write, sent: &AtomicU64) -> Result<()> {
+        sent.store(range.start, Ordering::Relaxed);
+        // The last entry that starts before the range does.
+        let first = self.starts.partition_point(|start| *start <= range.start) - 1;
+        let mut out = Window {
+            out,
+            sent,
+            position: 0,
+            range,
+        };
+        for (source, start) in self.entries.iter().zip(&self.starts).skip(first) {
+            if *start >= out.range.end {
+                return Ok(());
+            }
+            out.position = *start;
+            out.write(&source.header()?)?;
+            if matches!(source.kind, Kind::File) {
+                source.write(&mut out)?;
+                let padding = source.size.next_multiple_of(BLOCK as u64) - source.size;
+                out.write(&END[..padding as usize])?;
             }
         }
-        tar.finish()?;
+        out.position = self.end();
+        out.write(&END)?;
+        Ok(())
+    }
+}
+
+/// What a tar stream ends with. Files are also filled up to the next block with zeros.
+const END: [u8; 2 * BLOCK] = [0; 2 * BLOCK];
+
+/// Passes on only a part of what is written to it.
+struct Window<'a, W> {
+    out: W,
+    sent: &'a AtomicU64,
+    /// Where the next byte belongs in the whole stream.
+    position: u64,
+    range: Range<u64>,
+}
+
+impl<W: Write> Window<'_, W> {
+    /// Which of the next `length` bytes are wanted.
+    fn wanted(&self, length: u64) -> Range<u64> {
+        let end = self.range.end.saturating_sub(self.position).min(length);
+        self.range.start.saturating_sub(self.position).min(end)..end
+    }
+
+    fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        let wanted = self.wanted(data.len() as u64);
+        self.position += data.len() as u64;
+        self.pass_on(&data[wanted.start as usize..wanted.end as usize])
+    }
+
+    fn pass_on(&mut self, data: &[u8]) -> io::Result<()> {
+        self.out.write_all(data)?;
+        self.sent.fetch_add(data.len() as u64, Ordering::Relaxed);
         Ok(())
     }
 }
 
 impl Source {
+    /// Its description in the stream, which comes before its content.
+    fn header(&self) -> Result<Vec<u8>> {
+        let mut tar = Builder::new(Vec::new());
+        let mut header = Header::new_gnu();
+        header.set_mode(self.mode);
+        let modified = self.modified.duration_since(UNIX_EPOCH);
+        header.set_mtime(modified.map_or(0, |time| time.as_secs()));
+        header.set_size(self.size);
+        if let Kind::Link(target) = &self.kind {
+            header.set_entry_type(EntryType::Symlink);
+            tar.append_link(&mut header, &self.name, target)?;
+        } else {
+            if matches!(self.kind, Kind::Folder) {
+                header.set_entry_type(EntryType::Directory);
+            }
+            tar.append_data(&mut header, &self.name, empty())?;
+        }
+        // Without the end that `into_inner` would add.
+        Ok(std::mem::take(tar.get_mut()))
+    }
+
+    /// Writes the content of a file, as far as it is wanted.
+    fn write(&self, out: &mut Window<impl Write>) -> Result<()> {
+        let wanted = out.wanted(self.size);
+        out.position += self.size;
+        if wanted.is_empty() && self.size > 0 {
+            return Ok(());
+        }
+        let path = self.path.display();
+        let cant_read = || format!("can't read {path}");
+        let changed = || format!("{path} changed while it was being sent. Try again");
+        let mut file = File::open(&self.path).with_context(cant_read)?;
+        ensure!(self.is_same(&file)?, changed());
+        file.seek(SeekFrom::Start(wanted.start))?;
+        let mut left = wanted.end - wanted.start;
+        let mut buffer = vec![0; CHUNK.min(left as usize)];
+        while left > 0 {
+            let size = buffer.len().min(left as usize);
+            let count = file.read(&mut buffer[..size]).with_context(cant_read)?;
+            ensure!(count > 0, changed());
+            out.pass_on(&buffer[..count])?;
+            left -= count as u64;
+        }
+        ensure!(self.is_same(&file)?, changed());
+        Ok(())
+    }
+
     fn is_same(&self, file: &File) -> io::Result<bool> {
         let now = file.metadata()?;
         Ok(now.is_file() && now.len() == self.size && now.modified()? == self.modified)
@@ -206,19 +297,6 @@ pub fn label(names: &[OsString]) -> String {
     match names.len() {
         0 | 1 => first.into_owned(),
         count => format!("{first} and {} more", count - 1),
-    }
-}
-
-struct Counted<'a> {
-    content: io::Take<&'a File>,
-    sent: &'a AtomicU64,
-}
-
-impl Read for Counted<'_> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let count = self.content.read(buffer)?;
-        self.sent.fetch_add(count as u64, Ordering::Relaxed);
-        Ok(count)
     }
 }
 
@@ -412,7 +490,12 @@ mod tests {
     fn pack(paths: &[PathBuf]) -> (Vec<u8>, Part) {
         let archive = Archive::of(paths).unwrap();
         let mut stream = Vec::new();
-        archive.write(&mut stream, &AtomicU64::new(0)).unwrap();
+        let sent = AtomicU64::new(0);
+        archive
+            .write(0..archive.length(), &mut stream, &sent)
+            .unwrap();
+        assert_eq!(stream.len() as u64, archive.length());
+        assert_eq!(sent.into_inner(), archive.length());
         let part = archive.part();
         let offer = crate::protocol::Offer::new(0, vec![part.clone()], false);
         assert!(stream.len() as u64 <= offer.max_length());
@@ -515,7 +598,7 @@ mod tests {
             .output()
             .unwrap();
         let value = String::from_utf8(output.stdout).unwrap();
-        assert!(value.contains(";ipclip;"), "{value}");
+        assert!(value.contains(";beam;"), "{value}");
     }
 
     #[test]
@@ -539,7 +622,7 @@ mod tests {
         use EntryType::{Directory, Link, Regular, Symlink};
         for entries in [
             &[("../x", Regular, "x")][..],
-            &[("/tmp/ipclip-escaped", Regular, "x")],
+            &[("/tmp/beam-escaped", Regular, "x")],
             &[("a", Directory, ""), ("a/../../x", Regular, "x")],
             &[("..", Directory, "")],
             // The folder was never announced.
@@ -600,6 +683,28 @@ mod tests {
     }
 
     #[test]
+    fn parts_of_a_stream_fit_together() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir(temp.path().join("dir")).unwrap();
+        for (name, size) in [("a", 0), ("b", 1), ("c", 512), ("d", 1300)] {
+            fs::write(temp.path().join("dir").join(name), name.repeat(size)).unwrap();
+        }
+        let paths = [temp.path().join("dir")];
+        let (whole, _) = pack(&paths);
+        let archive = Archive::of(&paths).unwrap();
+        for size in [1, 100, 512, 1000, 5000, 100_000] {
+            let mut joined = Vec::new();
+            for start in (0..archive.length()).step_by(size) {
+                let end = archive.length().min(start + size as u64);
+                let sent = AtomicU64::new(0);
+                archive.write(start..end, &mut joined, &sent).unwrap();
+                assert_eq!((joined.len() as u64, sent.into_inner()), (end, end));
+            }
+            assert!(joined == whole, "{size}");
+        }
+    }
+
+    #[test]
     fn a_file_that_changes_is_named() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("log.txt");
@@ -607,10 +712,14 @@ mod tests {
         let archive = Archive::of(std::slice::from_ref(&path)).unwrap();
         fs::write(&path, "one, two").unwrap();
         let mut stream = Vec::new();
-        let error = archive.write(&mut stream, &AtomicU64::new(0)).unwrap_err();
+        let mut write = || {
+            let everything = 0..archive.length();
+            archive.write(everything, &mut stream, &AtomicU64::new(0))
+        };
+        let error = write().unwrap_err();
         assert!(error.to_string().contains("log.txt changed"), "{error}");
         fs::remove_file(&path).unwrap();
-        let error = archive.write(&mut stream, &AtomicU64::new(0)).unwrap_err();
+        let error = write().unwrap_err();
         assert!(error.to_string().contains("log.txt"), "{error}");
     }
 

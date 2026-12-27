@@ -11,17 +11,19 @@ use crate::protocol::*;
 use crate::util::{now_ms, random};
 
 /// A request that can be changed after it was signed.
-struct Forged {
+pub struct Forged {
+    method: Method,
     time: i64,
     nonce: Nonce,
     signed_path: String,
-    path: String,
+    pub path: String,
     body: Vec<u8>,
 }
 
 impl Forged {
     fn new(path: &str) -> Self {
         Self {
+            method: Method::POST,
             time: now_ms(),
             nonce: random(),
             signed_path: path.into(),
@@ -30,7 +32,15 @@ impl Forged {
         }
     }
 
-    fn sealed(mut self, from: &TestDevice, to: &TestDevice, body: &[u8]) -> Self {
+    /// A piece of the content of an item.
+    pub fn piece(id: &str, number: u64, last: bool) -> Self {
+        Self {
+            method: Method::PUT,
+            ..Self::new(&piece_path(id, number, last))
+        }
+    }
+
+    pub fn sealed(mut self, from: &TestDevice, to: &TestDevice, body: &[u8]) -> Self {
         let channel = from
             .node()
             .device
@@ -43,13 +53,23 @@ impl Forged {
 
     /// Returns the refusal in the signed reply, or the status of an unsigned one.
     async fn send(&self, from: &TestDevice, to: &TestDevice) -> Result<Refusal, StatusCode> {
+        let result = self.ask(from, to).await?;
+        Ok(result.err().unwrap_or(Refusal::Failed))
+    }
+
+    /// Returns the result in the signed reply, or the status of an unsigned one.
+    pub async fn ask(
+        &self,
+        from: &TestDevice,
+        to: &TestDevice,
+    ) -> Result<Result<serde_json::Value, Refusal>, StatusCode> {
         let channel = from
             .node()
             .device
             .channel(&to.node().device.public)
             .unwrap();
         let signature = channel.sign(&Head {
-            method: "POST",
+            method: self.method.as_str(),
             path: &self.signed_path,
             time: self.time,
             nonce: self.nonce,
@@ -58,7 +78,7 @@ impl Forged {
         });
         let response = Client::new()
             .request(
-                Method::POST,
+                self.method.clone(),
                 format!("http://{}{}", to.address(), self.path),
             )
             .header(DEVICE_HEADER, hex::encode(from.node().device.public))
@@ -77,7 +97,7 @@ impl Forged {
         let key = channel.receiving_key(Purpose::Reply, &self.nonce);
         let reply = open(&key, Mode::Encrypted, &response.bytes().await.unwrap()).unwrap();
         let reply: Reply<serde_json::Value> = serde_json::from_slice(&reply).unwrap();
-        Ok(reply.result.err().unwrap_or(Refusal::Failed))
+        Ok(reply.result)
     }
 }
 
@@ -85,7 +105,8 @@ fn hello() -> Vec<u8> {
     serde_json::to_vec(&Hello {
         addresses: vec!["10.9.9.9".into(), "not an address!".into()],
         max_item_size: 123,
-        last_received: None,
+        encryption: true,
+        clipboard: true,
     })
     .unwrap()
 }
@@ -171,13 +192,14 @@ async fn content_must_be_offered_and_match_the_offer() {
         Err(CallError::Refused(refusal)) => refusal,
         other => panic!("{other:?}"),
     };
+    let address = b.address();
     let send = |id: &'static str, text: &'static str| {
-        client.send_content(&peer, id, Bytes::from(text).into())
+        client.send_content(&peer, &address, id, Bytes::from(text).into())
     };
 
     assert_eq!(refused(send("new", "hi").await), Refusal::NotOffered);
-    client.offer(&peer, &offer("x", 2)).await.unwrap();
     for wrong in ["h", "hi!"] {
+        client.offer(&peer, &offer("x", 2)).await.unwrap();
         assert!(matches!(
             refused(send("x", wrong).await),
             Refusal::Invalid(_)
@@ -185,12 +207,13 @@ async fn content_must_be_offered_and_match_the_offer() {
     }
     assert!(b.clipboard.written().is_empty());
 
+    client.offer(&peer, &offer("x", 2)).await.unwrap();
     // Sending again is harmless, whether or not the first reply got through.
     send("x", "hi").await.unwrap();
     send("x", "hi").await.unwrap();
     assert_eq!(b.clipboard.written(), ["hi"]);
     let answer = client.offer(&peer, &offer("x", 2)).await.unwrap();
-    assert_eq!(answer, Answer::AlreadyHave);
+    assert_eq!(answer, (Answer::AlreadyHave, address.clone()));
 }
 
 #[tokio::test]
@@ -225,7 +248,7 @@ async fn offers_get_a_clear_answer() {
         (new_format, Answer::Unsupported),
         (manual, denied),
     ] {
-        assert_eq!(client.offer(&peer, &offer).await.unwrap(), expected);
+        assert_eq!(client.offer(&peer, &offer).await.unwrap().0, expected);
     }
     assert!(client.offer(&peer, &offer("../x", 1)).await.is_err());
 }

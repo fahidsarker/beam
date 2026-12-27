@@ -1,14 +1,12 @@
 //! Items copied while a peer is away, busy or stopped.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
 use tokio::time::sleep;
 
+use super::proxy::lose_a_reply;
 use super::{QUIET, TestDevice, eventually};
-use crate::control::{Ask, Connection, Contacted};
+use crate::control::{Ask, Contacted};
 
 impl TestDevice {
     /// Copies something and waits until it is queued for the peers.
@@ -20,20 +18,24 @@ impl TestDevice {
     }
 
     /// The status of every item, oldest first, with the reason if there is one.
-    fn statuses(&self) -> Vec<String> {
-        let syncs = self.node().db.syncs(None, None, 1000).unwrap();
-        let statuses = syncs.into_iter().rev().map(|sync| match sync.reason {
-            Some(reason) => format!("{}: {reason}", sync.status),
-            None => sync.status,
+    pub fn statuses(&self) -> Vec<String> {
+        let entries = self.entries().into_iter().rev();
+        let statuses = entries.flat_map(|entry| {
+            if !entry.own {
+                return vec!["received".into()];
+            }
+            let to = entry.to.into_iter().map(|to| match to.reason {
+                Some(reason) => format!("{}: {reason}", to.status),
+                None => to.status,
+            });
+            to.collect()
         });
         statuses.collect()
     }
 
     pub async fn sync(&self, peer: Option<&str>) -> Vec<Contacted> {
-        let mut connection = Connection::open(&self.home).await.unwrap().unwrap();
         let peer = peer.map(str::to_owned);
-        connection.send(&Ask::Sync { peer }).await.unwrap();
-        connection.receive().await.unwrap()
+        self.ask(&Ask::Sync { peer }).await
     }
 }
 
@@ -147,37 +149,4 @@ async fn syncing_by_hand_reports_who_was_reached() {
     assert_eq!(contacted.len(), 1);
     assert!(contacted[0].problem.is_none());
     b.receives("one").await;
-}
-
-/// Forwards connections to `target`, but hangs up instead of passing on the reply to the first
-/// upload. Also returns whether that happened.
-async fn lose_a_reply(target: String) -> (String, Arc<AtomicBool>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap().to_string();
-    let done = Arc::new(AtomicBool::new(false));
-    let lost = done.clone();
-    tokio::spawn(async move {
-        while let Ok((mut from, _)) = listener.accept().await {
-            let mut to = TcpStream::connect(&target).await.unwrap();
-            let lost = lost.clone();
-            tokio::spawn(async move {
-                let mut start = [0; 3];
-                from.read_exact(&mut start).await.unwrap();
-                to.write_all(&start).await.unwrap();
-                let upload = start == *b"PUT";
-                if upload && !lost.swap(true, Ordering::SeqCst) {
-                    let (mut from_read, _from_write) = from.split();
-                    let (mut to_read, mut to_write) = to.split();
-                    // The upload goes through. Its reply is read, so it was handled.
-                    tokio::select! {
-                        _ = tokio::io::copy(&mut from_read, &mut to_write) => {}
-                        _ = to_read.read_exact(&mut start) => {}
-                    }
-                } else {
-                    let _ = tokio::io::copy_bidirectional(&mut from, &mut to).await;
-                }
-            });
-        }
-    });
-    (address, done)
 }

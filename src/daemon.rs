@@ -12,7 +12,6 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::{JoinHandle, JoinSet, spawn_blocking};
 use tokio::time::timeout;
 
-use crate::cache::Keep;
 use crate::cleanup;
 use crate::client::Client;
 use crate::clipboard::replay::Replay;
@@ -27,6 +26,7 @@ use crate::presence;
 use crate::protocol::Offer;
 use crate::receiving::Inbox;
 use crate::server::Server;
+use crate::store::Keep;
 use crate::util;
 
 /// The log is emptied at startup once it is larger than this.
@@ -57,7 +57,7 @@ impl Daemon {
         let health = Arc::new(Health::new(node.clone(), machine));
         let delivery = Arc::new(Delivery::new(node.clone(), client));
         let inbox = Arc::new(Inbox::default());
-        node.cache.remove_drafts()?;
+        node.store.recover()?;
         let server = Arc::new(Server::new(
             node.clone(),
             health.clone(),
@@ -66,6 +66,7 @@ impl Daemon {
             inbox.clone(),
         ));
         let parts = control::Parts {
+            config: home.config().to_owned(),
             node: node.clone(),
             server: server.clone(),
             delivery: delivery.clone(),
@@ -81,6 +82,7 @@ impl Daemon {
         tasks.spawn(control::serve(commands, parts));
         tasks.spawn(send_copies(
             node.clone(),
+            health.clone(),
             delivery.clone(),
             replay.clone(),
             copies,
@@ -89,6 +91,8 @@ impl Daemon {
         tasks.spawn(health.watch(delivery.clone()));
         tasks.spawn(presence::announce(delivery));
         tasks.spawn(cleanup::daily(node.clone()));
+        tasks.spawn(cleanup::give_up(node.clone()));
+        board.turn(node.db.switches()?.clipboard);
         board.watch(Duration::from_millis(node.config.poll_interval_ms));
         Ok(Self { tasks })
     }
@@ -109,12 +113,13 @@ impl Daemon {
 
 async fn send_copies(
     node: Arc<Node>,
+    health: Arc<Health>,
     delivery: Arc<Delivery>,
     replay: Arc<Replay>,
     mut copies: UnboundedReceiver<Copied>,
 ) -> Result<()> {
     while let Some(copied) = copies.recv().await {
-        match keep_copy(node.clone(), copied).await {
+        match keep_copy(node.clone(), health.clone(), copied).await {
             Ok(()) => delivery.tell_all(Event::Copied),
             Err(error) => tracing::error!("can't send a copied item: {error:#}"),
         }
@@ -125,7 +130,7 @@ async fn send_copies(
 }
 
 /// Queues a copied item for every peer.
-async fn keep_copy(node: Arc<Node>, copied: Copied) -> Result<()> {
+async fn keep_copy(node: Arc<Node>, health: Arc<Health>, copied: Copied) -> Result<()> {
     let at = copied.at;
     match copied.content {
         Content::Data(formats) => {
@@ -135,7 +140,10 @@ async fn keep_copy(node: Arc<Node>, copied: Copied) -> Result<()> {
                 if offer.size() > limit.0 {
                     return skip(&node, &offer, &files::over_limit(limit));
                 }
-                add(&node, &offer, Keep::Data(&formats.into_bytes()))
+                if let Some(reason) = health.space_problem(offer.size())? {
+                    return skip(&node, &offer, reason);
+                }
+                node.store.add_copy(&offer, &formats.into_bytes()[..])
             })
             .await?
         }
@@ -143,7 +151,9 @@ async fn keep_copy(node: Arc<Node>, copied: Copied) -> Result<()> {
             let (keeper, copied) = (node.clone(), paths.clone());
             let snapshot = spawn_blocking(move || {
                 let limit = keeper.config.max_item_size;
-                files::snapshot(&keeper.cache, &copied, limit)
+                files::snapshot(&keeper.store, &copied, limit, |size| {
+                    health.space_problem(size)
+                })
             });
             let snapshot = in_time(snapshot, &paths, FILE_ACCESS).await?;
             spawn_blocking(move || {
@@ -154,7 +164,7 @@ async fn keep_copy(node: Arc<Node>, copied: Copied) -> Result<()> {
                     // Added last, so it counts as what is on the clipboard.
                     Some((draft, part)) => {
                         let offer = Offer::new(at, vec![part], false);
-                        add(&node, &offer, Keep::Files(draft))
+                        node.store.add_copy(&offer, Keep::Files(draft))
                     }
                     None => Ok(()),
                 }
@@ -176,24 +186,18 @@ async fn in_time(
     }
     let names: Vec<_> = paths.iter().filter_map(|path| path.file_name()).collect();
     let names: Vec<_> = names.into_iter().map(OsStr::to_owned).collect();
-    let reason = "it took too long to read. If macOS asks whether ipclip may read it, allow it, \
-                  then copy it again. See: ipclip doctor";
+    let reason = "it took too long to read. If macOS asks whether beam may read it, allow it, \
+                  then copy it again. See: beam doctor";
     Ok(Snapshot {
         kept: None,
         left_out: vec![(files::named(&names, 0), reason.into())],
     })
 }
 
-fn add(node: &Node, offer: &Offer, content: Keep) -> Result<()> {
-    if !node.cache.add_copy(offer, content)? {
-        tracing::warn!("a copied item was not sent: the cache is full");
-    }
-    Ok(())
-}
-
 fn skip(node: &Node, offer: &Offer, reason: &str) -> Result<()> {
-    tracing::info!("a copied item was not sent: {reason}");
-    node.cache.add_skipped(offer, reason)
+    // The reason can contain a file name, which doesn't belong in the log.
+    tracing::debug!("a copied item was not sent");
+    node.store.add_skipped(offer, reason)
 }
 
 /// Runs the background program until it is told to stop.
@@ -216,13 +220,13 @@ pub async fn run(home: &Home) -> Result<()> {
     let mut terminate = signal(SignalKind::terminate())?;
     let machine = Box::new(crate::health::macos::Mac);
     let mut daemon = Daemon::start(home, node, listener, clipboard, machine).await?;
-    tracing::info!("ipclip {} is running", env!("CARGO_PKG_VERSION"));
+    tracing::info!("beam {} is running", env!("CARGO_PKG_VERSION"));
     tokio::select! {
         result = daemon.wait() => result?,
         _ = terminate.recv() => {}
         result = tokio::signal::ctrl_c() => result?,
     }
-    tracing::info!("ipclip stopped");
+    tracing::info!("beam stopped");
     Ok(())
 }
 
@@ -243,21 +247,22 @@ mod tests {
         let (keeper, copied) = (node.clone(), paths.to_vec());
         let snapshot = spawn_blocking(move || {
             answered.recv()?;
-            files::snapshot(&keeper.cache, &copied, keeper.config.max_item_size)
+            let limit = keeper.config.max_item_size;
+            files::snapshot(&keeper.store, &copied, limit, |_| Ok(None))
         });
         let given_up = in_time(snapshot, &paths, Duration::from_millis(10)).await;
         let given_up = given_up.unwrap();
         assert!(given_up.kept.is_none());
         let (part, reason) = &given_up.left_out[0];
         assert_eq!(part.name.as_deref(), Some("report.pdf"));
-        assert!(reason.contains("ipclip doctor"));
+        assert!(reason.contains("beam doctor"));
 
         // The user allows it later. The copy is not needed any more.
         answer.send(()).unwrap();
         drop(answer);
         eventually("removing the late copy", || {
             Arc::strong_count(&node) == 1
-                && files::contents(node.cache.folder()).unwrap().is_empty()
+                && files::contents(node.store.folder()).unwrap().is_empty()
         })
         .await;
     }

@@ -27,7 +27,7 @@ impl Device {
     pub fn load(home: &Home) -> Result<Self> {
         let path = home.device_key();
         if !path.exists() {
-            util::write_private(&path, hex::encode(util::random::<32>()).as_bytes())?;
+            util::create_private(&path, hex::encode(util::random::<32>()).as_bytes())?;
         }
         let text = fs::read_to_string(&path)
             .with_context(|| format!("can't read this device's key in {}", path.display()))?;
@@ -155,7 +155,7 @@ fn signed_text(head: &Head) -> Vec<u8> {
 /// HKDF-SHA256. Callers pass fixed-length parts after the label, so inputs can't be confused.
 fn derive(secret: &[u8], info: &[&[u8]]) -> Key {
     let mut key = [0; 32];
-    hkdf::Salt::new(hkdf::HKDF_SHA256, b"ipclip v1")
+    hkdf::Salt::new(hkdf::HKDF_SHA256, b"beam v1")
         .extract(secret)
         .expand(info, hkdf::HKDF_SHA256)
         .and_then(|output| output.fill(&mut key))
@@ -238,6 +238,20 @@ mod tests {
         assert_eq!(Device::load(&home).unwrap().public, first);
         fs::write(home.device_key(), "oops").unwrap();
         assert!(Device::load(&home).is_err());
+    }
+
+    #[test]
+    fn programs_that_start_at_the_same_moment_use_the_same_key() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = Home::open(Some(temp.path().join("home"))).unwrap();
+        let load = || Device::load(&home).unwrap().public;
+        let keys: Vec<_> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8).map(|_| scope.spawn(load)).collect();
+            let keys = threads.into_iter().map(|thread| thread.join().unwrap());
+            keys.collect()
+        });
+        assert!(keys.iter().all(|key| *key == keys[0]));
+        assert_eq!(fs::read_dir(home.dir()).unwrap().count(), 1);
     }
 
     #[test]

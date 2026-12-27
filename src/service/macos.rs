@@ -11,7 +11,7 @@ use ring::digest;
 use super::Service;
 use crate::config::Home;
 
-const LABEL: &str = "com.ipclip.agent";
+const LABEL: &str = "com.beam.agent";
 
 /// A LaunchAgent, managed with `launchctl`.
 pub struct LaunchAgent {
@@ -109,6 +109,12 @@ fn plist(label: &str, program: &Path, home: &Home) -> String {
             .replace('<', "&lt;")
             .replace('>', "&gt;")
     };
+    let config = if home.has_usual_config() {
+        String::new()
+    } else {
+        let file = escape(home.config());
+        format!("<string>--config</string>\n        <string>{file}</string>\n        ")
+    };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -121,7 +127,7 @@ fn plist(label: &str, program: &Path, home: &Home) -> String {
         <string>{program}</string>
         <string>--home</string>
         <string>{home}</string>
-        <string>daemon</string>
+        {config}<string>daemon</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -150,7 +156,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let home = Home::open(Some(temp.path().join("a <b> & c"))).unwrap();
         let file = temp.path().join("agent.plist");
-        fs::write(&file, plist("test", Path::new("/bin/ip&clip"), &home)).unwrap();
+        fs::write(&file, plist("test", Path::new("/bin/be&am"), &home)).unwrap();
         let read = |key: &str| {
             let output = Command::new("/usr/bin/plutil")
                 .args(["-extract", key, "raw", "-o", "-"])
@@ -160,9 +166,17 @@ mod tests {
             assert!(output.status.success(), "{output:?}");
             String::from_utf8(output.stdout).unwrap().trim().to_owned()
         };
-        assert_eq!(read("ProgramArguments.0"), "/bin/ip&clip");
+        assert_eq!(read("ProgramArguments.0"), "/bin/be&am");
         assert_eq!(Path::new(&read("ProgramArguments.2")), home.dir());
+        assert_eq!(read("ProgramArguments.3"), "daemon");
         assert_eq!(Path::new(&read("StandardErrorPath")), home.log());
+
+        let config = temp.path().join("dot & files/beam.toml");
+        let home = home.with_config(&config).unwrap();
+        fs::write(&file, plist("test", Path::new("/bin/beam"), &home)).unwrap();
+        assert_eq!(read("ProgramArguments.3"), "--config");
+        assert_eq!(Path::new(&read("ProgramArguments.4")), config);
+        assert_eq!(read("ProgramArguments.5"), "daemon");
     }
 
     #[test]
@@ -173,6 +187,6 @@ mod tests {
             label(&home)
         });
         assert_ne!(a, b);
-        assert!(a.starts_with("com.ipclip.agent."));
+        assert!(a.starts_with("com.beam.agent."));
     }
 }

@@ -1,11 +1,12 @@
-//! Where ipclip keeps its files, and the settings in `config.toml`.
+//! Where beam keeps its files, and the settings file.
 
 use std::fmt;
 use std::fs::{self, DirBuilder};
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::unix::fs::DirBuilderExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -13,33 +14,41 @@ use toml_edit::{Array, DocumentMut, Item, Value};
 
 use crate::{net, util};
 
-/// The folder that holds everything ipclip stores.
+/// The folder that holds everything beam stores, and the settings file, which can be elsewhere.
 #[derive(Clone, Debug)]
 pub struct Home {
     dir: PathBuf,
     /// Set when the folder is not the usual one, so two copies can run on one Mac.
     custom: bool,
+    config: PathBuf,
 }
 
 impl Home {
-    /// Uses `dir`, or `~/.config/ipclip`, and creates it readable only by its owner.
+    /// Uses `dir`, or `~/.config/beam`, and creates it readable only by its owner.
     pub fn open(dir: Option<PathBuf>) -> Result<Self> {
         let user = std::env::home_dir().context("can't find your home folder")?;
-        let usual = user.join(".config/ipclip");
+        let usual = user.join(".config/beam");
         let dir = std::path::absolute(dir.unwrap_or_else(|| usual.clone()))?;
         if !dir.exists() {
-            if let Some(parent) = dir.parent() {
-                fs::create_dir_all(parent)
-                    .with_context(|| format!("can't create {}", parent.display()))?;
-            }
-            DirBuilder::new()
-                .mode(0o700)
-                .recursive(true)
-                .create(&dir)
-                .with_context(|| format!("can't create {}", dir.display()))?;
+            create_private(&dir)?;
         }
-        let custom = dir != usual;
-        Ok(Self { dir, custom })
+        Ok(Self {
+            custom: dir != usual,
+            config: dir.join(CONFIG),
+            dir,
+        })
+    }
+
+    /// Uses another settings file than the one in the home folder.
+    pub fn with_config(self, file: &Path) -> Result<Self> {
+        let config = std::path::absolute(file)?;
+        ensure!(
+            !config.is_dir(),
+            "{} is a folder. Name a file for the settings, like {}",
+            config.display(),
+            config.join(CONFIG).display()
+        );
+        Ok(Self { config, ..self })
     }
 
     pub fn dir(&self) -> &PathBuf {
@@ -50,12 +59,18 @@ impl Home {
         self.custom
     }
 
-    pub fn config(&self) -> PathBuf {
-        self.dir.join("config.toml")
+    /// The settings file.
+    pub fn config(&self) -> &Path {
+        &self.config
+    }
+
+    /// Whether the settings are in the home folder, under their usual name.
+    pub fn has_usual_config(&self) -> bool {
+        self.config == self.dir.join(CONFIG)
     }
 
     pub fn database(&self) -> PathBuf {
-        self.dir.join("ipclip.db")
+        self.dir.join("beam.db")
     }
 
     pub fn device_key(&self) -> PathBuf {
@@ -63,17 +78,30 @@ impl Home {
     }
 
     pub fn socket(&self) -> PathBuf {
-        self.dir.join("ipclip.sock")
+        self.dir.join("beam.sock")
     }
 
     /// Holds the content of larger items.
-    pub fn cache(&self) -> PathBuf {
-        self.dir.join("cache")
+    pub fn content(&self) -> PathBuf {
+        self.dir.join("content")
     }
 
     pub fn log(&self) -> PathBuf {
-        self.dir.join("ipclip.log")
+        self.dir.join("beam.log")
     }
+}
+
+const CONFIG: &str = "config.toml";
+
+/// Creates a folder that only its owner can read.
+fn create_private(folder: &Path) -> Result<()> {
+    let create = || {
+        if let Some(parent) = folder.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        DirBuilder::new().mode(0o700).recursive(true).create(folder)
+    };
+    create().with_context(|| format!("can't create {}", folder.display()))
 }
 
 /// A number of bytes, written like `100MB`.
@@ -127,14 +155,6 @@ impl From<Size> for String {
     }
 }
 
-/// Which items are kept for a peer that can't be reached.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CacheMode {
-    All,
-    Latest,
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -142,10 +162,9 @@ pub struct Config {
     pub port: u16,
     pub listen: IpAddr,
     pub addresses: Vec<String>,
+    pub public_urls: Vec<String>,
     pub encryption: bool,
     pub max_item_size: Size,
-    pub cache_size: Size,
-    pub cache_mode: CacheMode,
     pub max_concurrent_peers: usize,
     pub retry_delays_seconds: Vec<u64>,
     pub denied_retry_minutes: u64,
@@ -154,7 +173,6 @@ pub struct Config {
     pub poll_interval_ms: u64,
     pub replay_interval_ms: u64,
     pub replay_pause_seconds: u64,
-    pub history_days: u32,
     pub unsent_days: u32,
 }
 
@@ -165,10 +183,9 @@ impl Default for Config {
             port: net::DEFAULT_PORT,
             listen: Ipv4Addr::UNSPECIFIED.into(),
             addresses: Vec::new(),
+            public_urls: Vec::new(),
             encryption: true,
             max_item_size: Size(100_000_000),
-            cache_size: Size(250_000_000),
-            cache_mode: CacheMode::All,
             max_concurrent_peers: 5,
             retry_delays_seconds: vec![2, 5, 15, 30, 60],
             denied_retry_minutes: 60,
@@ -177,7 +194,6 @@ impl Default for Config {
             poll_interval_ms: 400,
             replay_interval_ms: 1000,
             replay_pause_seconds: 10,
-            history_days: 30,
             unsent_days: 7,
         }
     }
@@ -187,7 +203,15 @@ impl Config {
     /// Reads the settings, writing a commented file with the defaults on first use.
     pub fn load(home: &Home) -> Result<Self> {
         if !home.config().exists() {
-            util::write_private(&home.config(), template(&Self::default()).as_bytes())?;
+            if let Some(folder) = home.config().parent().filter(|folder| !folder.exists()) {
+                create_private(folder)?;
+            }
+            let text = template(&Self::default());
+            if home.config().is_symlink() {
+                util::write_private(home.config(), text.as_bytes())?;
+            } else {
+                util::create_private(home.config(), text.as_bytes())?;
+            }
         }
         Self::parse(&read(home)?).with_context(|| {
             format!(
@@ -209,15 +233,13 @@ impl Config {
         for address in &self.addresses {
             net::normalize(address, self.port)?;
         }
+        for url in &self.public_urls {
+            ensure!(
+                net::is_url(&net::normalize(url, self.port)?),
+                "\"{url}\" is not a URL. Write it like https://beam.example.com"
+            );
+        }
         ensure!(self.max_item_size.0 > 0, "max_item_size can't be 0");
-        ensure!(
-            self.max_item_size.0 <= self.cache_size.0 / 2,
-            "max_item_size ({}) can't be more than half of cache_size ({}), because the cache has \
-             to hold the item on the clipboard and the next one. Raise cache_size first, or choose \
-             a smaller limit",
-            self.max_item_size,
-            self.cache_size
-        );
         ensure!(
             (1..=100).contains(&self.max_concurrent_peers),
             "max_concurrent_peers must be between 1 and 100"
@@ -248,10 +270,15 @@ impl Config {
             "replay_pause_seconds can't be more than 3600"
         );
         ensure!(
-            (1..=3650).contains(&self.history_days) && (1..=3650).contains(&self.unsent_days),
-            "history_days and unsent_days must be between 1 and 3650"
+            (1..=3650).contains(&self.unsent_days),
+            "unsent_days must be between 1 and 3650"
         );
         Ok(())
+    }
+
+    /// How long a copy is kept for a peer that can't get it, unless there is a history.
+    pub fn retry_window(&self) -> Duration {
+        Duration::from_secs(self.retry_delays_seconds.iter().sum())
     }
 
     /// Every setting with its current value, in file order.
@@ -301,7 +328,7 @@ impl Config {
         document[key] = Item::Value(new);
         let text = document.to_string();
         Self::parse(&text).with_context(|| format!("{key} was not changed"))?;
-        util::write_private(&home.config(), text.as_bytes())
+        util::write_private(home.config(), text.as_bytes())
     }
 }
 
@@ -359,8 +386,8 @@ fn suggested_name() -> String {
 
 fn template(config: &Config) -> String {
     format!(
-        r#"# ipclip settings. Change them here or with `ipclip config set <name> <value>`,
-# then run `ipclip restart`.
+        r#"# beam settings. Change them here or with `beam config set <name> <value>`,
+# then run `beam restart`.
 
 # This device's name, suggested to other devices when pairing.
 name = "{name}"
@@ -373,22 +400,21 @@ listen = "{listen}"
 # Leave empty to detect them: local network first, then Tailscale.
 addresses = []
 
+# URLs at which a tunnel or proxy that you run makes this device reachable from anywhere, like
+# "https://beam.example.com". Other devices try them after the addresses above.
+public_urls = []
+
 # Ask other devices to encrypt what they send here.
 encryption = {encryption}
 
-# The largest item to send or receive, and the most space the cache may use. The cache must be at
-# least twice as large as the largest item.
+# The largest item to sync, or to receive on the clipboard. Files sent into a folder have no limit.
 max_item_size = "{max_item_size}"
-cache_size = "{cache_size}"
-
-# What to keep for a device that can't be reached: "all" items, or only the "latest".
-cache_mode = "{cache_mode}"
 
 # How many devices to send to at the same time.
 max_concurrent_peers = {max_concurrent_peers}
 
-# When to try again after failing to reach a device. After the last one, ipclip waits until the
-# device is back or something new is copied.
+# When to try again after failing to send a copy. After the last one it is dropped, unless
+# `beam history` is on: then the device gets it once it is back.
 retry_delays_seconds = {retry_delays_seconds:?}
 
 # When to try again after a device declined an item, if it doesn't say sooner that it is ready.
@@ -407,8 +433,7 @@ poll_interval_ms = {poll_interval_ms}
 replay_interval_ms = {replay_interval_ms}
 replay_pause_seconds = {replay_pause_seconds}
 
-# How long to keep the list of synced items, and items that could not be sent.
-history_days = {history_days}
+# With `beam history` on, how long to keep copies for a device that is away.
 unsent_days = {unsent_days}
 "#,
         name = config.name,
@@ -416,11 +441,6 @@ unsent_days = {unsent_days}
         listen = config.listen,
         encryption = config.encryption,
         max_item_size = config.max_item_size,
-        cache_size = config.cache_size,
-        cache_mode = match config.cache_mode {
-            CacheMode::All => "all",
-            CacheMode::Latest => "latest",
-        },
         max_concurrent_peers = config.max_concurrent_peers,
         retry_delays_seconds = config.retry_delays_seconds,
         denied_retry_minutes = config.denied_retry_minutes,
@@ -429,7 +449,6 @@ unsent_days = {unsent_days}
         poll_interval_ms = config.poll_interval_ms,
         replay_interval_ms = config.replay_interval_ms,
         replay_pause_seconds = config.replay_pause_seconds,
-        history_days = config.history_days,
         unsent_days = config.unsent_days,
     )
 }
@@ -451,14 +470,14 @@ mod tests {
         assert_eq!(Config::load(&home).unwrap(), Config::default());
         let mode = |path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(home.dir().clone()), 0o700);
-        assert_eq!(mode(home.config()), 0o600);
+        assert_eq!(mode(home.config().to_owned()), 0o600);
     }
 
     #[test]
     fn set_keeps_comments_and_other_settings() {
         let (_temp, home) = home();
         let text = "# mine\nport = 7000 # chosen by me\nname = \"a\"\n";
-        util::write_private(&home.config(), text.as_bytes()).unwrap();
+        util::write_private(home.config(), text.as_bytes()).unwrap();
         Config::set(&home, "port", "7001").unwrap();
         Config::set(&home, "encryption", "off").unwrap();
         Config::set(&home, "addresses", "10.0.0.2, mac.local:9000").unwrap();
@@ -468,10 +487,10 @@ mod tests {
         assert!(!config.encryption);
         assert_eq!(config.addresses, ["10.0.0.2", "mac.local:9000"]);
         Config::set(&home, "retry_delays_seconds", "1 2").unwrap();
-        Config::set(&home, "cache_mode", "latest").unwrap();
+        Config::set(&home, "public_urls", "https://beam.example.com").unwrap();
         let config = Config::load(&home).unwrap();
         assert_eq!(config.retry_delays_seconds, [1, 2]);
-        assert_eq!(config.cache_mode, CacheMode::Latest);
+        assert_eq!(config.public_urls, ["https://beam.example.com"]);
         let entries = config.entries().unwrap();
         assert!(entries.contains(&("retry_delays_seconds".into(), "1, 2".into())));
     }
@@ -491,7 +510,8 @@ mod tests {
             ("max_item_size", "lots"),
             ("listen", "somewhere"),
             ("addresses", "7568"),
-            ("cache_mode", "some"),
+            ("public_urls", "10.0.0.2"),
+            ("public_urls", "https://example.com/beam"),
             ("retry_delays_seconds", "0"),
             ("retry_delays_seconds", "soon"),
             ("min_battery_percent", "101"),
@@ -504,19 +524,37 @@ mod tests {
     }
 
     #[test]
-    fn an_item_limit_too_large_for_the_cache_is_explained() {
-        let (_temp, home) = home();
-        for size in ["300MB", "126MB"] {
-            let error = Config::set(&home, "max_item_size", size).unwrap_err();
-            let error = format!("{error:#}");
-            assert!(
-                error.contains("more than half of cache_size (250MB)"),
-                "{error}"
-            );
+    fn the_settings_can_be_in_another_file() {
+        let (temp, home) = home();
+        let file = temp.path().join("new/folder/beam.toml");
+        let other = home.clone().with_config(&file).unwrap();
+        assert!(home.has_usual_config() && !other.has_usual_config());
+        Config::set(&other, "port", "7001").unwrap();
+        assert!(file.exists() && !home.config().exists());
+        assert_eq!(Config::load(&other).unwrap().port, 7001);
+
+        let relative = home.clone().with_config(Path::new("beam.toml")).unwrap();
+        assert!(relative.config().is_absolute());
+        let error = home.clone().with_config(temp.path()).unwrap_err();
+        assert!(error.to_string().contains("is a folder"), "{error}");
+    }
+
+    #[test]
+    fn a_link_to_the_settings_is_kept() {
+        let (temp, home) = home();
+        for (link, target) in [("a.toml", "exists.toml"), ("b.toml", "missing.toml")] {
+            let [link, file] = [link, target].map(|name| temp.path().join(name));
+            if target == "exists.toml" {
+                fs::write(&file, "port = 7000\n").unwrap();
+            }
+            // Relative to the folder of the link, like dotfile managers make them.
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            let home = home.clone().with_config(&link).unwrap();
+            Config::set(&home, "port", "7001").unwrap();
+            assert!(link.symlink_metadata().unwrap().is_symlink(), "{target}");
+            let written = fs::read_to_string(&file).unwrap();
+            assert!(written.contains("port = 7001"), "{target}");
         }
-        Config::set(&home, "max_item_size", "125MB").unwrap();
-        Config::set(&home, "cache_size", "1GB").unwrap();
-        Config::set(&home, "max_item_size", "300MB").unwrap();
     }
 
     #[test]

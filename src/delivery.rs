@@ -112,7 +112,7 @@ impl Delivery {
     }
 }
 
-/// Delivers to one peer. What is left to send is in the database, so nothing is lost when ipclip
+/// Delivers to one peer. What is left to send is in the database, so nothing is lost when beam
 /// stops.
 struct Worker<L> {
     peer: i64,
@@ -186,6 +186,9 @@ impl<L: Link> Worker<L> {
                         failures = 0;
                     }
                     let delay = delays.get(failures).copied();
+                    if delay.is_none() {
+                        self.give_up();
+                    }
                     failures += 1;
                     delay.map(|seconds| Instant::now() + Duration::from_secs(seconds))
                 }
@@ -206,8 +209,17 @@ impl<L: Link> Worker<L> {
         }
     }
 
+    /// Drops the copies that were tried often enough, unless there is a history to catch up from.
+    fn give_up(&self) {
+        if let Err(error) = self.node.store.give_up() {
+            tracing::error!("can't update the queue: {error:#}");
+        }
+    }
+
     async fn go_through_queue(&mut self) -> Result<Outcome> {
         let mut progress = false;
+        // This device may have slept for longer than copies are kept.
+        self.node.store.give_up_late()?;
         loop {
             let _slot = self.slots.acquire().await;
             // Read again for every item: its address, name or settings may have changed.
@@ -225,7 +237,7 @@ impl<L: Link> Worker<L> {
                 self.announce = false;
                 progress = true;
             }
-            if self.node.db.paused()? {
+            if self.node.db.switches()?.paused {
                 return Ok(Outcome::Done);
             }
             let Some(offer) = self.node.db.next_to_send(self.peer)? else {
@@ -235,7 +247,7 @@ impl<L: Link> Worker<L> {
             let (status, reason) = match self.send(&peer, &offer).await {
                 Ok(Sent::Answered(Answer::Accept | Answer::AlreadyHave)) => (Status::Sent, None),
                 Ok(Sent::Answered(Answer::Deny { reason })) => {
-                    tracing::info!("{name} declined {id} for now: {reason}");
+                    tracing::debug!("{name} declined {id} for now: {reason}");
                     return Ok(Outcome::Declined(reason));
                 }
                 Ok(Sent::Answered(Answer::TooLarge { limit })) => {
@@ -246,23 +258,25 @@ impl<L: Link> Worker<L> {
                     let reason = format!("{name} can't use this kind of item");
                     (Status::Skipped, Some(reason))
                 }
-                Ok(Sent::Gone) => (Status::Expired, Some("its content is gone".into())),
+                Ok(Sent::Answered(Answer::ClipboardOff)) => {
+                    self.node.db.clipboard_is_off(self.peer)?;
+                    (Status::Skipped, Some("clipboard sync is off there".into()))
+                }
+                Ok(Sent::Lost(reason)) => (Status::Expired, Some(reason)),
+                Ok(Sent::Cancelled) => continue,
                 // Sending it again would only hold up the items after it.
                 Err(CallError::Refused(refusal @ Refusal::Invalid(_))) => {
                     (Status::Skipped, Some(refusal.to_string()))
                 }
                 Err(error) => {
-                    tracing::warn!("did not send {id} to {name}: {error}");
+                    tracing::warn!("could not send to {name}: {}", error.for_log());
                     let reason = error.to_string();
                     return Ok(Outcome::Failed { reason, progress });
                 }
             };
-            match &reason {
-                None => tracing::info!("sent {id} to {name}"),
-                Some(reason) => tracing::info!("did not send {id} to {name}: {reason}"),
-            }
+            tracing::debug!("{id} for {name}: {}", status.name());
             self.node
-                .cache
+                .store
                 .settle(id, self.peer, status, reason.as_deref())?;
             progress = true;
         }
@@ -270,38 +284,50 @@ impl<L: Link> Worker<L> {
 
     /// Offers an item and sends its content if the peer accepts.
     async fn send(&self, peer: &Peer, offer: &Offer) -> Result<Sent, CallError> {
-        let answer = self.link.offer(peer, offer).await?;
+        let (answer, address) = self.link.offer(peer, offer).await?;
         if answer == Answer::Accept {
+            // From here on it is kept until it arrived, however long that takes.
+            if !self.node.db.start_sending(&offer.id, peer.id)? {
+                return Ok(Sent::Cancelled);
+            }
             let (node, offer) = (self.node.clone(), offer.clone());
             let id = offer.id.clone();
             let content = tokio::task::spawn_blocking(move || payload(&node, &offer))
                 .await
                 .map_err(anyhow::Error::from)??;
-            let Some(content) = content else {
-                return Ok(Sent::Gone);
-            };
-            self.link.send_content(peer, &id, content).await?;
+            match content {
+                Ok(content) => self.link.send_content(peer, &address, &id, content).await?,
+                Err(reason) => return Ok(Sent::Lost(reason)),
+            }
         }
         Ok(Sent::Answered(answer))
     }
 }
 
-/// The content of an item from the cache, or `None` if it isn't there any more.
-fn payload(node: &Node, offer: &Offer) -> Result<Option<Payload>> {
-    if files(&offer.parts).is_none() {
-        let content = node.cache.read(&offer.id)?;
-        return Ok(content.map(|content| Bytes::from(content).into()));
-    }
-    match node.cache.files(&offer.id)? {
-        Some(paths) => Ok(Some(Archive::of(&paths)?.into())),
-        None => Ok(None),
-    }
+/// The content of an item, or why it can't be sent any more.
+fn payload(node: &Node, offer: &Offer) -> Result<Result<Payload, String>> {
+    let gone = || Err("its content is gone".to_owned());
+    let Some(part) = files(&offer.parts) else {
+        let content = node.store.read(&offer.id)?;
+        return Ok(content.map_or_else(gone, |content| Ok(Bytes::from(content).into())));
+    };
+    let Some(paths) = node.store.files(&offer.id)? else {
+        return Ok(gone());
+    };
+    // Files from the history are still where the user has them.
+    Ok(match Archive::of(&paths) {
+        Ok(archive) if archive.part() == *part => Ok(archive.into()),
+        Ok(_) => Err("its files changed in the meantime".into()),
+        Err(error) => Err(format!("{error:#}")),
+    })
 }
 
 enum Sent {
     Answered(Answer),
-    /// The content could not be sent, because it isn't there any more.
-    Gone,
+    /// The content can't be sent any more, and why.
+    Lost(String),
+    /// It isn't meant to be sent any more.
+    Cancelled,
 }
 
 #[cfg(test)]
@@ -311,7 +337,9 @@ mod tests {
     use super::*;
     use crate::config::{Config, Home};
     use crate::db::NewPeer;
+    use crate::history::Filter;
     use crate::protocol::{Format, Part};
+    use crate::util::now_ms;
 
     /// A peer that records when it is contacted, in seconds since the start.
     struct FakeLink {
@@ -348,11 +376,18 @@ mod tests {
             self.contact().map(drop)
         }
 
-        async fn offer(&self, _: &Peer, _: &Offer) -> Result<Answer, CallError> {
-            self.contact()
+        async fn offer(&self, _: &Peer, _: &Offer) -> Result<(Answer, String), CallError> {
+            self.contact().map(|answer| (answer, "first".into()))
         }
 
-        async fn send_content(&self, _: &Peer, _: &str, content: Payload) -> Result<(), CallError> {
+        async fn send_content(
+            &self,
+            _: &Peer,
+            address: &str,
+            _: &str,
+            content: Payload,
+        ) -> Result<(), CallError> {
+            assert_eq!(address, "first");
             let Payload::Data(content) = content else {
                 panic!("these tests only copy text");
             };
@@ -371,6 +406,12 @@ mod tests {
 
     impl Setup {
         fn new() -> Self {
+            let setup = Self::without_history();
+            setup.node.store.start_history(None).unwrap();
+            setup
+        }
+
+        fn without_history() -> Self {
             let temp = tempfile::tempdir().unwrap();
             let home = Home::open(Some(temp.path().join("home"))).unwrap();
             Config::set(&home, "name", "here").unwrap();
@@ -379,11 +420,13 @@ mod tests {
                 key: &[1; 32],
                 name: "laptop",
                 encryption: true,
+                clipboard: true,
                 max_item_size: 100,
                 typed_address: None,
                 addresses: &[],
             };
             node.db.save_peer(&peer).unwrap();
+            node.store.set_clipboard(true).unwrap();
             let link = Arc::new(FakeLink {
                 start: Instant::now(),
                 answer: Mutex::default(),
@@ -409,15 +452,18 @@ mod tests {
         }
 
         fn copy(&mut self, text: &str) {
+            self.copy_from(text, now_ms());
+        }
+
+        fn copy_from(&mut self, text: &str, copied_at: i64) {
             self.copies += 1;
             let offer = Offer {
                 id: format!("item{}", self.copies),
-                copied_at: self.copies,
+                copied_at,
                 parts: vec![Part::data(Format::Text, text.len() as u64)],
                 manual: false,
             };
-            let added = self.node.cache.add_copy(&offer, text.as_bytes());
-            assert!(added.unwrap());
+            self.node.store.add_copy(&offer, text.as_bytes()).unwrap();
             self.tell(Event::Copied);
         }
 
@@ -427,10 +473,10 @@ mod tests {
 
         /// The status and reason of every item, oldest first.
         fn statuses(&self) -> Vec<(String, String)> {
-            let syncs = self.node.db.syncs(None, None, 100).unwrap();
-            let statuses = syncs.into_iter().rev();
-            statuses
-                .map(|sync| (sync.status, sync.reason.unwrap_or_default()))
+            let entries = self.node.store.entries(&Filter::default()).unwrap();
+            let deliveries = entries.into_iter().rev().flat_map(|entry| entry.to);
+            deliveries
+                .map(|delivery| (delivery.status, delivery.reason.unwrap_or_default()))
                 .collect()
         }
     }
@@ -522,5 +568,51 @@ mod tests {
         let skipped = "over the size limit of laptop (2B)".to_owned();
         let expected = [("skipped".into(), skipped), ("sent".into(), String::new())];
         assert_eq!(setup.statuses(), expected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_a_history_a_copy_is_dropped_after_the_last_try() {
+        let mut setup = Setup::without_history();
+        let left = |setup: &Setup| {
+            let db = setup.node.db.lock();
+            db.query_row("SELECT count(*) FROM deliveries", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        // As if it was copied when the tries started. Only the clock of the test is fast.
+        setup.copy_from("one", now_ms() - 112_001);
+        after(111).await;
+        assert_eq!(left(&setup), 1);
+        after(2).await;
+        assert_eq!(setup.link.tried(), [0, 2, 7, 22, 52, 112]);
+        assert_eq!(left(&setup), 0);
+
+        // One that arrives with a retry is gone from here too.
+        setup.copy("two");
+        after(3).await;
+        setup.link.answer(Some(Answer::Accept));
+        after(10).await;
+        assert_eq!(setup.link.received(), ["two"]);
+        assert_eq!(left(&setup), 0);
+        assert!(setup.statuses().is_empty());
+        // Another reason for not getting it in time, like a long sleep.
+        setup.copy_from("three", now_ms() - 200_000);
+        after(1).await;
+        assert!(setup.link.received().is_empty());
+        assert_eq!(left(&setup), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_turned_clipboard_sync_off_gets_no_more_copies() {
+        let mut setup = Setup::new();
+        setup.link.answer(Some(Answer::ClipboardOff));
+        setup.copy("one");
+        after(1).await;
+        assert_eq!(setup.statuses()[0].0, "skipped");
+        assert!(!setup.node.db.peers().unwrap()[0].clipboard);
+        setup.copy("two");
+        after(10_000).await;
+        assert_eq!(setup.link.tried(), [0]);
     }
 }

@@ -6,6 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
@@ -21,8 +22,9 @@ use crate::config::Home;
 use crate::content::pipe::Interrupted;
 use crate::crypto::pairing::CODE_LIFETIME;
 use crate::db::Saved;
-use crate::delivery::Delivery;
-use crate::health::{Access, Health};
+use crate::delivery::{Delivery, Event};
+use crate::health::{ACCESS_ANSWER, Access, Health};
+use crate::history;
 use crate::node::Node;
 use crate::protocol::Part;
 use crate::receiving::{Arrived, Inbox, Incoming, Options, Transfer};
@@ -41,9 +43,17 @@ pub enum Ask {
     Receive(Options),
     /// Finds out what the system lets the background program do.
     Check,
+    /// Says that clipboard sync was turned on or off.
+    Switched,
+    /// Finds out whether the background program can save something in this folder.
+    TryFolder(PathBuf),
+    /// Puts something from the history on the clipboard.
+    Pick {
+        id: String,
+    },
 }
 
-/// What `ipclip receive` is told about an item.
+/// What `beam receive` is told about an item.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum News {
     /// Its content follows: pieces, an empty piece at the end, and whether it is complete. Has to
@@ -60,8 +70,17 @@ pub type Saving = Result<Vec<PathBuf>, String>;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Checked {
-    /// Why it can't read the clipboard.
-    pub clipboard_problem: Option<String>,
+    /// The state of clipboard sync, if it is on.
+    pub clipboard: Option<ClipboardChecked>,
+    /// The folders where files from approved peers are saved.
+    pub approved: Vec<(PathBuf, Access)>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ClipboardChecked {
+    /// Why the clipboard can't be read.
+    pub problem: Option<String>,
+    /// The folders from which copied files can be read only if the user allows it.
     pub folders: Vec<(PathBuf, Access)>,
 }
 
@@ -77,7 +96,10 @@ pub struct Contacted {
 pub struct Status {
     pub pid: u32,
     pub version: String,
+    pub port: u16,
     pub addresses: Vec<String>,
+    /// The settings file in use.
+    pub config: PathBuf,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -141,6 +163,9 @@ impl Connection {
     }
 }
 
+/// How long the user may take to allow access to a folder.
+const USER_ANSWER: Duration = Duration::from_secs(15);
+
 /// Far more than one chunk of a request.
 const MAX_PIECE: usize = 16 * 1024 * 1024;
 
@@ -153,7 +178,7 @@ async fn send(writer: &mut OwnedWriteHalf, message: &impl Serialize) -> Result<(
 async fn receive<T: DeserializeOwned>(reader: &mut BufReader<OwnedReadHalf>) -> Result<T> {
     let mut line = String::new();
     if reader.read_line(&mut line).await? == 0 {
-        bail!("the background program stopped answering. See what happened with: ipclip logs");
+        bail!("the background program stopped answering. See what happened with: beam logs");
     }
     Ok(serde_json::from_str(&line)?)
 }
@@ -174,7 +199,7 @@ pub async fn status(home: &Home) -> Result<Option<Status>> {
 
 pub async fn listen(home: &Home) -> Result<UnixListener> {
     if let Some(running) = status(home).await? {
-        bail!("ipclip is already running (process {})", running.pid);
+        bail!("beam is already running (process {})", running.pid);
     }
     let path = home.socket();
     // Left over from a run that was killed.
@@ -187,6 +212,8 @@ pub async fn listen(home: &Home) -> Result<UnixListener> {
 
 /// The parts of the background program that commands use.
 pub struct Parts {
+    /// The settings file in use.
+    pub config: PathBuf,
     pub node: Arc<Node>,
     pub server: Arc<Server>,
     pub delivery: Arc<Delivery>,
@@ -216,7 +243,9 @@ async fn answer(mut connection: Connection, parts: &Parts) -> Result<()> {
             let status = Status {
                 pid: std::process::id(),
                 version: env!("CARGO_PKG_VERSION").into(),
+                port: node.port,
                 addresses: node.addresses()?,
+                config: parts.config.clone(),
             };
             connection.send(&status).await
         }
@@ -230,7 +259,7 @@ async fn answer(mut connection: Connection, parts: &Parts) -> Result<()> {
             let outcome = async {
                 connection.send(&shown).await?;
                 let result: Result<Saved, String> = tokio::select! {
-                    result = result => result.unwrap_or_else(|_| Err("a newer `ipclip pair` replaced this one".into())),
+                    result = result => result.unwrap_or_else(|_| Err("a newer `beam pair` replaced this one".into())),
                     () = tokio::time::sleep(CODE_LIFETIME) => Err("the code expired".into()),
                     () = connection.closed() => return Ok(()),
                 };
@@ -252,7 +281,7 @@ async fn answer(mut connection: Connection, parts: &Parts) -> Result<()> {
             };
             let session = from.and_then(|from| {
                 let session = parts.inbox.open(options, from);
-                session.context("another `ipclip receive` is already running on this device")
+                session.context("another `beam receive` is already running on this device")
             });
             let session = session.map_err(|error| error.to_string());
             connection
@@ -272,19 +301,66 @@ async fn answer(mut connection: Connection, parts: &Parts) -> Result<()> {
                 }
             }
         }
-        Ask::Check => {
-            let board = parts.board.clone();
-            let problem = tokio::task::spawn_blocking(move || board.problem()).await?;
-            let checked = Checked {
-                clipboard_problem: problem.map(str::to_owned),
-                folders: parts.health.folder_access().await,
+        Ask::Check => connection.send(&check(parts).await?).await,
+        Ask::Switched => {
+            let (node, board) = (node.clone(), parts.board.clone());
+            let turn = move || {
+                board.turn(node.db.switches()?.clipboard);
+                Ok::<_, anyhow::Error>(())
             };
-            connection.send(&checked).await
+            tokio::task::spawn_blocking(turn).await??;
+            parts.replay.wake();
+            parts.delivery.tell_all(Event::Announce);
+            connection.send(&()).await
+        }
+        Ask::TryFolder(folder) => {
+            let access = parts.health.can_write(folder, USER_ANSWER).await;
+            connection.send(&access).await
+        }
+        Ask::Pick { id } => {
+            let (node, board) = (node.clone(), parts.board.clone());
+            let copy = move || history::copy_again(&node, &board, &id);
+            let copied = tokio::task::spawn_blocking(copy).await?;
+            if copied.is_ok() {
+                parts.delivery.tell_all(Event::Copied);
+            }
+            let copied = copied.map_err(|error| format!("{error:#}"));
+            connection.send(&copied).await
         }
     }
 }
 
-/// Passes something sent by hand on to `ipclip receive`. Dropping the transfer on an error tells
+async fn check(parts: &Parts) -> Result<Checked> {
+    let (node, health) = (&parts.node, &parts.health);
+    let clipboard = if node.db.switches()?.clipboard {
+        let board = parts.board.clone();
+        let problem = tokio::task::spawn_blocking(move || board.problem()).await?;
+        Some(ClipboardChecked {
+            problem: problem.map(str::to_owned),
+            folders: health.folder_access().await,
+        })
+    } else {
+        None
+    };
+    let mut approved: Vec<(PathBuf, Access)> = Vec::new();
+    for folder in node
+        .db
+        .approvals()?
+        .into_iter()
+        .filter_map(|approval| approval.folder)
+    {
+        if approved.iter().all(|(known, _)| *known != folder) {
+            let access = health.can_write(folder.clone(), ACCESS_ANSWER).await;
+            approved.push((folder, access));
+        }
+    }
+    Ok(Checked {
+        clipboard,
+        approved,
+    })
+}
+
+/// Passes something sent by hand on to `beam receive`. Dropping the transfer on an error tells
 /// the sender that receiving stopped.
 async fn hand_over(connection: &mut Connection, mut transfer: Transfer) -> Result<()> {
     let Connection { reader, writer } = connection;

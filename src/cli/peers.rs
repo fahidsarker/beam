@@ -20,7 +20,7 @@ pub enum Action {
     /// Set the addresses to try for a peer, in order
     Addresses {
         name: String,
-        /// Like 192.168.1.20 or 192.168.1.20:7568
+        /// Like 192.168.1.20, 192.168.1.20:7568 or https://beam.example.com
         #[arg(required_unless_present = "auto", conflicts_with = "auto")]
         addresses: Vec<String>,
         /// Use the addresses the peer announces
@@ -75,6 +75,7 @@ pub fn as_json(db: &Db, peer: &Peer) -> Result<serde_json::Value> {
         "addresses": peer.addresses,
         "automatic_addresses": peer.auto_addresses,
         "encryption": peer.encryption,
+        "clipboard": peer.clipboard,
         "max_item_size": Size(peer.max_item_size),
         "last_seen": peer.last_seen,
         "clock_offset_ms": peer.clock_offset_ms,
@@ -85,7 +86,7 @@ pub fn as_json(db: &Db, peer: &Peer) -> Result<serde_json::Value> {
 fn list(db: &Db) -> Result<()> {
     let peers = db.peers()?;
     if peers.is_empty() {
-        println!("You have no peers yet. Pair a device with: ipclip pair");
+        println!("You have no peers yet. Pair a device with: beam pair");
         return Ok(());
     }
     let width = peers
@@ -95,15 +96,17 @@ fn list(db: &Db) -> Result<()> {
         .unwrap_or(0)
         .max(4);
     println!(
-        "{:<width$}  {:<15}  {:<10}  {:<8}  ADDRESSES",
-        "NAME", "SEEN", "ENCRYPTION", "MAX ITEM"
+        "{:<width$}  {:<15}  {:<10}  {:<9}  {:<8}  ADDRESSES",
+        "NAME", "SEEN", "ENCRYPTION", "CLIPBOARD", "MAX ITEM"
     );
+    let on = |on| if on { "on" } else { "off" };
     for peer in peers {
         println!(
-            "{:<width$}  {:<15}  {:<10}  {:<8}  {}{}",
+            "{:<width$}  {:<15}  {:<10}  {:<9}  {:<8}  {}{}",
             peer.name,
             ago(peer.last_seen),
-            if peer.encryption { "on" } else { "off" },
+            on(peer.encryption),
+            on(peer.clipboard),
             Size(peer.max_item_size).to_string(),
             peer.addresses.join(", "),
             if peer.auto_addresses {

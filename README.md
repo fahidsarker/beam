@@ -1,35 +1,38 @@
-# ipclip
+# beam
 
-Copy on one device, paste on your others.
+Beam any files anywhere.
 
-ipclip runs in the background on each of your Macs. When you copy text, an image or files, it sends
-them directly to your paired devices, without a server in between. Devices that were asleep or
-offline catch up when they return. You can also send any file or folder by hand.
+beam sends files, folders and text directly between your own devices, at home or over the internet,
+without a server in between. A device can receive while you use it for something else, from the
+devices you choose. If you like, beam also syncs the clipboard and keeps a history of it.
 
 - [Install](#install)
 - [Set up](#set-up)
-- [Send files and folders by hand](#send-files-and-folders-by-hand)
+- [Send and receive](#send-and-receive)
+- [Always receive from a device](#always-receive-from-a-device)
+- [Reach a device over the internet](#reach-a-device-over-the-internet)
+- [Sync the clipboard](#sync-the-clipboard)
+- [Keep a history](#keep-a-history)
 - [Commands](#commands)
 - [Settings](#settings)
-- [What is synced](#what-is-synced)
 - [Security](#security)
 - [Troubleshooting](#troubleshooting)
 - [Uninstall](#uninstall)
 
 ## Install
 
-ipclip needs macOS and, to build it, [Rust](https://rustup.rs) 1.90 or newer.
+beam needs macOS and, to build it, [Rust](https://rustup.rs) 1.90 or newer.
 
 ```sh
 cargo install --path . --locked
 ```
 
-This puts `ipclip` in `~/.cargo/bin`. Install it on every device you want to use.
+This puts `beam` in `~/.cargo/bin`. Install it on every device you want to use.
 
 To complete commands with the Tab key, add this to `~/.zshrc`, after `compinit`:
 
 ```sh
-source <(ipclip completions zsh)
+source <(beam completions zsh)
 ```
 
 `bash`, `fish`, `elvish` and `powershell` work too.
@@ -39,34 +42,29 @@ source <(ipclip completions zsh)
 Run this on each device and answer the questions:
 
 ```sh
-ipclip setup
+beam setup
 ```
 
-It asks for the device's name, how others can reach it, whether to encrypt, and whether to start at
-login. On the last question, let the first device show a pairing code. On the second device, say
-that the other one already shows a code, and type it in.
+On the last question, let the first device show a pairing code. On the second device, say that the
+other one already shows a code, and type it in.
 
 You can do the same without `setup`:
 
 ```sh
-ipclip start                             # on both
-ipclip pair                              # on the first: shows a code
-ipclip pair 192.168.1.20 1234-5678       # on the second: uses it
+beam start                             # on both
+beam pair                              # on the first: shows a code
+beam pair 192.168.1.20 1234-5678       # on the second: uses it
 ```
 
-A code works once, for 5 minutes, while `ipclip pair` is open.
+A code works once, for 5 minutes, while `beam pair` is open.
 
-The first time you copy files from a folder like Desktop, macOS asks whether ipclip may read it.
-Allow it, then copy the files again.
+## Send and receive
 
-## Send files and folders by hand
-
-`ipclip send` can send anything, of any size, to a paired device that is running `ipclip receive`.
-Both clipboards stay as they are.
+`beam send` can send anything, of any size, to a paired device that is running `beam receive`.
 
 ```sh
-ipclip receive ./output                  # on the receiving device
-ipclip send work-mac ./dir photo.jpg     # on the sending device
+beam receive ./output                  # on the receiving device
+beam send work-mac ./dir photo.jpg     # on the sending device
 ```
 
 This creates `output/dir` and `output/photo.jpg`. Existing files are never replaced: a second `dir`
@@ -74,17 +72,140 @@ becomes `dir (2)`.
 
 | Sending | |
 |---|---|
-| `ipclip send work-mac` | Sends what is on the clipboard |
-| `ipclip send work-mac --text "hello"` | Sends text. It is saved as `text.txt` |
+| `beam send work-mac` | Sends what is on the clipboard |
+| `beam send work-mac --text "hello"` | Sends text. It is saved as `text.txt` |
 
 | Receiving | |
 |---|---|
-| `ipclip receive ./output --once` | Stops after one transfer, instead of at Ctrl+C |
-| `ipclip receive ./output --from laptop` | Only accepts items from `laptop` |
-| `ipclip receive --clipboard` | Puts items on the clipboard. The limit for copied items applies |
-| `ipclip receive ./output --clipboard` | Saves files in the folder and also puts them on the clipboard. Text and images only go to the clipboard |
+| `beam receive ./output --once` | Stops after one transfer, instead of at Ctrl+C |
+| `beam receive ./output --from laptop` | Only accepts items from `laptop` |
+| `beam receive --clipboard` | Puts items on the clipboard. The limit for copied items applies |
+| `beam receive ./output --clipboard` | Saves files in the folder and also puts them on the clipboard. Text and images only go to the clipboard |
 
-A transfer that breaks off leaves nothing behind and has to be started again.
+If the other device can't be reached or doesn't accept the transfer, `beam send` says so and stops.
+Nothing is sent later. A transfer that breaks off leaves nothing behind and has to be started again.
+
+Received files are marked as downloaded, so macOS checks programs before it opens them for the first
+time. Extra attributes, like Finder tags, are not sent.
+
+## Always receive from a device
+
+Name a device once, and beam accepts what it sends from then on, without an open `beam receive`:
+
+```sh
+beam receive ./inbox --auto-approve-from laptop
+```
+
+The command returns right away, and the choice survives restarts. Repeat `--auto-approve-from` to
+name several devices. Use `--clipboard` with or instead of a folder, as above.
+
+```sh
+beam receive --list                    # shows the devices and where their items go
+beam receive --stop-from laptop        # ends it
+```
+
+- To change the folder, run the first command again.
+- If you also have a `beam receive` open, it gets the items first.
+- If the folder is gone, for example because its disk is unplugged, transfers are declined. beam
+  doesn't create it again.
+- For folders like Desktop and Documents, macOS asks once whether beam may use them.
+
+## Reach a device over the internet
+
+If both devices are in a VPN like Tailscale, there is nothing to do: beam finds those addresses.
+
+Otherwise, run a tunnel or a web proxy that leads to beam, and give its URL to the other device. The
+URL works wherever an address does:
+
+```sh
+beam pair https://beam.example.com 1234-5678
+beam peers addresses work-mac 192.168.1.20 https://beam.example.com
+```
+
+beam tries addresses in order, so here the local network goes first. To have a device tell its peers
+about its URL by itself, run this on it:
+
+```sh
+beam config set public_urls https://beam.example.com
+beam restart
+```
+
+**[Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/)**,
+for a domain that is on Cloudflare:
+
+```sh
+cloudflared tunnel login
+cloudflared tunnel create beam
+cloudflared tunnel route dns beam beam.example.com
+cloudflared tunnel run --url http://localhost:7568 beam
+```
+
+**[Caddy](https://caddyserver.com)**, on a computer that can be reached from the internet. This is
+the whole `Caddyfile`:
+
+```
+beam.example.com {
+    reverse_proxy localhost:7568
+}
+```
+
+- beam needs a host name of its own. `https://example.com/beam` doesn't work.
+- Large files are sent in pieces of 32MB, so the proxy has to allow uploads of 33MB. Cloudflare and
+  Caddy do. In nginx, set `client_max_body_size 40m;`.
+- Don't put a login page or a bot check in front of it.
+- What goes through a URL is always encrypted by beam itself, so the tunnel can't read it.
+
+## Sync the clipboard
+
+Copy on one device, paste on the others. This is off until you turn it on, on each device that
+should take part:
+
+```sh
+beam clipboard on
+```
+
+| | |
+|---|---|
+| `beam clipboard` | Shows whether it is on |
+| `beam clipboard off` | Stops it. beam no longer looks at the clipboard |
+| `beam clipboard sync`, `beam clipboard sync laptop` | Contacts all peers, or one, now and sends what they missed |
+| `beam clipboard pause`, `beam clipboard resume` | Stops syncing for a while |
+
+- **Text** is synced with its formatting (HTML and RTF), and **images** as PNG.
+- **Files** are synced up to the size limit, as they were when you copied them.
+- **Folders** are not. Send them by hand. `.app` bundles are folders too.
+- **Passwords** and other items that a password manager marks as private are never sent or stored.
+- **Nothing is passed on.** Only the device where you copied something sends it.
+
+If a device can't be reached, beam tries again for about 2 minutes and then drops the copy. With the
+history on, the device gets what it missed when it is back, for up to 7 days.
+
+The first time you copy files from a folder like Desktop, macOS asks whether beam may read it.
+Allow it, then copy the files again.
+
+## Keep a history
+
+```sh
+beam history on                        # holds up to 250MB
+beam history on --size 1GB             # or as much as you like
+```
+
+Then `beam history` lists the newest items. Choose one with the arrow keys and press Enter to copy
+it again. Esc leaves.
+
+The history keeps what you copy while clipboard sync is on, what arrives from other devices, and
+text and images you send by hand. Of files that you send or receive by hand it only keeps where they
+are. When it is full, the oldest items go first.
+
+| | |
+|---|---|
+| `beam history --peer laptop` | Prints what was sent to and received from `laptop` |
+| `beam history --status failed` | Prints what didn't arrive, and why |
+| `beam history -n 50` | Prints the last 50 items |
+| `beam history off` | Stops keeping new items. What is there stays |
+| `beam history clear` | Deletes everything in it |
+
+While the history is off, beam keeps no record of what was sent and received.
 
 ## Commands
 
@@ -92,34 +213,32 @@ A transfer that breaks off leaves nothing behind and has to be started again.
 |---|---|
 | `setup` | Sets up this device step by step |
 | `start`, `stop`, `restart` | Controls the background program. `start` also starts it at every login, `stop` turns that off |
-| `status` | Shows whether ipclip is running, and its peers |
-| `logs`, `logs --follow` | Shows what ipclip has been doing |
+| `status` | Shows whether beam is running, what is turned on, and its peers |
+| `logs`, `logs --follow` | Shows what beam has been doing. File names and content are never logged |
 | `doctor` | Finds problems and says how to fix them |
 | `pair` | Pairs with another device |
 | `peers` | Lists your paired devices |
 | `peers rename <name> <new-name>` | Changes what a peer is called on this device |
 | `peers addresses <name> <address>...` | Sets where to reach a peer, in order. `--auto` goes back to what it announces |
 | `peers remove <name>` | Unpairs a device |
-| `send`, `receive` | Sends files, folders, text or the clipboard by hand |
-| `syncs` | Lists what was sent and received, and what is waiting. Filter with `--peer` and `--status` |
-| `syncs clear` | Deletes that list. `--pending` also gives up on items that weren't sent yet |
-| `sync <peer>`, `sync --all` | Contacts a peer now and sends what it missed |
-| `pause`, `resume` | Stops syncing for a while. Items wait until you resume |
-| `cleanup` | Removes old entries and files now, instead of once a day |
+| `send`, `receive` | [Sends and receives](#send-and-receive) files, folders, text or the clipboard |
+| `clipboard` | [Syncs the clipboard](#sync-the-clipboard) |
+| `history` | [Shows the history](#keep-a-history) |
+| `cleanup` | Removes expired items and unneeded files now, instead of once a day |
 | `config`, `config get`, `config set` | Shows and changes settings |
 | `completions <shell>` | Prints a script for completing commands |
-| `uninstall` | Stops ipclip and deletes its data |
+| `uninstall` | Stops beam and deletes its data |
 
-`status`, `peers`, `syncs`, `config` and `doctor` print JSON with `--json`. Every command has
-`--help`.
+`status`, `peers`, `receive --list`, `history`, `config` and `doctor` print JSON with `--json`.
+Every command has `--help`.
 
 ## Settings
 
-Settings are in `~/.config/ipclip/config.toml`, with an explanation of each one. Change them there or
-with `ipclip config set`, then run `ipclip restart`:
+Settings are in `~/.config/beam/config.toml`, with an explanation of each one. Change them there or
+with `beam config set`, then run `beam restart`:
 
 ```sh
-ipclip config set max_item_size 50MB
+beam config set max_item_size 50MB
 ```
 
 | Setting | Default | |
@@ -128,78 +247,91 @@ ipclip config set max_item_size 50MB
 | `port` | `7568` | The port to listen on |
 | `listen` | `0.0.0.0` | The network address to listen on. This means all |
 | `addresses` | empty | Where others can reach this device. Found automatically if empty |
+| `public_urls` | empty | URLs of your [tunnel or proxy](#reach-a-device-over-the-internet), tried after the addresses |
 | `encryption` | `true` | Whether others have to encrypt what they send here |
-| `max_item_size` | `100MB` | The largest item to send or receive. Several files count together |
-| `cache_size` | `250MB` | The most space for items that are waiting. At least twice `max_item_size` |
-| `cache_mode` | `all` | `latest` keeps only the newest item for a device that can't be reached |
+| `max_item_size` | `100MB` | The largest item to sync, or to receive on the clipboard. Several files count together |
 | `max_concurrent_peers` | `5` | How many devices to send to at the same time |
-| `retry_delays_seconds` | `2, 5, 15, 30, 60` | When to try again after a failure |
+| `retry_delays_seconds` | `2, 5, 15, 30, 60` | When to try again after failing to send a copy |
 | `denied_retry_minutes` | `60` | When to try again after a device declined |
 | `min_free_space` | `1GB` | Decline items that would leave less space than this |
-| `min_battery_percent` | `20` | Decline items below this level, unless charging |
+| `min_battery_percent` | `20` | Decline copies below this level, unless charging |
 | `poll_interval_ms` | `400` | How often to check the clipboard |
 | `replay_interval_ms` | `1000` | The time between items when catching up |
 | `replay_pause_seconds` | `10` | How long catching up waits after you copy something |
-| `history_days` | `30` | How long to keep the list of items |
-| `unsent_days` | `7` | How long to keep trying to send an item |
+| `unsent_days` | `7` | With the history on, how long to keep copies for a device that is away |
 
-To use another folder than `~/.config/ipclip`, set `IPCLIP_HOME` or add `--home <folder>`.
+### Another port
 
-## What is synced
+`start`, `restart` and `setup` take a port and save it as the `port` setting. If the port is taken,
+nothing changes:
 
-- **Text**, with its formatting (HTML and RTF).
-- **Images**, as PNG.
-- **Files**, up to the size limit. They arrive as they were when you copied them, even if you change
-  them afterwards. Received files stay available for pasting for a day if there is room.
-- **Not folders.** Send them by hand. `.app` bundles are folders too.
-- **Not passwords** and other items that a password manager marks as private. They are never sent or
-  stored.
-- **Nothing is passed on.** Only the device where you copied something sends it.
+```sh
+beam restart --port 7569
+```
 
-`ipclip syncs` says what happened to each item, and why if it wasn't sent. It keeps the type, the
-size and file names, but not the text you copied.
+Other devices learn the new port when beam starts, if they can be reached. Addresses that you typed
+yourself, with `peers addresses`, have to be changed by hand.
 
-Received files are marked as downloaded, so macOS checks programs before it opens them for the first
-time. Extra attributes, like Finder tags, are not sent.
+### Another settings file or folder
+
+- `--config <file>` or `BEAM_CONFIG` uses another settings file, for example one that you keep with
+  your dotfiles. Everything else stays in `~/.config/beam`. beam remembers the file at login. Give
+  it to the other commands too, or they say which file beam is using.
+- `--home <folder>` or `BEAM_HOME` uses another folder than `~/.config/beam` for everything.
+
+Two beams on one computer need two folders and two ports:
+
+```sh
+beam --home ~/.config/beam-2 start --port 7569
+beam --home ~/.config/beam-2 status
+```
 
 ## Security
 
 - Devices have to be paired once, with a code. After that, each one recognizes the other by its key.
-- Every request is signed, and items are encrypted with AES-256-GCM unless the receiving device
-  turned `encryption` off. Changed, repeated and incomplete data is rejected either way.
-- `~/.config/ipclip` is only readable by you. What is stored there is not encrypted.
-- ipclip doesn't connect devices over the internet by itself. Use a VPN like Tailscale for that.
+- Only paired devices can send, and only while `beam receive` is open, after you named them with
+  `--auto-approve-from`, or if both devices sync the clipboard.
+- Every request is signed, and items are encrypted with AES-256-GCM. Changed, repeated and incomplete
+  data is rejected. If you turn `encryption` off, items sent to this device over plain addresses are
+  not encrypted, but still signed.
+- With a public URL, anyone can reach beam, but it only answers paired devices, and a new one while
+  `beam pair` is open. After 3 wrong codes the code stops working.
+- `~/.config/beam` is only readable by you. What is stored there, including the history, is not
+  encrypted.
 
 ## Troubleshooting
 
-Start with `ipclip doctor`. It checks the settings, permissions, the firewall, the port and the
-connection to every peer.
+Start with `beam doctor`. It checks the settings, permissions, the firewall, the port, the folders
+you receive into and the connection to every peer.
 
-**Nothing arrives.** Run `ipclip syncs` on the device where you copied. It shows the reason, like
-`waiting: low battery`. Then check that both devices are awake and that `ipclip status` says that
-ipclip is running on both.
-
-**"No route to host", but the other device is online.** macOS doesn't let ipclip use the local
+**"No route to host", but the other device is online.** macOS doesn't let beam use the local
 network. Allow it in System Settings > Privacy & Security > Local Network. macOS may ask again after
-you update ipclip.
+you update beam.
 
-**Copied files don't arrive, but text does.** macOS doesn't let ipclip read that folder. Allow it in
-System Settings > Privacy & Security > Files & Folders, or send the files with `ipclip send`.
+**Copies don't arrive.** Check with `beam status` that beam is running and clipboard sync is on, on
+both devices. To see the reason for each item, run `beam history on`, copy something again and run
+`beam history --status waiting`.
 
-**The port is in use.** Choose another one on both devices with `ipclip config set port 7569`, then
-run `ipclip restart`.
+**Copied files don't arrive, but text does.** macOS doesn't let beam read that folder. Allow it in
+System Settings > Privacy & Security > Files & Folders, or send the files with `beam send`.
+
+**A URL doesn't work.** `beam doctor` tries each one and explains the answer. Usually beam isn't
+running behind the tunnel, the proxy limits uploads to less than 33MB, or a login page is in front.
+
+**The port is in use.** Choose another one with `beam start --port 7569`, or with
+`beam restart --port 7569` if beam is running.
 
 **Items arrive in the wrong order.** The clocks of the two devices differ. Turn on "Set time and date
 automatically" on both.
 
 **"It isn't paired with this device."** One of the devices was removed or has a new key. Run
-`ipclip pair` again.
+`beam pair` again.
 
 ## Uninstall
 
 ```sh
-ipclip uninstall
+beam uninstall
 ```
 
-This stops ipclip and deletes its settings, paired devices and history. Then delete the program with
-`cargo uninstall ipclip`.
+This stops beam and deletes its settings, paired devices and history. A settings file outside
+`~/.config/beam` is left alone. Then delete the program with `cargo uninstall beam`.

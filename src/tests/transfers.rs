@@ -12,7 +12,7 @@ use tempfile::{TempDir, tempdir};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
-use super::memory::measure;
+use super::memory::{LARGE, measure};
 use super::{QUIET, TestDevice, describe, eventually};
 use crate::cli::receive::{receive_all, start};
 use crate::cli::send::deliver;
@@ -24,8 +24,8 @@ use crate::receiving::Options;
 use crate::util::now_ms;
 
 impl TestDevice {
-    /// Runs `ipclip receive`. Aborting it closes the command.
-    async fn receive(&self, options: Options) -> JoinHandle<Result<()>> {
+    /// Runs `beam receive`. Aborting it closes the command.
+    pub async fn receive(&self, options: Options) -> JoinHandle<Result<()>> {
         self.receive_until(options, false).await
     }
 
@@ -35,43 +35,48 @@ impl TestDevice {
         tokio::spawn(async move { receive_all(&mut connection, folder.as_deref(), once).await })
     }
 
-    async fn send(&self, peer: &str, content: Content) -> Result<Vec<Part>> {
+    pub async fn send(&self, peer: &str, content: Content) -> Result<Vec<Part>> {
         deliver(self.node().clone(), peer, content, false).await
     }
 
-    async fn send_file(&self, peer: &str, path: &Path) -> Result<Vec<Part>> {
+    pub async fn send_file(&self, peer: &str, path: &Path) -> Result<Vec<Part>> {
         self.send(peer, Content::Files(vec![path.into()])).await
     }
 
     /// The history, oldest first, like `files report.pdf sent by hand`.
     fn history(&self) -> Vec<String> {
-        let syncs = self.node().db.syncs(None, None, 1000).unwrap();
-        let lines = syncs.into_iter().rev().map(|sync| {
-            let mut words = vec![sync.kind];
-            words.extend(sync.name);
-            words.push(sync.status);
-            words.extend(sync.manual.then(|| "by hand:".into()));
-            words.extend(sync.reason);
-            words.join(" ")
+        let entries = self.entries().into_iter().rev();
+        let lines = entries.flat_map(|entry| {
+            let to = entry.to.iter().map(|to| (&to.status[..], &to.reason));
+            let mut results: Vec<_> = to.collect();
+            if !entry.own {
+                let is_failed = entry.problem.is_some();
+                let status = if is_failed { "failed" } else { "received" };
+                results.push((status, &entry.problem));
+            }
+            let line = |(status, reason): (&str, &Option<String>)| {
+                let mut words = vec![entry.kind.clone()];
+                words.extend(entry.name.clone());
+                words.push(status.into());
+                words.extend(entry.manual.then(|| "by hand:".into()));
+                words.extend(reason.clone());
+                words.join(" ")
+            };
+            results.into_iter().map(line).collect::<Vec<_>>()
         });
         lines.collect()
     }
 
     /// The files that are on the clipboard.
-    fn files(&self) -> Vec<PathBuf> {
+    pub fn files(&self) -> Vec<PathBuf> {
         match self.clipboard.content() {
             Some(Content::Files(paths)) => paths,
             _ => Vec::new(),
         }
     }
-
-    /// Everything in the cache folder.
-    fn cached(&self) -> Vec<PathBuf> {
-        contents(&self.home.cache()).unwrap()
-    }
 }
 
-fn into_folder(folder: &Path) -> Options {
+pub fn into_folder(folder: &Path) -> Options {
     Options {
         folder: Some(folder.into()),
         clipboard: false,
@@ -79,7 +84,7 @@ fn into_folder(folder: &Path) -> Options {
     }
 }
 
-fn to_clipboard() -> Options {
+pub fn to_clipboard() -> Options {
     Options {
         folder: None,
         clipboard: true,
@@ -94,14 +99,14 @@ async fn pair(settings: &[(&str, &str)]) -> (TestDevice, TestDevice, TempDir) {
     (a, b, tempdir().unwrap())
 }
 
-fn write(folder: &Path, name: &str, content: impl AsRef<[u8]>) -> PathBuf {
+pub fn write(folder: &Path, name: &str, content: impl AsRef<[u8]>) -> PathBuf {
     let path = folder.join(name);
     fs::write(&path, content).unwrap();
     path
 }
 
 /// A file that is large, but takes no space.
-fn large(folder: &Path, size: u64) -> PathBuf {
+pub fn large(folder: &Path, size: u64) -> PathBuf {
     let path = folder.join("large");
     File::create(&path).unwrap().set_len(size).unwrap();
     path
@@ -167,7 +172,7 @@ async fn copied_files_arrive_identical_and_folders_are_noted() {
     assert!(a.clipboard.written().is_empty());
     let expected = [
         "files report ü.pdf sent",
-        "files Tool.app skipped folders are only sent by hand, with: ipclip send",
+        "files Tool.app skipped folders are only sent by hand, with: beam send",
         "files empty and 2 more sent",
     ];
     assert_eq!(a.history(), expected);
@@ -296,7 +301,7 @@ async fn sending_by_hand_needs_a_peer_that_is_receiving() {
         let result = from.send("b", Content::text("x")).await;
         result.err().map(|error| error.to_string())
     };
-    assert!(send(&a).await.unwrap().contains("ipclip receive"));
+    assert!(send(&a).await.unwrap().contains("beam receive"));
 
     let only_c = Options {
         from: Some("c".into()),
@@ -313,15 +318,18 @@ async fn sending_by_hand_needs_a_peer_that_is_receiving() {
     let _ = receiving.await;
     eventually("closing", || b.home.socket().exists()).await;
     sleep(QUIET).await;
-    assert!(send(&c).await.unwrap().contains("ipclip receive"));
+    assert!(send(&c).await.unwrap().contains("beam receive"));
     let unknown = Options {
         from: Some("nobody".into()),
         ..to_clipboard()
     };
     let error = start(&b.home, unknown).await.err().unwrap();
     assert!(error.to_string().contains("no peer named nobody"));
-    // Nothing was sent, so nothing is in the history.
-    assert!(a.history().is_empty());
+    let expected = [
+        "text failed by hand: not receiving",
+        "text failed by hand: only receiving from another device",
+    ];
+    assert_eq!(a.history(), expected);
 }
 
 #[tokio::test]
@@ -340,7 +348,7 @@ async fn receiving_once_ends_after_the_first_success() {
     let refused = async {
         loop {
             let error = a.send("b", Content::text("late")).await.unwrap_err();
-            if error.to_string().contains("ipclip receive") {
+            if error.to_string().contains("beam receive") {
                 break;
             }
         }
@@ -367,7 +375,7 @@ async fn receiving_to_the_clipboard_does_not_send_it_on() {
     let folder = app(temp.path());
     a.send_file("b", &folder).await.unwrap();
     eventually("receiving the folder", || !b.files().is_empty()).await;
-    assert!(b.files()[0].starts_with(b.home.cache()));
+    assert!(b.files()[0].starts_with(b.home.content()));
     assert_eq!(describe(&b.files()[0]), describe(&folder));
     receiving.abort();
     let _ = receiving.await;
@@ -494,11 +502,11 @@ async fn an_interrupted_transfer_leaves_nothing_behind() {
         let node = a.node().clone();
         tokio::spawn(async move { deliver(node, "b", Content::Files(vec![file]), false).await })
     };
-    eventually("starting to the clipboard", || !b.cached().is_empty()).await;
+    eventually("starting to the clipboard", || !b.kept().is_empty()).await;
     receiving.abort();
     let error = sending.await.unwrap().unwrap_err().to_string();
     assert_eq!(error, "b stopped receiving");
-    eventually("cleaning up the cache", || b.cached().is_empty()).await;
+    eventually("cleaning up the rest", || b.kept().is_empty()).await;
     sleep(QUIET).await;
     assert!(b.clipboard.written().is_empty());
 }
@@ -525,10 +533,13 @@ async fn damaged_and_malicious_archives_are_refused() {
                 ..Part::data(Format::Files, 0)
             };
             let offer = Offer::new(now_ms(), vec![part], manual);
-            let answer = a.client().offer(&peer, &offer).await.unwrap();
+            let (answer, address) = a.client().offer(&peer, &offer).await.unwrap();
             assert_eq!(answer, Answer::Accept);
             let content = Bytes::from(stream.clone()).into();
-            let result = a.client().send_content(&peer, &offer.id, content).await;
+            let result = a
+                .client()
+                .send_content(&peer, &address, &offer.id, content)
+                .await;
             assert!(
                 matches!(
                     result,
@@ -541,15 +552,15 @@ async fn damaged_and_malicious_archives_are_refused() {
         }
     }
     sleep(QUIET).await;
-    assert!(contents(&output).unwrap().is_empty() && b.cached().is_empty());
+    assert!(contents(&output).unwrap().is_empty() && b.kept().is_empty());
     assert!(!temp.path().join("x").exists() && !b.home.dir().join("x").exists());
     assert!(b.clipboard.written().is_empty());
 }
 
-/// Both in one test, so that they don't count each other's memory.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn memory_stays_flat_with_large_files() {
     const MOST: usize = 50_000_000;
+    let _alone = LARGE.lock().await;
     let (a, b, temp) = pair(&[]).await;
     let file = large(temp.path(), 100_000_000);
     let used = measure();

@@ -60,7 +60,7 @@ fn parse_firewall(state: &str, program: &str) -> Option<&'static str> {
     if state.contains("State = 2") {
         Some("the firewall blocks all incoming connections")
     } else if state.contains("State = 1") && program.contains("block") {
-        Some("the firewall blocks incoming connections to ipclip")
+        Some("the firewall blocks incoming connections to beam")
     } else {
         None
     }

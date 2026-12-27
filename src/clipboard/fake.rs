@@ -18,7 +18,8 @@ struct Fake {
     tag: Option<String>,
     concealed: bool,
     change_during_read: bool,
-    /// Everything ipclip wrote, oldest first.
+    reads: usize,
+    /// Everything beam wrote, oldest first.
     written: Vec<Content>,
 }
 
@@ -55,7 +56,12 @@ impl FakeClipboard {
         self.content().as_ref().map(describe).unwrap_or_default()
     }
 
-    /// The text, or the locations of the files, of everything ipclip wrote.
+    /// How often it was read.
+    pub fn reads(&self) -> usize {
+        self.0.lock().unwrap().reads
+    }
+
+    /// The text, or the locations of the files, of everything beam wrote.
     pub fn written(&self) -> Vec<String> {
         let fake = self.0.lock().unwrap();
         fake.written.iter().map(describe).collect()
@@ -94,6 +100,7 @@ impl Clipboard for FakeClipboard {
 
     fn read(&self) -> Result<Found> {
         let mut fake = self.0.lock().unwrap();
+        fake.reads += 1;
         if std::mem::take(&mut fake.change_during_read) {
             fake.count += 1;
         }

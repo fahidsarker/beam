@@ -1,9 +1,8 @@
-//! Copy on one device, paste on your others.
+//! Beam any files anywhere.
 
 #[cfg(not(target_os = "macos"))]
-compile_error!("ipclip only supports macOS for now");
+compile_error!("beam only supports macOS for now");
 
-mod cache;
 mod cleanup;
 pub mod cli;
 mod client;
@@ -16,6 +15,7 @@ mod daemon;
 mod db;
 mod delivery;
 mod health;
+mod history;
 mod net;
 mod node;
 mod presence;
@@ -23,6 +23,7 @@ mod protocol;
 mod receiving;
 mod server;
 mod service;
+mod store;
 #[cfg(test)]
 mod tests;
 mod util;

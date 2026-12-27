@@ -2,13 +2,13 @@
 
 use anyhow::{Result, ensure};
 
-use crate::cache::Cache;
 use crate::config::{Config, Home};
 use crate::crypto::stream::Mode;
 use crate::crypto::{Device, parse_key};
 use crate::db::{Db, NewPeer, Peer, Saved};
 use crate::net;
 use crate::protocol::{Details, Hello};
+use crate::store::Store;
 
 /// More addresses than any device needs. Limits what a misbehaving peer can store here.
 const MAX_ADDRESSES: usize = 16;
@@ -16,7 +16,7 @@ const MAX_ADDRESSES: usize = 16;
 pub struct Node {
     pub config: Config,
     pub db: Db,
-    pub cache: Cache,
+    pub store: Store,
     pub device: Device,
     /// The port in use. The same as in the settings, except in tests.
     pub port: u16,
@@ -28,7 +28,7 @@ impl Node {
         let db = Db::open(home)?;
         Ok(Self {
             port: config.port,
-            cache: Cache::open(home, &config, db.clone())?,
+            store: Store::open(home, &config, db.clone())?,
             config,
             db,
             device: Device::load(home)?,
@@ -44,18 +44,18 @@ impl Node {
         net::own_addresses(&self.config, self.port)
     }
 
-    pub fn hello_for(&self, peer: &Peer) -> Result<Hello> {
+    pub fn hello(&self) -> Result<Hello> {
         Ok(Hello {
             addresses: self.addresses()?,
             max_item_size: self.config.max_item_size.0,
-            last_received: self.db.last_received(peer.id)?,
+            encryption: self.config.encryption,
+            clipboard: self.db.switches()?.clipboard,
         })
     }
 
     pub fn heard_hello(&self, peer: &Peer, hello: &Hello) -> Result<()> {
         let addresses = usable(&hello.addresses);
-        self.db
-            .update_peer(peer.id, hello.max_item_size, &addresses)
+        self.db.update_peer(peer.id, hello, &addresses)
     }
 
     pub fn details(&self) -> Result<Details> {
@@ -65,6 +65,7 @@ impl Node {
             encryption: self.config.encryption,
             addresses: self.addresses()?,
             max_item_size: self.config.max_item_size.0,
+            clipboard: self.db.switches()?.clipboard,
         })
     }
 
@@ -80,6 +81,7 @@ impl Node {
             key: &key,
             name: &details.name,
             encryption: details.encryption,
+            clipboard: details.clipboard,
             max_item_size: details.max_item_size,
             typed_address,
             addresses: &usable(&details.addresses),

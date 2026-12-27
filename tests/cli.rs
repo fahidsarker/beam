@@ -3,35 +3,44 @@
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
-fn ipclip(home: &Path, arguments: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ipclip"))
-        .env("IPCLIP_HOME", home)
+fn command(home: &Path, arguments: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_beam"));
+    command
+        .env("BEAM_HOME", home)
+        .env_remove("BEAM_CONFIG")
         .args(arguments)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap()
+        .stdin(Stdio::null());
+    command
+}
+
+fn beam(home: &Path, arguments: &[&str]) -> Output {
+    command(home, arguments).output().unwrap()
 }
 
 fn succeeds(home: &Path, arguments: &[&str]) -> String {
-    let output = ipclip(home, arguments);
+    let output = beam(home, arguments);
     assert!(output.status.success(), "{arguments:?}: {output:?}");
     String::from_utf8(output.stdout).unwrap()
 }
 
 fn fails(home: &Path, arguments: &[&str]) -> String {
-    let output = ipclip(home, arguments);
+    let output = beam(home, arguments);
     assert!(!output.status.success(), "{arguments:?}: {output:?}");
     String::from_utf8(output.stderr).unwrap()
 }
 
 #[test]
-fn reading_works_while_ipclip_is_stopped() {
+fn reading_works_while_beam_is_stopped() {
     let temp = tempfile::tempdir().unwrap();
     let home = &temp.path().join("home");
-    assert!(succeeds(home, &["status"]).contains("ipclip isn't running. Start it with"));
+    assert!(succeeds(home, &["status"]).contains("beam isn't running. Start it with"));
     assert!(succeeds(home, &["peers"]).contains("no peers yet"));
     assert!(succeeds(home, &["config"]).contains("port = 7568"));
-    assert_eq!(succeeds(home, &["config", "get", "cache_size"]), "250MB\n");
+    assert_eq!(succeeds(home, &["config", "get", "unsent_days"]), "7\n");
+    // Both are off until the user turns them on.
+    let status = succeeds(home, &["status"]);
+    assert!(status.contains("not synced. Turn that on with: beam clipboard on"));
+    assert!(status.contains("History:    off\n"), "{status}");
 }
 
 #[test]
@@ -49,7 +58,8 @@ fn settings_can_be_changed_and_mistakes_are_explained() {
     assert_eq!(succeeds(home, &["config", "get", "port"]), "7000\n");
     let addresses = succeeds(home, &["config", "get", "addresses"]);
     assert_eq!(addresses, "10.0.0.1, mac.local\n");
-    assert!(fails(home, &["config", "set", "max_item_size", "1GB"]).contains("cache_size"));
+    // There is no other limit that it has to fit into.
+    succeeds(home, &["config", "set", "max_item_size", "10GB"]);
     assert!(fails(home, &["config", "get", "prot"]).contains("no setting called"));
 
     std::fs::write(home.join("config.toml"), "colour = \"red\"").unwrap();
@@ -64,36 +74,109 @@ fn settings_can_be_changed_and_mistakes_are_explained() {
 fn errors_say_what_to_do_next() {
     let temp = tempfile::tempdir().unwrap();
     let home = &temp.path().join("home");
-    assert!(fails(home, &["pair"]).contains("ipclip start"));
-    assert!(fails(home, &["logs"]).contains("ipclip start"));
-    assert!(fails(home, &["peers", "remove", "nobody"]).contains("ipclip peers"));
+    assert!(fails(home, &["pair"]).contains("beam start"));
+    assert!(fails(home, &["logs"]).contains("beam start"));
+    assert!(fails(home, &["peers", "remove", "nobody"]).contains("beam peers"));
     let error = fails(home, &["pair", "127.0.0.1:1", "1234-5678"]);
     assert!(error.contains("can't reach 127.0.0.1:1"), "{error}");
     assert!(error.contains("Connection refused"), "{error}");
 }
 
 #[test]
-fn syncing_can_be_paused_and_cleaned_up_while_ipclip_is_stopped() {
+fn clipboard_sync_can_be_changed_while_beam_is_stopped() {
     let temp = tempfile::tempdir().unwrap();
     let home = &temp.path().join("home");
-    assert!(succeeds(home, &["syncs"]).contains("Nothing to show yet"));
-    assert!(succeeds(home, &["syncs", "--status", "waiting"]).contains("Nothing to show yet"));
-    assert!(fails(home, &["syncs", "--peer", "nobody"]).contains("ipclip peers"));
-    assert!(succeeds(home, &["syncs", "clear"]).contains("Deleted 0 entries"));
-    assert!(fails(home, &["sync", "nobody"]).contains("ipclip peers"));
-    assert!(fails(home, &["sync", "--all"]).contains("ipclip start"));
-    assert!(fails(home, &["sync"]).contains("<PEER>"));
+    for command in ["pause", "sync"] {
+        assert!(fails(home, &["clipboard", command]).contains("beam clipboard on"));
+    }
+    assert!(succeeds(home, &["clipboard", "on"]).contains("beam start"));
+    assert!(succeeds(home, &["clipboard"]).contains("Clipboard:  synced"));
+    assert!(fails(home, &["clipboard", "sync", "nobody"]).contains("beam peers"));
+    assert!(fails(home, &["clipboard", "sync"]).contains("beam start"));
 
-    assert!(succeeds(home, &["pause"]).contains("ipclip resume"));
+    assert!(succeeds(home, &["clipboard", "pause"]).contains("not sent later either"));
     assert!(succeeds(home, &["status"]).contains("paused"));
-    assert!(fails(home, &["sync", "--all"]).contains("ipclip resume"));
-    assert!(succeeds(home, &["resume"]).contains("Syncing again"));
+    assert!(fails(home, &["clipboard", "sync"]).contains("beam clipboard resume"));
+    assert!(succeeds(home, &["clipboard", "resume"]).contains("Syncing again"));
     assert!(!succeeds(home, &["status"]).contains("paused"));
-    assert!(fails(home, &["resume"]).contains("isn't paused"));
+    assert!(fails(home, &["clipboard", "resume"]).contains("isn't paused"));
+    succeeds(home, &["history", "on"]);
+    assert!(succeeds(home, &["clipboard", "pause"]).contains("sent afterwards"));
+    assert!(succeeds(home, &["clipboard", "off"]).contains("isn't synced any more"));
 
-    std::fs::write(home.join("cache/stray"), "left over").unwrap();
-    assert!(succeeds(home, &["cleanup"]).contains("1 stray file,"));
-    assert!(!home.join("cache/stray").exists());
+    std::fs::write(home.join("content/stray"), "left over").unwrap();
+    assert!(succeeds(home, &["cleanup"]).contains("removed 1 stray file."));
+    assert!(!home.join("content/stray").exists());
+}
+
+#[test]
+fn the_history_can_be_changed_while_beam_is_stopped() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = &temp.path().join("home");
+    assert!(succeeds(home, &["history"]).contains("beam history on"));
+    assert!(succeeds(home, &["history", "on"]).contains("up to 250MB"));
+    assert!(succeeds(home, &["history"]).contains("Nothing to show yet"));
+    assert!(succeeds(home, &["history", "--status", "waiting"]).contains("Nothing to show yet"));
+    assert!(fails(home, &["history", "--peer", "nobody"]).contains("beam peers"));
+    assert!(succeeds(home, &["history", "on", "--size", "1GB"]).contains("up to 1GB"));
+    // Turning it on again keeps the size.
+    assert!(succeeds(home, &["history", "on"]).contains("up to 1GB"));
+    assert!(fails(home, &["history", "on", "--size", "0B"]).contains("beam history off"));
+    assert!(succeeds(home, &["status"]).contains("on, 0 entries, 0B of 1GB"));
+    assert!(fails(home, &["history", "clear"]).contains("--yes"));
+    assert!(succeeds(home, &["history", "clear", "--yes"]).contains("Deleted 0 entries"));
+    assert!(succeeds(home, &["history", "off"]).contains("Nothing new is kept"));
+}
+
+#[test]
+fn ports_that_cannot_be_used_change_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = &temp.path().join("home");
+    succeeds(home, &["config", "set", "port", "7000"]);
+    let before = std::fs::read_to_string(home.join("config.toml")).unwrap();
+    for command in ["start", "restart", "setup"] {
+        for port in ["0", "65536", "x"] {
+            assert!(fails(home, &[command, "--port", port]).contains("--port"));
+        }
+    }
+    let after = std::fs::read_to_string(home.join("config.toml")).unwrap();
+    assert_eq!(after, before);
+}
+
+#[test]
+fn the_settings_file_can_be_chosen() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = &temp.path().join("home");
+    let file = |name: &str| temp.path().join(name).to_str().unwrap().to_owned();
+    let (option, variable) = (file("new/folder/option.toml"), file("variable.toml"));
+    let run = |arguments: &[&str]| {
+        let output = command(home, arguments)
+            .env("BEAM_CONFIG", &variable)
+            // For relative paths.
+            .current_dir(temp.path())
+            .output()
+            .unwrap();
+        (
+            output.status.success(),
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+    assert!(run(&["config", "set", "port", "7001"]).0);
+    // The option wins, wherever it is.
+    assert!(run(&["config", "set", "port", "7002", "--config", &option]).0);
+    assert_eq!(run(&["config", "get", "port"]).1, "7001\n");
+    let relative = "new/folder/option.toml";
+    assert_eq!(
+        run(&["--config", relative, "config", "get", "port"]).1,
+        "7002\n"
+    );
+    assert!(run(&["config"]).1.contains(&variable));
+    assert!(run(&["status"]).1.contains(&variable));
+    assert!(!home.join("config.toml").exists());
+
+    let (worked, _, error) = run(&["--config", temp.path().to_str().unwrap(), "status"]);
+    assert!(!worked && error.contains("is a folder"), "{error}");
 }
 
 #[test]
@@ -107,17 +190,19 @@ fn lists_can_be_printed_as_json() {
     assert!(status["running"].is_null() && status["peers"].as_array().unwrap().is_empty());
     assert_eq!(json(&["config", "--json"])["port"], 7568);
     assert_eq!(json(&["peers", "--json"]), serde_json::json!([]));
-    assert_eq!(json(&["syncs", "--json"]), serde_json::json!([]));
+    assert_eq!(json(&["history", "--json"]), serde_json::json!([]));
+    let approvals = json(&["receive", "--list", "--json"]);
+    assert_eq!(approvals, serde_json::json!([]));
 
     // Without the background program there are problems, which is an error, but still JSON.
-    let output = ipclip(home, &["doctor", "--json"]);
+    let output = beam(home, &["doctor", "--json"]);
     assert!(!output.status.success());
     let findings: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let findings = findings.as_array().unwrap();
     let mut fixes = findings
         .iter()
         .filter_map(|finding| finding["fix"].as_str());
-    assert!(fixes.any(|fix| fix.contains("ipclip start")));
+    assert!(fixes.any(|fix| fix.contains("beam start")));
 }
 
 #[test]
@@ -125,9 +210,17 @@ fn sending_and_receiving_explain_what_is_missing() {
     let temp = tempfile::tempdir().unwrap();
     let home = &temp.path().join("home");
     let output = temp.path().join("output");
-    assert!(fails(home, &["receive", output.to_str().unwrap()]).contains("ipclip start"));
+    assert!(fails(home, &["receive", output.to_str().unwrap()]).contains("beam start"));
     assert!(fails(home, &["receive"]).contains("FOLDER"));
-    assert!(fails(home, &["send", "nobody", "file"]).contains("ipclip peers"));
+    let approve = "--auto-approve-from=nobody";
+    let inbox = output.to_str().unwrap();
+    assert!(fails(home, &["receive", inbox, approve]).contains("no peer named nobody"));
+    for extra in ["--once", "--from=x", "--list", "--stop-from=x"] {
+        assert!(fails(home, &["receive", inbox, approve, extra]).contains("cannot be used"));
+    }
+    assert!(succeeds(home, &["receive", "--list"]).contains("--auto-approve-from"));
+    assert!(fails(home, &["receive", "--stop-from", "nobody"]).contains("beam peers"));
+    assert!(fails(home, &["send", "nobody", "file"]).contains("beam peers"));
     assert!(fails(home, &["send", "x", "file", "--text", "y"]).contains("cannot be used"));
 }
 
@@ -146,7 +239,7 @@ fn completions_know_the_commands() {
 fn setup_and_uninstall_need_an_answer() {
     let temp = tempfile::tempdir().unwrap();
     let home = &temp.path().join("home");
-    assert!(fails(home, &["setup"]).contains("ipclip setup"));
+    assert!(fails(home, &["setup"]).contains("beam setup"));
     assert!(fails(home, &["uninstall"]).contains("--yes"));
     assert!(home.join("config.toml").exists());
 }

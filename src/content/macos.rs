@@ -11,7 +11,7 @@ use crate::util::{now_ms, random};
 /// opened for the first time.
 pub fn quarantine(file: &File) -> io::Result<()> {
     let id = hex::encode_upper(random::<16>());
-    let value = format!("0083;{:x};ipclip;{id}", now_ms() / 1000);
+    let value = format!("0083;{:x};beam;{id}", now_ms() / 1000);
     // SAFETY: the name ends in a zero byte, and the length matches the value.
     let result = unsafe {
         libc::fsetxattr(

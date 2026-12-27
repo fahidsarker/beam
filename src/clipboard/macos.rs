@@ -13,8 +13,8 @@ use objc2_foundation::{NSArray, NSData, NSDictionary, NSString, NSURL};
 use super::{Clipboard, Content, Formats, Found};
 use crate::protocol::Format;
 
-/// Marks content written by ipclip. Its value is the item's ID.
-const TAG: &str = "com.ipclip.item";
+/// Marks content written by beam. Its value is the item's ID.
+const TAG: &str = "com.beam.item";
 const TEXT: &str = "public.utf8-plain-text";
 const PNG: &str = "public.png";
 /// What some apps offer instead of PNG.
@@ -45,8 +45,8 @@ impl Clipboard for MacClipboard {
                 return None;
             }
             match pasteboard.accessBehavior() {
-                NSPasteboardAccessBehavior::AlwaysDeny => Some("macOS doesn't let ipclip read it"),
-                NSPasteboardAccessBehavior::Ask => Some("macOS asks every time ipclip reads it"),
+                NSPasteboardAccessBehavior::AlwaysDeny => Some("macOS doesn't let beam read it"),
+                NSPasteboardAccessBehavior::Ask => Some("macOS asks every time beam reads it"),
                 _ => None,
             }
         })
@@ -196,7 +196,7 @@ fn to_png(image: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
-/// Decides about content that ipclip leaves alone, from its types only.
+/// Decides about content that beam leaves alone, from its types only.
 fn without_reading(types: &[String]) -> Option<Found> {
     let has = |name: &str| types.iter().any(|kind| kind == name);
     if [
@@ -261,7 +261,7 @@ mod tests {
     impl Private {
         fn new() -> Self {
             Self(MacClipboard {
-                name: Some(format!("com.ipclip.test.{}", hex::encode(random::<8>()))),
+                name: Some(format!("com.beam.test.{}", hex::encode(random::<8>()))),
             })
         }
 

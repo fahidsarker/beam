@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use bytes::Bytes;
 use clap::Args;
 
@@ -15,13 +15,15 @@ use crate::client::{CallError, Client, Payload};
 use crate::clipboard::{Clipboard, Content, Found, macos::MacClipboard};
 use crate::config::{Home, Size};
 use crate::content::archive::Archive;
+use crate::db::items::Origin;
 use crate::node::Node;
 use crate::protocol::{Answer, NOT_RECEIVING, Offer, Part, Refusal};
+use crate::store::Keep;
 use crate::util::now_ms;
 
 #[derive(Args)]
 pub struct Send {
-    /// The peer's name. It has to run `ipclip receive`
+    /// The peer's name. It has to run `beam receive`, or always accept items from this device
     peer: String,
     /// The files and folders to send. Without any, sends what is on the clipboard
     paths: Vec<PathBuf>,
@@ -60,15 +62,20 @@ pub async fn deliver(
     show_progress: bool,
 ) -> Result<Vec<Part>> {
     let peer = node.db.peer_named(name)?;
-    let (parts, payload) = tokio::task::spawn_blocking(move || prepare(content)).await??;
+    let Prepared {
+        parts,
+        payload,
+        paths,
+    } = tokio::task::spawn_blocking(move || prepare(content)).await??;
     let offer = Offer::new(now_ms(), parts, true);
     let client = Client::new(node.clone())?;
     let progress = match &payload {
         Payload::Files { sent, .. } if show_progress && stderr().is_terminal() => {
-            Some((sent.clone(), offer.size()))
+            Some((sent.clone(), payload.length()))
         }
         _ => None,
     };
+    let kept = payload.clone();
     let mut accepted = false;
     let answer = {
         let sending = client.send_by_hand(&peer, &offer, payload, || accepted = true);
@@ -77,43 +84,89 @@ pub async fn deliver(
             () = show(progress) => unreachable!("progress is shown until the end"),
         }
     };
-    if accepted {
-        let problem = answer.as_ref().err().map(|error| match error {
-            CallError::Refused(refusal) => refusal.to_string(),
-            error => error.to_string(),
-        });
-        node.db
-            .add_transfer(peer.id, true, &offer.parts, problem.as_deref())?;
+    let content = match &kept {
+        Payload::Data(data) => Keep::Data(data),
+        Payload::Files { .. } => Keep::Elsewhere(paths),
+    };
+    let problem = problem(&answer);
+    let recorded = node.store.record(
+        Origin::SentByHand,
+        &offer,
+        content,
+        Some(peer.id),
+        problem.as_deref(),
+    );
+    let result = explain(name, &node, answer, accepted).map(|()| offer.parts);
+    if result.is_ok() {
+        recorded.context("it was sent, but the history could not be updated")?;
     }
+    result
+}
+
+/// Why something was not sent, in short.
+fn problem(answer: &Result<Answer, CallError>) -> Option<String> {
+    Some(match answer {
+        Ok(Answer::Accept | Answer::AlreadyHave) => return None,
+        Ok(Answer::Deny { reason }) => reason.clone(),
+        Ok(Answer::TooLarge { limit }) => format!("over its size limit ({})", Size(*limit)),
+        Ok(Answer::Unsupported | Answer::ClipboardOff) => "it can't use this kind of item".into(),
+        Err(CallError::Refused(refusal)) => refusal.to_string(),
+        Err(error) => error.to_string(),
+    })
+}
+
+/// Says what to do if something was not sent.
+fn explain(
+    name: &str,
+    node: &Node,
+    answer: Result<Answer, CallError>,
+    accepted: bool,
+) -> Result<()> {
     match answer {
-        Ok(Answer::Accept | Answer::AlreadyHave) => Ok(offer.parts),
-        Ok(Answer::Deny { reason }) if reason == NOT_RECEIVING => bail!(
-            "{name} isn't receiving. Run this on it, then try again:\n  ipclip receive <folder>"
-        ),
+        Ok(Answer::Accept | Answer::AlreadyHave) => Ok(()),
+        Ok(Answer::Deny { reason }) if reason == NOT_RECEIVING => Err(anyhow!(
+            "{name} isn't receiving. Run this on it, then try again:\n  \
+             beam receive <folder>\nOr this, to always accept what you send from here:\n  \
+             beam receive <folder> --auto-approve-from {}",
+            node.config.name
+        )),
         Ok(Answer::Deny { reason }) => bail!("{name} declined it: {reason}"),
         Ok(Answer::TooLarge { limit }) => bail!(
-            "{name} only takes up to {} to its clipboard. Run `ipclip receive <folder>` on it for \
+            "{name} only takes up to {} to its clipboard. Run `beam receive <folder>` on it for \
              more",
             Size(limit)
         ),
-        Ok(Answer::Unsupported) => bail!("{name} can't use this kind of item. Update ipclip on it"),
+        Ok(Answer::Unsupported | Answer::ClipboardOff) => {
+            bail!("{name} can't use this kind of item. Update beam on it")
+        }
         Err(CallError::Refused(Refusal::Declined(reason))) => bail!("{name} {reason}"),
         Err(CallError::Unreachable(tried)) if accepted => {
             bail!("the connection to {name} broke off ({tried}). Try again")
         }
         Err(CallError::Unreachable(tried)) => {
-            bail!("can't reach {name} ({tried}). Is it awake, and is ipclip running on it?")
+            bail!("can't reach {name} ({tried}). Is it awake, and is beam running on it?")
         }
         Err(error) => bail!("{name}: {error}"),
     }
 }
 
-fn prepare(content: Content) -> Result<(Vec<Part>, Payload)> {
+struct Prepared {
+    parts: Vec<Part>,
+    payload: Payload,
+    /// Where the files are, for the history.
+    paths: Vec<PathBuf>,
+}
+
+fn prepare(content: Content) -> Result<Prepared> {
     match content {
         Content::Data(formats) => {
             let parts = formats.parts();
             ensure!(parts.iter().any(|part| part.size > 0), "the text is empty");
-            Ok((parts, Bytes::from(formats.into_bytes()).into()))
+            Ok(Prepared {
+                parts,
+                payload: Bytes::from(formats.into_bytes()).into(),
+                paths: Vec::new(),
+            })
         }
         Content::Files(paths) => {
             let archive = Archive::of(&paths)?;
@@ -124,7 +177,12 @@ fn prepare(content: Content) -> Result<(Vec<Part>, Payload)> {
                 );
             }
             ensure!(!archive.is_empty(), "there is nothing to send");
-            Ok((vec![archive.part()], archive.into()))
+            let paths = paths.iter().map(std::path::absolute);
+            Ok(Prepared {
+                parts: vec![archive.part()],
+                payload: archive.into(),
+                paths: paths.collect::<Result<_, _>>()?,
+            })
         }
     }
 }

@@ -1,15 +1,21 @@
-//! Whole copies of ipclip talking to each other, with fake clipboards and temporary folders.
+//! Whole copies of beam talking to each other, with fake clipboards and temporary folders.
 
+mod add_ons;
+mod always_receiving;
 mod catching_up;
 mod memory;
+mod names;
 mod pairing;
+mod pieces;
+mod proxy;
 mod requests;
 mod syncing;
 mod transfers;
+mod urls;
 
 use std::fs;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,8 +33,10 @@ use crate::control::{Ask, Code, Connection};
 use crate::daemon::Daemon;
 use crate::db::{Peer, Saved};
 use crate::health::fake::FakeMachine;
+use crate::history::{Entry, Filter};
 use crate::node::Node;
 use crate::service::Service;
+use crate::store::Store;
 
 /// Long enough for a change to be noticed and sent, when checking that nothing happens.
 const QUIET: Duration = Duration::from_millis(600);
@@ -43,7 +51,25 @@ pub struct TestDevice {
 }
 
 impl TestDevice {
+    /// Syncs its clipboard and keeps a history, so that tests can see what happened.
     pub async fn start(name: &str, settings: &[(&str, &str)]) -> Self {
+        Self::start_with(name, settings, |store| {
+            store.set_clipboard(true).unwrap();
+            store.start_history(None).unwrap();
+        })
+        .await
+    }
+
+    /// Like after installing it: without clipboard sync and history.
+    pub async fn start_plain(name: &str, settings: &[(&str, &str)]) -> Self {
+        Self::start_with(name, settings, |_| {}).await
+    }
+
+    async fn start_with(
+        name: &str,
+        settings: &[(&str, &str)],
+        prepare: impl FnOnce(&Store),
+    ) -> Self {
         let folder = tempfile::tempdir().unwrap();
         let home = Home::open(Some(folder.path().join("home"))).unwrap();
         for (key, value) in [
@@ -59,6 +85,7 @@ impl TestDevice {
         {
             Config::set(&home, key, value).unwrap();
         }
+        prepare(&Node::open(&home).unwrap().store);
         let clipboard = FakeClipboard::default();
         let machine = FakeMachine::default();
         let (daemon, node) = run(&home, &clipboard, &machine).await;
@@ -121,6 +148,23 @@ impl TestDevice {
         let here = self.client().pair(&host.address(), &code).await.unwrap();
         let there: Result<Saved, String> = connection.receive().await.unwrap();
         (here, there.unwrap())
+    }
+
+    /// Runs one step of a command that talks to the background program.
+    async fn ask<T: serde::de::DeserializeOwned>(&self, ask: &Ask) -> T {
+        let mut connection = Connection::open(&self.home).await.unwrap().unwrap();
+        connection.send(ask).await.unwrap();
+        connection.receive().await.unwrap()
+    }
+
+    /// The history, newest first.
+    fn entries(&self) -> Vec<Entry> {
+        self.node.store.entries(&Filter::default()).unwrap()
+    }
+
+    /// The content that is kept in files.
+    fn kept(&self) -> Vec<PathBuf> {
+        contents(&self.home.content()).unwrap()
     }
 
     pub async fn receives(&self, text: &str) {

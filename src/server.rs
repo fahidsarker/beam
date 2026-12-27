@@ -1,5 +1,7 @@
 //! Answers requests from other devices.
 
+mod uploads;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -7,7 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use axum::Router;
 use axum::body::{BodyDataStream, Bytes};
-use axum::extract::{DefaultBodyLimit, Json, Path, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, Json, Path, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{post, put};
@@ -17,11 +19,7 @@ use serde::de::DeserializeOwned;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
-use crate::cache::{Added, Keep};
-use crate::clipboard::Formats;
 use crate::clipboard::replay::Replay;
-use crate::content::archive::{Problem, unpack};
-use crate::content::pipe::{PipeWriter, pipe};
 use crate::crypto::pairing::{Host, Refused};
 use crate::crypto::stream::{Mode, Opener, seal};
 use crate::crypto::{Channel, Head, Nonce, Purpose, parse_key};
@@ -30,8 +28,9 @@ use crate::delivery::{Delivery, Event};
 use crate::health::{Health, LOW_SPACE};
 use crate::node::Node;
 use crate::protocol::*;
-use crate::receiving::{Arrived, Inbox, Incoming, Session, Transfer, stopped};
+use crate::receiving::{Inbox, Place};
 use crate::util::now_ms;
+use uploads::SharedUpload;
 
 const MAX_MESSAGE: u64 = 64 * 1024;
 /// How long a sender may go quiet in the middle of a body.
@@ -40,9 +39,8 @@ const STALLED: Duration = Duration::from_secs(30);
 const OFFER_LIFETIME: Duration = Duration::from_secs(10 * 60);
 const MAX_OFFERS: usize = 1000;
 
-const NOT_PAIRED: &str = "it isn't paired with this device, or one of them has a new key. Run \
-                          `ipclip pair` to pair them again";
-const NO_CODE: &str = "there's no active pairing code there. Run `ipclip pair` on that device to \
+const FOLDER_GONE: &str = "its folder is gone";
+const NO_CODE: &str = "there's no active pairing code there. Run `beam pair` on that device to \
                        get a new one";
 
 pub struct Server {
@@ -52,7 +50,18 @@ pub struct Server {
     replay: Arc<Replay>,
     inbox: Arc<Inbox>,
     pairing: Mutex<Option<Pairing>>,
-    offers: Mutex<HashMap<(i64, String), Accepted>>,
+    items: Mutex<Items>,
+}
+
+/// The peer that an item comes from, and the item's ID.
+type ItemKey = (i64, String);
+
+/// The items on their way here.
+#[derive(Default)]
+struct Items {
+    /// Those that were accepted, but whose content did not start to arrive.
+    offers: HashMap<ItemKey, Accepted>,
+    uploads: HashMap<ItemKey, SharedUpload>,
 }
 
 struct Pairing {
@@ -62,6 +71,8 @@ struct Pairing {
 
 struct Accepted {
     offer: Offer,
+    /// For something sent by hand, what will take it.
+    place: Option<Place>,
     at: Instant,
 }
 
@@ -80,7 +91,7 @@ impl Server {
             replay,
             inbox,
             pairing: Mutex::default(),
-            offers: Mutex::default(),
+            items: Mutex::default(),
         }
     }
 
@@ -92,7 +103,7 @@ impl Server {
             )
             .route(HELLO, post(hello))
             .route(CLIPS, post(clips))
-            .route(&content_path("{id}"), put(content))
+            .route(&format!("{CLIPS}/{{id}}/{{number}}/{{mark}}"), put(content))
             .with_state(self)
     }
 
@@ -119,8 +130,8 @@ impl Server {
         self.pairing.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn offers(&self) -> MutexGuard<'_, HashMap<(i64, String), Accepted>> {
-        self.offers.lock().unwrap_or_else(PoisonError::into_inner)
+    fn items(&self) -> MutexGuard<'_, Items> {
+        self.items.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Decides about an offer. May block.
@@ -138,7 +149,10 @@ impl Server {
         if offer.manual {
             return self.consider_by_hand(peer, offer);
         }
-        if self.node.db.has_item(&offer.id).map_err(failed)? {
+        if !self.node.db.switches().map_err(failed)?.clipboard {
+            return Ok(Answer::ClipboardOff);
+        }
+        if self.node.db.has_seen(&offer.id).map_err(failed)? {
             return Ok(Answer::AlreadyHave);
         }
         let limit = self.node.config.max_item_size.0;
@@ -154,77 +168,70 @@ impl Server {
         }
         // With a clock that is ahead, it would count as the newest item for too long.
         offer.copied_at = offer.copied_at.min(now_ms());
-        self.accept(peer, offer)
+        self.accept(peer, offer, None)
     }
 
-    fn accept(&self, peer: &Peer, offer: Offer) -> Result<Answer, Refusal> {
-        let mut offers = self.offers();
+    fn accept(&self, peer: &Peer, offer: Offer, place: Option<Place>) -> Result<Answer, Refusal> {
+        let mut items = self.items();
+        let Items { offers, uploads } = &mut *items;
         offers.retain(|_, accepted| accepted.at.elapsed() < OFFER_LIFETIME);
         if offers.len() >= MAX_OFFERS {
             return Err(failed(anyhow!("too many items were offered but not sent")));
         }
+        let key = (peer.id, offer.id.clone());
+        // Left over from an earlier attempt.
+        uploads.remove(&key);
         let at = Instant::now();
-        offers.insert((peer.id, offer.id.clone()), Accepted { offer, at });
+        offers.insert(key, Accepted { offer, place, at });
         Ok(Answer::Accept)
     }
 
-    /// Decides about something sent by hand. The user is waiting for it, so the battery and
-    /// `ipclip pause` don't matter.
     fn consider_by_hand(&self, peer: &Peer, mut offer: Offer) -> Result<Answer, Refusal> {
+        match self.choose_place(peer, &offer)? {
+            Ok(place) => {
+                // It counts as copied when it arrives, whatever the clocks say.
+                offer.copied_at = now_ms();
+                self.accept(peer, offer, Some(place))
+            }
+            Err(answer) => Ok(answer),
+        }
+    }
+
+    /// Finds out what can take something sent by hand, or else what to answer. The user is waiting
+    /// for it, so the battery and `beam clipboard pause` don't matter.
+    fn choose_place(&self, peer: &Peer, offer: &Offer) -> Result<Result<Place, Answer>, Refusal> {
         let deny = |reason: &str| {
-            Ok(Answer::Deny {
+            Ok(Err(Answer::Deny {
                 reason: reason.into(),
-            })
+            }))
         };
-        let session = match self.inbox.session_for(peer) {
-            Ok(session) => session,
+        let approval = self.node.db.approval_of(peer.id).map_err(failed)?;
+        let place = match self.inbox.place_for(peer, approval) {
+            Ok(place) => place,
             Err(reason) => return deny(reason),
         };
         if !offer.is_usable() {
-            return Ok(Answer::Unsupported);
+            return Ok(Err(Answer::Unsupported));
         }
         let size = offer.size();
-        if let Some(folder) = session.folder_for(&offer) {
+        if let Some(folder) = place.folder_for(offer) {
+            // It isn't created again, because it may be on a disk that is unplugged.
+            if !folder.is_dir() {
+                return deny(FOLDER_GONE);
+            }
             if self.health.is_low_on_space(folder, size).map_err(failed)? {
                 return deny(LOW_SPACE);
             }
         } else {
             let limit = self.node.config.max_item_size.0;
             if size > limit {
-                return Ok(Answer::TooLarge { limit });
+                return Ok(Err(Answer::TooLarge { limit }));
             }
             if let Some(reason) = self.health.space_problem(size).map_err(failed)? {
                 return deny(reason);
             }
         }
-        // It counts as copied when it arrives, whatever the clocks say.
-        offer.copied_at = now_ms();
-        self.accept(peer, offer)
-    }
-
-    /// Keeps a complete item until it is its turn on the clipboard.
-    fn store(&self, peer: &Peer, offer: &Offer, content: Keep) -> Result<(), Refusal> {
-        if let Keep::Data(data) = content {
-            Formats::from_parts(&offer.parts, data)
-                .map_err(|error| Refusal::Invalid(error.to_string()))?;
-        }
-        let added = self
-            .node
-            .cache
-            .add_received(peer.id, offer, content)
-            .map_err(failed)?;
-        self.offers().remove(&(peer.id, offer.id.clone()));
-        match added {
-            Added::New => {
-                tracing::info!("received {} from {}", offer.id, peer.name);
-                self.replay.wake();
-            }
-            Added::Known => {}
-            // Something else took the space after the offer was accepted. The sender offers it
-            // again and is told to wait.
-            Added::Full => return Err(Refusal::Interrupted),
-        }
-        Ok(())
+        Ok(Ok(place))
     }
 }
 
@@ -300,14 +307,7 @@ impl Verified {
         if !node.db.first_use(&nonce, expires, now).map_err(failed)? {
             return Err(Refusal::Replayed);
         }
-        node.db
-            .seen(
-                self.peer.id,
-                self.reply_mode == Mode::Encrypted,
-                offset,
-                now,
-            )
-            .map_err(failed)?;
+        node.db.seen(self.peer.id, offset, now).map_err(failed)?;
         if self.mode == Mode::Signed && node.config.encryption {
             return Err(Refusal::EncryptionRequired);
         }
@@ -344,18 +344,6 @@ impl Verified {
         Ok(all)
     }
 
-    /// Passes the body on as it arrives. Also returns, without an error, if the other end of the
-    /// pipe stops reading: it knows better what went wrong.
-    async fn pass_on(&mut self, limit: u64, to: PipeWriter) -> Result<(), Refusal> {
-        while let Some(data) = self.next(limit).await? {
-            if to.send(data.into()).await.is_err() {
-                return Ok(());
-            }
-        }
-        let _ = to.finish().await;
-        Ok(())
-    }
-
     /// Keeps reading for a while, so that a sender that is still busy gets to see the reply.
     fn discard(mut self) {
         tokio::spawn(timeout(STALLED, async move {
@@ -370,7 +358,11 @@ impl Verified {
 
     fn reply_to<T: Serialize>(&self, node: &Node, result: Result<T, Refusal>) -> Response {
         if let Err(refusal) = &result {
-            tracing::warn!("refused a request from {}: {refusal:?}", self.peer.name);
+            tracing::warn!(
+                "refused a request from {}: {}",
+                self.peer.name,
+                refusal.for_log()
+            );
         }
         let reply = Reply {
             encryption: node.config.encryption,
@@ -419,7 +411,7 @@ async fn hello(State(server): State<Arc<Server>>, request: Request) -> Response 
         node.heard_hello(&request.peer, &theirs).map_err(failed)?;
         server.delivery.tell(request.peer.id, Event::Online);
         tracing::info!("{} is online", request.peer.name);
-        node.hello_for(&request.peer).map_err(failed)
+        node.hello().map_err(failed)
     }
     .await;
     request.reply_to(node, result)
@@ -444,167 +436,50 @@ async fn clips(State(server): State<Arc<Server>>, request: Request) -> Response 
 
 async fn content(
     State(server): State<Arc<Server>>,
-    Path(id): Path<String>,
+    Path((id, number, mark)): Path<(String, u64, String)>,
     request: Request,
 ) -> Response {
     let mut request = match Verified::check(&server.node, request) {
         Ok(request) => request,
         Err(response) => return response,
     };
-    let result = receive(&server, &mut request, id).await;
+    let node = server.node.clone();
+    let last = mark == LAST;
+    // On its own, so that it is finished even if the sender hangs up. Otherwise a piece that is
+    // sent again could be used twice.
+    let handling = tokio::spawn(async move {
+        let result = uploads::receive(&server, &mut request, &id, number, last).await;
+        (request, result)
+    });
+    let (request, result) = match handling.await {
+        Ok(handled) => handled,
+        Err(error) => {
+            failed(error.into());
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
     let failed = result.is_err();
-    let reply = request.reply_to(&server.node, result);
+    let reply = request.reply_to(&node, result);
     if failed {
         request.discard();
     }
     reply
 }
 
-async fn receive(server: &Arc<Server>, request: &mut Verified, id: String) -> Result<(), Refusal> {
-    let peer = request.peer.clone();
-    let offer = server
-        .offers()
-        .get(&(peer.id, id.clone()))
-        .filter(|accepted| accepted.at.elapsed() < OFFER_LIFETIME)
-        .map(|accepted| accepted.offer.clone());
-    let Some(offer) = offer else {
-        // It may be here already, if the reply to an earlier attempt was lost.
-        let known = server.node.db.has_item(&id).map_err(failed)?;
-        return if known {
-            Ok(())
-        } else {
-            Err(Refusal::NotOffered)
-        };
-    };
-    if offer.manual {
-        receive_by_hand(server, request, offer).await
-    } else {
-        receive_to_cache(server, request, offer).await
+async fn pair(State(server): State<Arc<Server>>, request: Request) -> Response {
+    // Anyone can send this, so nothing is read unless a code is shown.
+    let is_open = server
+        .pairing()
+        .as_ref()
+        .is_some_and(|pairing| pairing.host.usable());
+    if !is_open {
+        return (StatusCode::FORBIDDEN, NO_CODE).into_response();
     }
-}
-
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T, Refusal> + Send + 'static,
-) -> Result<T, Refusal> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|error| failed(error.into()))?
-}
-
-async fn receive_to_cache(
-    server: &Arc<Server>,
-    request: &mut Verified,
-    offer: Offer,
-) -> Result<(), Refusal> {
-    let (peer, server) = (request.peer.clone(), server.clone());
-    let Some(part) = files(&offer.parts).cloned() else {
-        let data = request.read(offer.size()).await?;
-        return blocking(move || server.store(&peer, &offer, Keep::Data(&data))).await;
+    let request = match timeout(STALLED, Json::<PairRequest>::from_request(request, &())).await {
+        Ok(Ok(Json(request))) => request,
+        Ok(Err(rejection)) => return rejection.into_response(),
+        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
     };
-    let node = server.node.clone();
-    let size = part.size;
-    // Like in `store`: something else took the space in the meantime.
-    let draft = blocking(move || {
-        node.cache
-            .draft(size)
-            .map_err(failed)?
-            .ok_or(Refusal::Interrupted)
-    });
-    let draft = draft.await?;
-    let (writer, reader) = pipe();
-    let unpacking = blocking(move || {
-        let unpacked = match unpack(reader, draft.path(), &part) {
-            Ok(unpacked) => unpacked,
-            Err(Problem::Invalid(reason)) => return Err(Refusal::Invalid(reason)),
-            Err(Problem::Local(error)) => return Err(failed(error.into())),
-        };
-        for name in &unpacked.names {
-            let finished = unpacked.finish(name, &draft.path().join(name));
-            finished.map_err(|error| failed(error.into()))?;
-        }
-        Ok(draft)
-    });
-    let unpacking = tokio::spawn(unpacking);
-    request.pass_on(offer.max_length(), writer).await?;
-    let draft = unpacking.await.map_err(|error| failed(error.into()))??;
-    blocking(move || server.store(&peer, &offer, Keep::Files(draft))).await
-}
-
-/// Passes something sent by hand on to `ipclip receive`, or puts it on the clipboard.
-async fn receive_by_hand(
-    server: &Arc<Server>,
-    request: &mut Verified,
-    offer: Offer,
-) -> Result<(), Refusal> {
-    let peer = request.peer.clone();
-    server.offers().remove(&(peer.id, offer.id.clone()));
-    let session = server.inbox.begin(&peer)?;
-    let parts = offer.parts.clone();
-    let is_saved = session.folder_for(&offer).is_some();
-    let result = if is_saved {
-        save_by_hand(server, request, &session, offer).await
-    } else {
-        // Closing `ipclip receive` stops it right away.
-        tokio::select! {
-            result = receive_to_cache(server, request, offer) => result,
-            () = session.incoming.closed() => Err(stopped()),
-        }
-    };
-    let problem = result.as_ref().err().map(Refusal::to_string);
-    // What went to the clipboard is in the history as an item.
-    if problem.is_some() || (is_saved && !session.options.clipboard) {
-        server
-            .node
-            .db
-            .add_transfer(peer.id, false, &parts, problem.as_deref())
-            .map_err(failed)?;
-    }
-    if !is_saved {
-        let arrived = Arrived {
-            from: peer.name,
-            parts,
-            problem,
-        };
-        let _ = session.incoming.send(Incoming::Handled(arrived)).await;
-    }
-    result
-}
-
-async fn save_by_hand(
-    server: &Arc<Server>,
-    request: &mut Verified,
-    session: &Session,
-    offer: Offer,
-) -> Result<(), Refusal> {
-    let peer = request.peer.clone();
-    let (writer, data) = pipe();
-    let (done, saved) = oneshot::channel();
-    let transfer = Transfer {
-        from: peer.name.clone(),
-        parts: offer.parts.clone(),
-        data,
-        done,
-    };
-    let incoming = Incoming::ToSave(transfer);
-    session
-        .incoming
-        .send(incoming)
-        .await
-        .map_err(|_| stopped())?;
-    request.pass_on(offer.max_length(), writer).await?;
-    let paths = saved
-        .await
-        .map_err(|_| stopped())?
-        .map_err(|reason| Refusal::Declined(format!("could not save it: {reason}")))?;
-    tracing::info!("received {} from {} by hand", offer.id, peer.name);
-    if session.options.clipboard {
-        let server = server.clone();
-        blocking(move || server.store(&peer, &offer, Keep::Elsewhere(paths))).await?;
-    }
-    Ok(())
-}
-
-async fn pair(State(server): State<Arc<Server>>, Json(request): Json<PairRequest>) -> Response {
     let answer = match request {
         PairRequest::Start { message } => server
             .start_pairing(&message)

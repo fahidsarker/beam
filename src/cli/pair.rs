@@ -18,7 +18,7 @@ pub async fn host(home: &Home, name: Option<String>) -> Result<()> {
     check_free(&db, name.as_deref())?;
     let mut connection = Connection::open(home)
         .await?
-        .context("ipclip isn't running. Start it with `ipclip start`, then try again")?;
+        .context("beam isn't running. Start it with `beam start`, then try again")?;
     connection.send(&Ask::Pair).await?;
     let shown: Code = connection.receive().await?;
     println!("Pairing code: {}", shown.code);
@@ -26,16 +26,16 @@ pub async fn host(home: &Home, name: Option<String>) -> Result<()> {
     println!("On the other device, run:");
     match shown.addresses.split_first() {
         Some((first, others)) => {
-            println!("  ipclip pair {first} {}", shown.code);
+            println!("  beam pair {first} {}", shown.code);
             if !others.is_empty() {
                 println!("\nIf that address doesn't work, try: {}", others.join(", "));
             }
         }
-        None => println!("  ipclip pair <this device's address> {}", shown.code),
+        None => println!("  beam pair <this device's address> {}", shown.code),
     }
     println!("\nWaiting for the other device...");
     let result: Result<Saved, String> = connection.receive().await?;
-    let saved = result.map_err(|reason| anyhow!("{reason}. Try again with: ipclip pair"))?;
+    let saved = result.map_err(|reason| anyhow!("{reason}. Try again with: beam pair"))?;
     finish(&db, saved, name)
 }
 
@@ -47,7 +47,7 @@ pub async fn join(home: &Home, address: &str, code: &str, name: Option<String>) 
     let saved = Client::new(node.clone())?.pair(&address, code).await?;
     finish(&node.db, saved, name)?;
     if status(home).await?.is_none() {
-        println!("ipclip isn't running here yet. Start it with: ipclip start");
+        println!("beam isn't running here yet. Start it with: beam start");
     }
     Ok(())
 }
@@ -74,7 +74,7 @@ fn finish(db: &Db, saved: Saved, name: Option<String>) -> Result<()> {
         if stdin().is_terminal() {
             current = ask_name(db, current)?;
         } else {
-            println!("Rename it with: ipclip peers rename {current} <name>");
+            println!("Rename it with: beam peers rename {current} <name>");
         }
     }
     println!("Paired with {current}.");

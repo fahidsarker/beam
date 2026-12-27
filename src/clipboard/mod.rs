@@ -28,7 +28,7 @@ pub enum Content {
     Files(Vec<PathBuf>),
 }
 
-/// The same thing in every format ipclip can carry, like formatted and plain text.
+/// The same thing in every format beam can carry, like formatted and plain text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Formats(Vec<(Format, Vec<u8>)>);
 
@@ -112,19 +112,19 @@ impl Formats {
 pub enum Found {
     Content {
         content: Content,
-        /// Set on content ipclip wrote itself.
+        /// Set on content beam wrote itself.
         tag: Option<String>,
     },
     /// Nothing that was copied here: the clipboard is empty, or Universal Clipboard brought the
-    /// content from another device. If that one runs ipclip, it sends the item itself.
+    /// content from another device. If that one runs beam, it sends the item itself.
     Nothing,
-    /// Something ipclip leaves alone, and why.
+    /// Something beam leaves alone, and why.
     Skipped(&'static str),
 }
 
 /// The operating system's clipboard.
 pub trait Clipboard: Send + Sync + 'static {
-    /// Why the system keeps ipclip from reading the clipboard, if it does.
+    /// Why the system keeps beam from reading the clipboard, if it does.
     fn problem(&self) -> Option<&'static str>;
     /// A number that changes whenever the clipboard does.
     fn change_count(&self) -> i64;
@@ -148,7 +148,7 @@ pub struct UserCopy {
     pub since: Instant,
 }
 
-/// Tells the user's own copies apart from what ipclip put on the clipboard.
+/// Tells the user's own copies apart from what beam put on the clipboard.
 pub struct Board {
     clipboard: Box<dyn Clipboard>,
     state: Mutex<State>,
@@ -158,6 +158,8 @@ pub struct Board {
 }
 
 struct State {
+    /// Whether to look for copies. While it is off, the clipboard is never read.
+    on: bool,
     /// The change count that was last dealt with.
     seen: i64,
     /// The last item written here, until the user copies something else.
@@ -172,11 +174,12 @@ struct Ours {
 }
 
 impl Board {
-    /// Copies made from now on arrive on the returned channel.
+    /// While it is turned on, copies arrive on the returned channel.
     pub fn new(clipboard: Box<dyn Clipboard>) -> (Self, UnboundedReceiver<Copied>) {
         let (copies, receiver) = unbounded_channel();
         let state = Mutex::new(State {
-            seen: clipboard.change_count(),
+            on: false,
+            seen: 0,
             ours: None,
             user_copy: None,
         });
@@ -187,6 +190,18 @@ impl Board {
             news: Notify::new(),
         };
         (board, receiver)
+    }
+
+    /// Starts or stops looking for copies. What is on the clipboard already doesn't count.
+    pub fn turn(&self, on: bool) {
+        let mut state = self.lock();
+        if on && !state.on {
+            state.seen = self.clipboard.change_count();
+        }
+        if !on {
+            state.user_copy = None;
+        }
+        state.on = on;
     }
 
     /// Checks for new copies until the receiving end of the channel is gone. Uses its own thread,
@@ -206,9 +221,27 @@ impl Board {
         let mut state = self.lock();
         self.check(&mut state);
         // The second part is a change that `check` could not read yet.
-        if state.user_copy != expected || state.seen != self.clipboard.change_count() {
+        let changed = || state.seen != self.clipboard.change_count();
+        if state.user_copy != expected || state.on && changed() {
             return Ok(false);
         }
+        self.put(&mut state, id, content)?;
+        Ok(true)
+    }
+
+    /// Puts something on the clipboard that the user chose there, whatever is on it. May block.
+    pub fn replace(&self, id: &str, content: &Content, at: i64) -> Result<()> {
+        let mut state = self.lock();
+        // What was copied just before is still synced.
+        self.check(&mut state);
+        self.put(&mut state, id, content)?;
+        let since = Instant::now();
+        state.user_copy = state.on.then_some(UserCopy { at, since });
+        self.news.notify_one();
+        Ok(())
+    }
+
+    fn put(&self, state: &mut State, id: &str, content: &Content) -> Result<()> {
         self.clipboard.write(content, id)?;
         state.seen = self.clipboard.change_count();
         state.ours = Some(Ours {
@@ -216,7 +249,7 @@ impl Board {
             content: content.fingerprint(),
         });
         state.user_copy = None;
-        Ok(true)
+        Ok(())
     }
 
     /// Why the clipboard can't be read, if that is so.
@@ -234,6 +267,9 @@ impl Board {
     }
 
     fn check(&self, state: &mut State) {
+        if !state.on {
+            return;
+        }
         let count = self.clipboard.change_count();
         if count == state.seen {
             return;
@@ -287,6 +323,7 @@ mod tests {
         let fake = FakeClipboard::default();
         fake.copy("before start");
         let (board, copies) = Board::new(Box::new(fake.clone()));
+        board.turn(true);
         (fake, board, copies)
     }
 
@@ -318,6 +355,44 @@ mod tests {
             assert_eq!(next(&mut copies).as_deref(), Some("again"));
             assert_eq!(next(&mut copies), None);
         }
+    }
+
+    #[test]
+    fn the_clipboard_is_only_read_while_it_is_turned_on() {
+        let fake = FakeClipboard::default();
+        let (board, mut copies) = Board::new(Box::new(fake.clone()));
+        fake.copy("before");
+        check(&board);
+        // Items sent by hand still arrive.
+        write(&board, "id", "by hand");
+        assert_eq!(fake.text(), "by hand");
+        fake.copy("not read either");
+        board.turn(true);
+        check(&board);
+        assert_eq!((fake.reads(), next(&mut copies)), (0, None));
+
+        fake.copy("read");
+        check(&board);
+        assert_eq!(next(&mut copies).as_deref(), Some("read"));
+        board.turn(false);
+        fake.copy("while off");
+        check(&board);
+        board.turn(true);
+        check(&board);
+        assert_eq!((fake.reads(), next(&mut copies)), (1, None));
+        assert_eq!(board.user_copy(), None);
+    }
+
+    #[test]
+    fn something_chosen_from_the_history_counts_as_the_users_copy() {
+        let (fake, board, mut copies) = setup();
+        fake.copy("mine");
+        board.replace("id", &text("chosen"), 7).unwrap();
+        assert_eq!(next(&mut copies).as_deref(), Some("mine"));
+        check(&board);
+        assert_eq!(next(&mut copies), None);
+        assert_eq!(fake.text(), "chosen");
+        assert_eq!(board.user_copy().unwrap().at, 7);
     }
 
     #[test]

@@ -1,17 +1,21 @@
-//! The SQLite database: peers, their addresses, and what was synced. The background program and
-//! the commands open it separately, so nothing is cached in memory.
+//! The SQLite database: peers, approvals, the items that are needed right now, and the history. The
+//! background program and the commands open it separately, so nothing is kept in memory.
 
+mod approvals;
 mod deliveries;
 pub mod items;
 mod peers;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 
+pub use approvals::Approval;
 pub use deliveries::{Status, UNSENT, add_deliveries, set_status};
 pub use peers::{NewPeer, Peer, Saved};
 
@@ -19,13 +23,14 @@ use crate::config::Home;
 use crate::util;
 
 /// Each entry upgrades the database by one version.
-const MIGRATIONS: [&str; 3] = [
-    "
+const MIGRATIONS: [&str; 1] = ["
     CREATE TABLE peers (
         id              INTEGER PRIMARY KEY AUTOINCREMENT,
         public_key      TEXT    NOT NULL UNIQUE,
         name            TEXT    NOT NULL UNIQUE,
         encryption      INTEGER NOT NULL,
+        -- Whether its clipboard sync is on.
+        clipboard       INTEGER NOT NULL,
         max_item_size   INTEGER NOT NULL,
         auto_addresses  INTEGER NOT NULL DEFAULT 1,
         clock_offset_ms INTEGER NOT NULL DEFAULT 0,
@@ -38,58 +43,99 @@ const MIGRATIONS: [&str; 3] = [
         typed    INTEGER NOT NULL,
         PRIMARY KEY (peer_id, position)
     ) STRICT;
+    -- The peers whose files are accepted without `beam receive`. A folder can have a name that is
+    -- not valid text.
+    CREATE TABLE approvals (
+        peer_id   INTEGER PRIMARY KEY REFERENCES peers ON DELETE CASCADE,
+        folder    BLOB,
+        clipboard INTEGER NOT NULL
+    ) STRICT;
     CREATE TABLE items (
         id        TEXT    PRIMARY KEY,
         from_peer INTEGER REFERENCES peers ON DELETE SET NULL,
+        -- Copied or sent on this device.
+        own       INTEGER NOT NULL,
+        -- Sent by hand.
+        manual    INTEGER NOT NULL,
         kind      TEXT    NOT NULL,
+        name      TEXT,
         size      INTEGER NOT NULL,
-        copied_at INTEGER NOT NULL
+        parts     TEXT    NOT NULL,
+        copied_at INTEGER NOT NULL,
+        -- When it was last put on the clipboard here, by a copy or by beam. NULL while it waits
+        -- for that, 0 if it isn't meant for the clipboard.
+        used_at   INTEGER,
+        -- 1 while its content is kept, in `content` or else in the content folder. 2 if it is files
+        -- that are elsewhere, and `content` says where.
+        stored    INTEGER NOT NULL DEFAULT 0,
+        content   BLOB,
+        -- 0 if it goes away once nothing needs it, 1 if the history keeps its details, 2 if the
+        -- history keeps its content too.
+        history   INTEGER NOT NULL,
+        -- The start of a text in the history.
+        preview   TEXT,
+        -- Why something sent here by hand did not arrive.
+        problem   TEXT
     ) STRICT;
-    CREATE INDEX items_by_peer ON items (from_peer, copied_at);
-    CREATE TABLE seen_requests (
-        nonce      TEXT    PRIMARY KEY,
-        expires_at INTEGER NOT NULL
-    ) STRICT;
-    CREATE INDEX seen_requests_by_expiry ON seen_requests (expires_at);
-",
-    // `used_at` is when an item was last put on the clipboard here, by a copy or by ipclip.
-    // `stored` is 1 while its content is kept, in `content` or else in the cache folder. It is 2
-    // if the item is files that were saved elsewhere, and `content` says where.
-    "
-    ALTER TABLE items ADD COLUMN own INTEGER NOT NULL DEFAULT 0;
-    ALTER TABLE items ADD COLUMN parts TEXT NOT NULL DEFAULT '[]';
-    ALTER TABLE items ADD COLUMN used_at INTEGER;
-    ALTER TABLE items ADD COLUMN stored INTEGER NOT NULL DEFAULT 0;
-    ALTER TABLE items ADD COLUMN content BLOB;
-    UPDATE items SET own = from_peer IS NULL, used_at = copied_at;
     CREATE INDEX items_by_use ON items (used_at);
-    CREATE INDEX own_items ON items (copied_at) WHERE own;
-    CREATE INDEX stored_items ON items (copied_at) WHERE stored;
+    CREATE INDEX items_by_time ON items (copied_at);
     CREATE TABLE deliveries (
-        item_id TEXT    NOT NULL REFERENCES items ON DELETE CASCADE,
+        item_id TEXT    NOT NULL REFERENCES items ON DELETE CASCADE ON UPDATE CASCADE,
         peer_id INTEGER NOT NULL REFERENCES peers ON DELETE CASCADE,
         status  TEXT    NOT NULL,
         reason  TEXT,
         PRIMARY KEY (item_id, peer_id)
     ) STRICT;
     CREATE INDEX deliveries_by_peer ON deliveries (peer_id, status);
-",
-    // `manual` is set on items sent by hand. If they are only saved in a folder, they never become
-    // items, and are listed in `transfers`.
-    "
-    ALTER TABLE items ADD COLUMN manual INTEGER NOT NULL DEFAULT 0;
-    CREATE TABLE transfers (
-        peer_id INTEGER REFERENCES peers ON DELETE SET NULL,
-        sent    INTEGER NOT NULL,
-        kind    TEXT    NOT NULL,
-        name    TEXT,
-        size    INTEGER NOT NULL,
-        time    INTEGER NOT NULL,
-        reason  TEXT
+    -- The IDs of received items, so that one that is sent again isn't used twice.
+    CREATE TABLE seen_items (
+        id         TEXT    PRIMARY KEY,
+        expires_at INTEGER NOT NULL
     ) STRICT;
-    ALTER TABLE items ADD COLUMN name TEXT;
-",
-];
+    CREATE TABLE seen_requests (
+        nonce      TEXT    PRIMARY KEY,
+        expires_at INTEGER NOT NULL
+    ) STRICT;
+    CREATE INDEX seen_requests_by_expiry ON seen_requests (expires_at);
+"];
+
+/// How long to wait while another program uses the database.
+const BUSY: Duration = Duration::from_secs(5);
+
+/// The most the history may hold, unless the user chose another size.
+const HISTORY_SIZE: u64 = 250_000_000;
+
+/// The settings that apply at once. They are here because the background program reads its settings
+/// file only when it starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Switches {
+    /// Whether what is copied here is synced.
+    pub clipboard: bool,
+    /// Set by `beam clipboard pause`.
+    pub paused: bool,
+    pub history: bool,
+    /// The most content the history may hold, in bytes.
+    pub history_size: u64,
+}
+
+impl Switches {
+    pub fn read(db: &Connection) -> Result<Self> {
+        let is_set = |key| Ok::<_, anyhow::Error>(read_meta(db, key)?.unwrap_or(0) != 0);
+        Ok(Self {
+            clipboard: is_set("clipboard")?,
+            paused: is_set("paused")?,
+            history: is_set("history")?,
+            history_size: read_meta(db, "history_size")?.map_or(HISTORY_SIZE, |size| size as u64),
+        })
+    }
+
+    pub fn write(&self, db: &Connection) -> Result<()> {
+        write_meta(db, "clipboard", self.clipboard.into())?;
+        write_meta(db, "paused", self.paused.into())?;
+        write_meta(db, "history", self.history.into())?;
+        write_meta(db, "history_size", self.history_size as i64)
+    }
+}
 
 #[derive(Clone)]
 pub struct Db(Arc<Mutex<Connection>>);
@@ -99,12 +145,21 @@ impl Db {
         let path = home.database();
         // SQLite gives its extra files the same permissions as this one.
         util::private_file(&path)?;
-        Self::open_path(&path).with_context(|| format!("can't open {}", path.display()))
+        let start = Instant::now();
+        loop {
+            match Self::open_path(&path) {
+                // SQLite doesn't wait by itself while another program creates the database.
+                Err(error) if is_busy(&error) && start.elapsed() < BUSY => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                db => return db.with_context(|| format!("can't open {}", path.display())),
+            }
+        }
     }
 
     fn open_path(path: &Path) -> Result<Self> {
         let mut connection = Connection::open(path)?;
-        connection.busy_timeout(Duration::from_secs(5))?;
+        connection.busy_timeout(BUSY)?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "synchronous", "NORMAL")?;
         connection.pragma_update(None, "foreign_keys", true)?;
@@ -139,29 +194,27 @@ impl Db {
         })
     }
 
-    /// Whether the user paused syncing with `ipclip pause`.
-    pub fn paused(&self) -> Result<bool> {
-        Ok(self.meta("paused")?.is_some_and(|paused| paused != 0))
+    pub fn switches(&self) -> Result<Switches> {
+        Switches::read(&self.lock())
     }
 
     pub fn set_paused(&self, paused: bool) -> Result<()> {
-        self.set_meta("paused", paused.into())
+        self.write(|tx| write_meta(tx, "paused", paused.into()))
     }
 
     pub fn last_cleanup(&self) -> Result<Option<i64>> {
-        self.meta("last_cleanup")
+        read_meta(&self.lock(), "last_cleanup")
     }
 
     pub fn set_last_cleanup(&self, time: i64) -> Result<()> {
-        self.set_meta("last_cleanup", time)
+        write_meta(&self.lock(), "last_cleanup", time)
     }
 
-    fn meta(&self, key: &str) -> Result<Option<i64>> {
-        read_meta(&self.lock(), key)
-    }
-
-    fn set_meta(&self, key: &str, value: i64) -> Result<()> {
-        write_meta(&self.lock(), key, value)
+    /// A number that changes when another connection, like the background program's, changed
+    /// something.
+    pub fn version(&self) -> Result<i64> {
+        let db = self.lock();
+        Ok(db.query_row("PRAGMA data_version", [], |row| row.get(0))?)
     }
 
     /// Gives the space of deleted rows back to the system.
@@ -174,6 +227,11 @@ impl Db {
     }
 }
 
+fn is_busy(error: &anyhow::Error) -> bool {
+    let error = error.downcast_ref::<rusqlite::Error>();
+    error.and_then(rusqlite::Error::sqlite_error_code) == Some(ErrorCode::DatabaseBusy)
+}
+
 fn migrate(connection: &mut Connection) -> Result<()> {
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(
@@ -182,7 +240,7 @@ fn migrate(connection: &mut Connection) -> Result<()> {
     let version = read_meta(&tx, "schema_version")?.unwrap_or(0) as usize;
     ensure!(
         version <= MIGRATIONS.len(),
-        "it was made by a newer version of ipclip. Update ipclip on this device"
+        "it was made by a newer version of beam. Update beam on this device"
     );
     for migration in &MIGRATIONS[version..] {
         tx.execute_batch(migration)?;
@@ -229,31 +287,16 @@ mod tests {
     }
 
     #[test]
-    fn an_older_database_is_upgraded_with_its_history() {
-        let temp = tempfile::tempdir().unwrap();
-        let home = Home::open(Some(temp.path().join("home"))).unwrap();
-        let old = Connection::open(home.database()).unwrap();
-        old.execute_batch(MIGRATIONS[0]).unwrap();
-        old.execute_batch(
-            "CREATE TABLE meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL) STRICT;
-             INSERT INTO meta VALUES ('schema_version', 1);
-             INSERT INTO peers VALUES (1, 'key', 'mac', 1, 100, 1, 0, NULL);
-             INSERT INTO items VALUES ('mine', NULL, 'text', 1, 10), ('theirs', 1, 'text', 1, 20);",
-        )
-        .unwrap();
-        let db = Db::open(&home).unwrap();
-        let own: Vec<(String, bool)> = db
-            .lock()
-            .prepare("SELECT id, own FROM items ORDER BY id")
-            .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        assert_eq!(own, [("mine".into(), true), ("theirs".into(), false)]);
-        // Neither is put on the clipboard again.
-        assert!(db.next_to_use().unwrap().is_none());
-        assert!(db.next_to_restore().unwrap().is_none());
+    fn programs_can_create_the_database_at_the_same_moment() {
+        for _ in 0..5 {
+            let temp = tempfile::tempdir().unwrap();
+            let home = Home::open(Some(temp.path().join("home"))).unwrap();
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| drop(Db::open(&home).unwrap()));
+                }
+            });
+        }
     }
 
     #[test]

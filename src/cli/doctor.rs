@@ -1,15 +1,22 @@
-//! `doctor`: finds what keeps ipclip from working, and says how to fix it.
+//! `doctor`: finds what keeps beam from working, and says how to fix it.
+
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use serde::Serialize;
 
 use super::background::{check_port, clock_warning};
+use super::config::is_same;
 use super::print_json;
+use crate::client::Client;
 use crate::config::{Config, Home};
-use crate::control::{self, Ask, Checked, Connection, Contacted, Status};
-use crate::db::Db;
+use crate::control::{self, Ask, Checked, ClipboardChecked, Connection, Contacted, Status};
+use crate::db::Peer;
 use crate::health::Access;
 use crate::health::macos::firewall_problem;
+use crate::net::is_url;
+use crate::node::Node;
 
 #[derive(Debug, Serialize)]
 struct Finding {
@@ -67,12 +74,25 @@ async fn examine(home: &Home) -> Result<Vec<Finding>> {
     let config = match Config::load(home) {
         Ok(config) => config,
         Err(error) => {
-            let fix = "Correct the file, then run `ipclip doctor` again.";
+            let fix = "Correct the file, then run `beam doctor` again.";
             return Ok(vec![Finding::bad("Settings", format!("{error:#}"), fix)]);
         }
     };
-    let mut findings = vec![Finding::good("Settings", home.config().to_string_lossy())];
     let running = control::status(home).await?;
+    let file = home.config().display().to_string();
+    let other = running.iter().map(|running| &running.config);
+    let mut other = other.filter(|used| !is_same(used, home.config()));
+    let mut findings = vec![match other.next() {
+        None => Finding::good("Settings", file),
+        Some(used) => Finding::bad(
+            "Settings",
+            format!(
+                "this command uses {file}, but the running beam uses {}",
+                used.display()
+            ),
+            format!("Add this to your commands: --config {}", used.display()),
+        ),
+    }];
     findings.push(match &running {
         Some(Status { pid, version, .. }) if version == env!("CARGO_PKG_VERSION") => {
             Finding::good("Background program", format!("running (process {pid})"))
@@ -80,15 +100,15 @@ async fn examine(home: &Home) -> Result<Vec<Finding>> {
         Some(Status { version, .. }) => Finding::bad(
             "Background program",
             format!("version {version} is still running"),
-            "Run: ipclip restart",
+            "Run: beam restart",
         ),
-        None => Finding::bad("Background program", "not running", "Run: ipclip start"),
+        None => Finding::bad("Background program", "not running", "Run: beam start"),
     });
-    findings.push(if running.is_some() {
-        // It is in use by ipclip itself.
-        Finding::good("Port", config.port.to_string())
+    findings.push(if let Some(running) = &running {
+        // It is in use by beam itself.
+        Finding::good("Port", running.port.to_string())
     } else {
-        match check_port(&config) {
+        match check_port(&config, "start") {
             Ok(()) => Finding::good("Port", format!("{} is free", config.port)),
             Err(error) => Finding::bad(
                 "Port",
@@ -98,23 +118,28 @@ async fn examine(home: &Home) -> Result<Vec<Finding>> {
         }
     });
     findings.push(match firewall_problem(&std::env::current_exe()?) {
-        None => Finding::good("Firewall", "doesn't block ipclip"),
+        None => Finding::good("Firewall", "doesn't block beam"),
         Some(problem) => Finding::bad(
             "Firewall",
             problem,
             "Open System Settings > Network > Firewall > Options, turn off \"Block all incoming \
-             connections\", and allow incoming connections for ipclip.",
+             connections\", and allow incoming connections for beam.",
         ),
     });
     if running.is_some() {
         let checked: Checked = ask(home, &Ask::Check).await?;
-        findings.extend(permissions(checked));
+        if let Some(clipboard) = checked.clipboard {
+            findings.extend(permissions(clipboard));
+        }
+        findings.extend(checked.approved.into_iter().map(approved_folder));
         let contacted: Vec<Contacted> = ask(home, &Ask::Sync { peer: None }).await?;
         findings.extend(contacted.into_iter().map(connection));
     }
-    let peers = Db::open(home)?.peers()?;
+    let node = Arc::new(Node::open(home)?);
+    let peers = node.db.peers()?;
+    findings.extend(urls(&node, &peers).await?);
     if peers.is_empty() {
-        let fix = "Run: ipclip pair";
+        let fix = "Run: beam pair";
         findings.push(Finding::bad("Peers", "no device is paired yet", fix));
     }
     for peer in &peers {
@@ -128,35 +153,90 @@ async fn examine(home: &Home) -> Result<Vec<Finding>> {
 
 async fn ask<T: serde::de::DeserializeOwned>(home: &Home, question: &Ask) -> Result<T> {
     let Some(mut connection) = Connection::open(home).await? else {
-        bail!("ipclip just stopped. See why with: ipclip logs");
+        bail!("beam just stopped. See why with: beam logs");
     };
     connection.send(question).await?;
     connection.receive().await
 }
 
-fn permissions(checked: Checked) -> Vec<Finding> {
-    let mut findings = vec![match checked.clipboard_problem {
+/// Whether beam answers at the URLs of this device and its peers.
+async fn urls(node: &Arc<Node>, peers: &[Peer]) -> Result<Vec<Finding>> {
+    let client = Client::new(node.clone())?;
+    let own = node
+        .addresses()?
+        .into_iter()
+        .map(|url| (url, "this device"));
+    let theirs = peers.iter().flat_map(|peer| {
+        let addresses = peer.addresses.iter().cloned();
+        addresses.map(|url| (url, peer.name.as_str()))
+    });
+    let urls = own.chain(theirs).filter(|(address, _)| is_url(address));
+    let checks = urls.map(|(url, device)| {
+        let client = &client;
+        async move {
+            let check = format!("URL of {device}");
+            match client.probe(&url).await {
+                Ok(()) => Finding::good(&check, format!("{url} works")),
+                Err(error) => Finding::bad(
+                    &check,
+                    format!("{url}: {error:#}"),
+                    "Check that the tunnel or proxy is running and leads to beam's port on that \
+                     device.",
+                ),
+            }
+        }
+    });
+    Ok(futures_util::future::join_all(checks).await)
+}
+
+fn approved_folder((folder, access): (PathBuf, Access)) -> Finding {
+    let check = format!("Receiving into {}", folder.display());
+    match access {
+        Access::Allowed => Finding::good(&check, "works"),
+        Access::Missing => Finding::bad(
+            &check,
+            "the folder is gone, so nothing is accepted",
+            "Connect the disk it is on, or choose another folder with: beam receive <folder> \
+             --auto-approve-from <name>",
+        ),
+        Access::Denied => Finding::bad(
+            &check,
+            "beam may not save files there",
+            "Open System Settings > Privacy & Security > Files & Folders, and allow the folder for \
+             beam, or choose another folder.",
+        ),
+        Access::Waiting => Finding::bad(
+            &check,
+            "macOS is asking whether beam may save files there",
+            "Click Allow in the window that macOS shows, then run `beam doctor` again.",
+        ),
+    }
+}
+
+fn permissions(checked: ClipboardChecked) -> Vec<Finding> {
+    let mut findings = vec![match checked.problem {
         None => Finding::good("Clipboard", "can be read"),
         Some(problem) => Finding::bad(
             "Clipboard",
             problem,
-            "Open System Settings > Privacy & Security > Paste from Other Apps, and allow ipclip.",
+            "Open System Settings > Privacy & Security > Paste from Other Apps, and allow beam.",
         ),
     }];
     for (folder, access) in checked.folders {
         let check = format!("Files in {}", folder.display());
         findings.push(match access {
             Access::Allowed => Finding::good(&check, "can be read"),
-            Access::Denied => Finding::bad(
+            // `beam` can't know why, but there is nothing to copy there either way.
+            Access::Denied | Access::Missing => Finding::bad(
                 &check,
                 "can't be read, so files copied there are not synced",
                 "Open System Settings > Privacy & Security > Files & Folders, and allow the folder \
-                 for ipclip. You can still send files by hand with `ipclip send`.",
+                 for beam. You can still send files by hand with `beam send`.",
             ),
             Access::Waiting => Finding::bad(
                 &check,
-                "macOS is asking whether ipclip may read them",
-                "Click Allow in the window that macOS shows, then run `ipclip doctor` again.",
+                "macOS is asking whether beam may read them",
+                "Click Allow in the window that macOS shows, then run `beam doctor` again.",
             ),
         });
     }
@@ -170,13 +250,13 @@ fn connection(contacted: Contacted) -> Finding {
     };
     // What macOS answers when a program may not use the local network.
     let fix = if problem.contains("No route to host") {
-        "Open System Settings > Privacy & Security > Local Network, and allow ipclip. Also check \
+        "Open System Settings > Privacy & Security > Local Network, and allow beam. Also check \
          that the other device is awake and on the same network."
     } else if problem.contains("isn't paired") {
-        "Pair the two devices again with: ipclip pair"
+        "Pair the two devices again with: beam pair"
     } else {
         "Check that the other device is awake, on the same network or Tailscale, and that \
-         `ipclip status` there says it is running."
+         `beam status` there says it is running."
     };
     Finding::bad(&check, problem, fix)
 }
@@ -210,7 +290,7 @@ mod tests {
         a.pair_with(&b).await;
         assert!(find(&examine(&a.home).await.unwrap(), "Connection to b").ok);
         b.stop().await;
-        a.node().db.seen(a.peer("b").id, true, 600_000, 0).unwrap();
+        a.node().db.seen(a.peer("b").id, 600_000, 0).unwrap();
         let findings = examine(&a.home).await.unwrap();
         for check in ["Connection to b", "Clock"] {
             let finding = find(&findings, check);

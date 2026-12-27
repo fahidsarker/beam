@@ -1,4 +1,4 @@
-//! Copied files are kept as a snapshot until every peer has them. Received ones are saved under a
+//! Copied files are kept as a snapshot until they were sent. Received ones are saved under a
 //! name that is still free.
 
 use std::collections::BTreeMap;
@@ -12,13 +12,14 @@ use anyhow::{Context, Result, bail};
 use super::archive::{Archive, Unpacked, label, unpack};
 use super::macos::{quarantine, rename_new, unlock};
 use super::pipe::PipeReader;
-use crate::cache::{Cache, Draft};
 use crate::clipboard::Formats;
 use crate::config::Size;
 use crate::protocol::{Format, Part, files};
+use crate::store::{Draft, Store};
 
-const FOLDER: &str = "folders are only sent by hand, with: ipclip send";
-const NOT_ALLOWED: &str = "macOS doesn't let ipclip read it. See: ipclip doctor";
+/// Why a copied folder is not sent.
+pub const FOLDER: &str = "folders are only sent by hand, with: beam send";
+const NOT_ALLOWED: &str = "macOS doesn't let beam read it. See: beam doctor";
 
 /// What became of files that were copied together.
 #[derive(Default)]
@@ -28,9 +29,15 @@ pub struct Snapshot {
     pub left_out: Vec<(Part, String)>,
 }
 
-/// Keeps a copy of these files as they are now. On the same disk that takes no extra space. Can
-/// block for a long time, because macOS may ask the user for permission.
-pub fn snapshot(cache: &Cache, paths: &[PathBuf], limit: Size) -> Result<Snapshot> {
+/// Keeps a copy of these files as they are now. On the same disk that takes no extra space.
+/// `space_problem` says why a number of bytes can't be kept, if so. Can block for a long time,
+/// because macOS may ask the user for permission.
+pub fn snapshot(
+    store: &Store,
+    paths: &[PathBuf],
+    limit: Size,
+    space_problem: impl FnOnce(u64) -> Result<Option<&'static str>>,
+) -> Result<Snapshot> {
     let mut left_out: BTreeMap<String, Vec<OsString>> = BTreeMap::new();
     let mut leave_out = |path: &Path, reason: &str| {
         let names = left_out.entry(reason.to_owned()).or_default();
@@ -54,9 +61,10 @@ pub fn snapshot(cache: &Cache, paths: &[PathBuf], limit: Size) -> Result<Snapsho
     if size > limit.0 {
         problem = Some(over_limit(limit));
     } else if !kept.is_empty() {
-        match cache.draft(size)? {
-            None => problem = Some("the cache is full".into()),
-            Some(folder) => match copy_all(&kept, folder.path(), size) {
+        problem = space_problem(size)?.map(str::to_owned);
+        if problem.is_none() {
+            let folder = store.draft()?;
+            match copy_all(&kept, folder.path(), size) {
                 Ok(part) => draft = Some((folder, part)),
                 Err(error) => {
                     problem = Some(match error.downcast_ref() {
@@ -64,7 +72,7 @@ pub fn snapshot(cache: &Cache, paths: &[PathBuf], limit: Size) -> Result<Snapsho
                         None => format!("{error:#}"),
                     });
                 }
-            },
+            }
         }
     }
     let mut left_out: Vec<_> = left_out
@@ -148,7 +156,7 @@ pub fn numbered(name: &OsStr, number: u32) -> OsString {
 pub fn save(mut stream: PipeReader, parts: &[Part], folder: &Path) -> Result<Vec<PathBuf>> {
     // In the same folder, so that moving it to its place takes one step.
     let temp = tempfile::Builder::new()
-        .prefix(".ipclip-")
+        .prefix(".beam-")
         .tempdir_in(folder)
         .with_context(|| format!("can't write to {}", folder.display()))?;
     let unpacked = match files(parts) {
@@ -203,22 +211,19 @@ mod tests {
     use crate::config::{Config, Home};
     use crate::db::Db;
 
-    fn setup() -> (tempfile::TempDir, Cache, PathBuf) {
+    fn setup() -> (tempfile::TempDir, Store, PathBuf) {
         let temp = tempfile::tempdir().unwrap();
         let home = Home::open(Some(temp.path().join("home"))).unwrap();
-        let config = Config {
-            cache_size: Size(1000),
-            ..Config::default()
-        };
-        let cache = Cache::open(&home, &config, Db::open(&home).unwrap()).unwrap();
+        let db = Db::open(&home).unwrap();
+        let store = Store::open(&home, &Config::default(), db).unwrap();
         let folder = temp.path().join("files");
         fs::create_dir(&folder).unwrap();
-        (temp, cache, folder)
+        (temp, store, folder)
     }
 
     #[test]
     fn a_snapshot_is_not_affected_by_later_changes() {
-        let (_temp, cache, folder) = setup();
+        let (_temp, store, folder) = setup();
         let paths = ["a.txt", "locked.txt"].map(|name| folder.join(name));
         for path in &paths {
             fs::write(path, "before").unwrap();
@@ -228,7 +233,7 @@ mod tests {
             assert!(command.arg(flag).arg(&paths[1]).status().unwrap().success());
         };
         chflags("uchg");
-        let snapshot = snapshot(&cache, &paths, Size(100)).unwrap();
+        let snapshot = snapshot(&store, &paths, Size(100), |_| Ok(None)).unwrap();
         chflags("nouchg");
         fs::write(&paths[0], "after, and longer").unwrap();
         fs::remove_file(&paths[1]).unwrap();
@@ -245,7 +250,7 @@ mod tests {
 
     #[test]
     fn what_is_not_copied_is_explained() {
-        let (_temp, cache, folder) = setup();
+        let (_temp, store, folder) = setup();
         fs::write(folder.join("small"), "x").unwrap();
         fs::write(folder.join("large"), "x".repeat(101)).unwrap();
         fs::write(folder.join("private"), "x").unwrap();
@@ -254,7 +259,7 @@ mod tests {
         symlink("dir", folder.join("link")).unwrap();
         let try_with = |names: &[&str]| {
             let paths: Vec<_> = names.iter().map(|name| folder.join(name)).collect();
-            let snapshot = snapshot(&cache, &paths, Size(100)).unwrap();
+            let snapshot = snapshot(&store, &paths, Size(100), |_| Ok(None)).unwrap();
             let left_out: Vec<_> = snapshot
                 .left_out
                 .into_iter()
@@ -269,6 +274,11 @@ mod tests {
         let (kept, left_out) = try_with(&["small", "large"]);
         assert_eq!(kept, "");
         assert_eq!(left_out, "small and 1 more: over the 100B limit");
+        let full = snapshot(&store, &[folder.join("small")], Size(100), |size| {
+            assert_eq!(size, 1);
+            Ok(Some("low disk space"))
+        });
+        assert_eq!(full.unwrap().left_out[0].1, "low disk space");
         assert_eq!(try_with(&["gone"]).1, "gone: it is gone");
         assert_eq!(try_with(&["private"]).1, format!("private: {NOT_ALLOWED}"));
     }

@@ -1,16 +1,21 @@
 //! Requests to peers.
+//!
+//! An address is `host:port` or a URL. What goes to a URL passes through a proxy or tunnel that beam
+//! doesn't know, so it is always encrypted.
 
 use std::convert::Infallible;
 use std::error::Error;
+use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 use std::{fmt, io};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use bytes::Bytes;
 use futures_util::stream;
-use reqwest::{Body, Method, Response, StatusCode, redirect};
+use reqwest::header::CONTENT_TYPE;
+use reqwest::{Body, ClientBuilder, Method, Response, StatusCode, redirect};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::mpsc;
@@ -20,8 +25,9 @@ use crate::crypto::pairing::Join;
 use crate::crypto::stream::{Mode, SealedWriter, Sealer, open};
 use crate::crypto::{Channel, Head, Purpose};
 use crate::db::{Peer, Saved};
+use crate::net::{base_url, is_url};
 use crate::node::Node;
-use crate::protocol::{self as api, *};
+use crate::protocol::*;
 use crate::util::{now_ms, random};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -35,28 +41,30 @@ const MAX_REPLY: usize = 64 * 1024;
 pub trait Link: Send + Sync + 'static {
     /// Tells a peer this device is online, and stores what it says about itself.
     fn hello(&self, peer: &Peer) -> impl Future<Output = Result<(), CallError>> + Send;
+    /// Also returns the address where the peer answered.
     fn offer(
         &self,
         peer: &Peer,
         offer: &Offer,
-    ) -> impl Future<Output = Result<Answer, CallError>> + Send;
-    /// Sends the content of an item that the peer accepted.
+    ) -> impl Future<Output = Result<(Answer, String), CallError>> + Send;
+    /// Sends the content of an item to the address where the peer accepted it.
     fn send_content(
         &self,
         peer: &Peer,
+        address: &str,
         id: &str,
         content: Payload,
     ) -> impl Future<Output = Result<(), CallError>> + Send;
 }
 
-/// The content of an item. It can be sent more than once, to try several addresses.
+/// The content of an item. It can be sent in parts, and more than once.
 #[derive(Clone)]
 pub enum Payload {
     Data(Bytes),
     /// Read from disk while it is sent.
     Files {
         archive: Arc<Archive>,
-        /// How much of the files was sent so far.
+        /// How much was sent so far.
         sent: Arc<AtomicU64>,
     },
 }
@@ -77,29 +85,30 @@ impl From<Archive> for Payload {
 }
 
 impl Payload {
-    fn size(&self) -> u64 {
+    /// How many bytes it takes on the way.
+    pub fn length(&self) -> u64 {
         match self {
             Self::Data(data) => data.len() as u64,
-            Self::Files { archive, .. } => archive.part().size,
+            Self::Files { archive, .. } => archive.length(),
         }
     }
 
-    fn body(&self, sealer: Sealer) -> Body {
+    fn body(&self, range: Range<u64>, sealer: Sealer) -> Body {
         match self {
             Self::Data(data) => {
-                let frames = sealer.frames(data.clone()).map(Ok::<_, Infallible>);
+                let data = data.slice(range.start as usize..range.end as usize);
+                let frames = sealer.frames(data).map(Ok::<_, Infallible>);
                 Body::wrap_stream(stream::iter(frames))
             }
             Self::Files { archive, sent } => {
                 let (archive, sent) = (archive.clone(), sent.clone());
                 let (frames, mut receiver) = mpsc::channel(WAITING_FRAMES);
-                sent.store(0, Ordering::Relaxed);
                 tokio::task::spawn_blocking(move || {
                     let mut out = SealedWriter::new(sealer, |frame| {
                         let result = frames.blocking_send(Ok(frame));
                         result.map_err(|_| io::ErrorKind::BrokenPipe.into())
                     });
-                    let result = archive.write(&mut out, &sent);
+                    let result = archive.write(range, &mut out, &sent);
                     let result = result.and_then(|()| Ok(out.finish()?));
                     if let Err(error) = result {
                         // Ends the request early, so the peer drops what it got.
@@ -148,13 +157,14 @@ impl fmt::Display for CallError {
 }
 
 impl CallError {
-    /// Needs what happened at each address.
-    fn unreachable(tried: Vec<String>) -> Self {
-        Self::Unreachable(if tried.is_empty() {
-            "it has no addresses".into()
-        } else {
-            tried.join("; ")
-        })
+    /// What to write in the log. The other reasons can contain file names, which don't belong
+    /// there.
+    pub fn for_log(&self) -> String {
+        match self {
+            Self::Unreachable(_) => self.to_string(),
+            Self::Refused(refusal) => format!("it refused: {}", refusal.for_log()),
+            Self::Local(_) => "its content could not be read".into(),
+        }
     }
 }
 
@@ -172,14 +182,34 @@ pub struct Client {
 struct Call<'a> {
     method: Method,
     path: &'a str,
-    body: Payload,
+    body: &'a Payload,
+    /// The part of the body to send.
+    range: Range<u64>,
     /// `None` if only a broken connection ends it.
     timeout: Option<Duration>,
 }
 
 impl Client {
     pub fn new(node: Arc<Node>) -> Result<Self> {
-        let http = reqwest::Client::builder()
+        Self::build(node, |http| http)
+    }
+
+    /// Also trusts the servers with this certificate.
+    #[cfg(test)]
+    pub fn trusting(node: Arc<Node>, certificate: reqwest::Certificate) -> Result<Self> {
+        Self::build(node, |http| http.tls_certs_merge([certificate]))
+    }
+
+    fn build(node: Arc<Node>, change: impl FnOnce(ClientBuilder) -> ClientBuilder) -> Result<Self> {
+        // Deprecated because it has no post-quantum algorithms. Beam uses ring for everything else
+        // too, and encrypts what it sends through a URL once more. Fails if an earlier client did
+        // this already.
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let http = change(reqwest::Client::builder())
+            // Some proxies block requests that don't say what they come from.
+            .user_agent(concat!("beam/", env!("CARGO_PKG_VERSION")))
+            .http1_only()
             .no_proxy()
             .redirect(redirect::Policy::none())
             .connect_timeout(CONNECT_TIMEOUT)
@@ -191,57 +221,73 @@ impl Client {
         Ok(Self { node, http })
     }
 
+    /// Tries the peer's addresses in order until the peer itself answers at one of them. Also
+    /// returns that address.
     async fn post<T: DeserializeOwned>(
         &self,
         peer: &Peer,
         path: &str,
         message: &impl Serialize,
-    ) -> Result<T, CallError> {
+    ) -> Result<(T, String), CallError> {
         let body = serde_json::to_vec(message).map_err(anyhow::Error::from)?;
-        let call = Call {
-            method: Method::POST,
-            path,
-            body: Bytes::from(body).into(),
-            timeout: Some(REPLY_TIMEOUT),
-        };
-        self.call(peer, call).await
+        let body = Payload::from(Bytes::from(body));
+        let mut unreachable = Vec::new();
+        for address in &peer.addresses {
+            let call = Call {
+                method: Method::POST,
+                path,
+                range: 0..body.length(),
+                body: &body,
+                timeout: Some(REPLY_TIMEOUT),
+            };
+            match self.call(peer, address, call).await {
+                Err(CallError::Unreachable(tried)) => unreachable.push(tried),
+                reply => return Ok((reply?, address.clone())),
+            }
+        }
+        Err(CallError::Unreachable(if unreachable.is_empty() {
+            "it has no addresses".into()
+        } else {
+            unreachable.join("; ")
+        }))
     }
 
-    /// Tries the peer's addresses in order until the peer itself answers at one of them.
-    async fn call<T: DeserializeOwned>(&self, peer: &Peer, call: Call<'_>) -> Result<T, CallError> {
+    /// Fails unless the peer itself answers at this address.
+    async fn call<T: DeserializeOwned>(
+        &self,
+        peer: &Peer,
+        address: &str,
+        call: Call<'_>,
+    ) -> Result<T, CallError> {
         let channel = self.node.device.channel(&peer.key)?;
         // The peer may have turned encryption on since `peer` was read, even a moment ago in its
         // answer to an offer. When in doubt, encrypt.
         let known = self.node.db.peer(peer.id)?;
-        let wanted = Mode::wanted_by(known.is_none_or(|peer| peer.encryption));
-        let mut tried = Vec::new();
-        for address in &peer.addresses {
-            let mut mode = wanted;
-            loop {
-                match self.attempt(&channel, address, &call, mode).await {
-                    Ok(reply) => {
-                        let now = now_ms();
-                        let offset = reply.time.saturating_sub(now);
-                        self.node.db.seen(peer.id, reply.encryption, offset, now)?;
-                        match reply.result {
-                            // The peer turned encryption on since it was last heard from.
-                            Err(Refusal::EncryptionRequired) if mode == Mode::Signed => {
-                                mode = Mode::Encrypted;
-                            }
-                            result => return result.map_err(CallError::Refused),
+        let mut mode = Mode::wanted_by(known.is_none_or(|peer| peer.encryption) || is_url(address));
+        loop {
+            match self.attempt(&channel, address, &call, mode).await {
+                Ok(reply) => {
+                    let now = now_ms();
+                    let offset = reply.time.saturating_sub(now);
+                    self.node.db.seen(peer.id, offset, now)?;
+                    self.node.db.set_encryption(peer.id, reply.encryption)?;
+                    match reply.result {
+                        // The peer turned encryption on since it was last heard from.
+                        Err(Refusal::EncryptionRequired) if mode == Mode::Signed => {
+                            mode = Mode::Encrypted;
                         }
+                        result => return result.map_err(CallError::Refused),
                     }
-                    Err(error) => {
-                        if let Some(Unreadable(reason)) = cause(&error) {
-                            return Err(CallError::Local(anyhow!(reason.clone())));
-                        }
-                        tried.push(format!("{address}: {}", describe(&error)));
-                        break;
+                }
+                Err(error) => {
+                    if let Some(Unreadable(reason)) = cause(&error) {
+                        return Err(CallError::Local(anyhow!(reason.clone())));
                     }
+                    let problem = format!("{address}: {}", describe(&error));
+                    return Err(CallError::Unreachable(problem));
                 }
             }
         }
-        Err(CallError::unreachable(tried))
     }
 
     /// Fails unless the reply proves that the peer sent it.
@@ -253,7 +299,11 @@ impl Client {
         mode: Mode,
     ) -> Result<Reply<T>> {
         let nonce = random();
-        let reply_mode = self.node.wanted_mode();
+        let reply_mode = if is_url(address) {
+            Mode::Encrypted
+        } else {
+            self.node.wanted_mode()
+        };
         let time = now_ms();
         let signature = channel.sign(&Head {
             method: call.method.as_str(),
@@ -268,7 +318,7 @@ impl Client {
             .http
             .request(
                 call.method.clone(),
-                format!("http://{address}{}", call.path),
+                format!("{}{}", base_url(address), call.path),
             )
             .header(DEVICE_HEADER, hex::encode(self.node.device.public))
             .header(TIME_HEADER, time)
@@ -276,7 +326,7 @@ impl Client {
             .header(MODE_HEADER, mode.name())
             .header(REPLY_MODE_HEADER, reply_mode.name())
             .header(SIGNATURE_HEADER, signature)
-            .body(call.body.body(sealer));
+            .body(call.body.body(call.range.clone(), sealer));
         if let Some(timeout) = call.timeout {
             request = request.timeout(timeout);
         }
@@ -286,24 +336,51 @@ impl Client {
         Ok(serde_json::from_slice(&reply)?)
     }
 
-    async fn put_content(
+    /// Sends content in pieces, one after another. `slowest` is the slowest connection worth waiting
+    /// for, in bytes per second. Without it, only a broken connection ends the transfer.
+    async fn send_pieces(
         &self,
         peer: &Peer,
+        address: &str,
         id: &str,
-        content: Payload,
-        timeout: Option<Duration>,
+        content: &Payload,
+        slowest: Option<u64>,
     ) -> Result<(), CallError> {
-        let call = Call {
-            method: Method::PUT,
-            path: &content_path(id),
-            body: content,
-            timeout,
-        };
-        self.call(peer, call).await
+        let length = content.length();
+        let count = length.div_ceil(PIECE).max(1);
+        for number in 0..count {
+            let path = piece_path(id, number, number + 1 == count);
+            let range = number * PIECE..length.min((number + 1) * PIECE);
+            let send = || {
+                let size = range.end - range.start;
+                let call = Call {
+                    method: Method::PUT,
+                    path: &path,
+                    body: content,
+                    range: range.clone(),
+                    timeout: slowest
+                        .map(|slowest| REPLY_TIMEOUT + Duration::from_secs(size / slowest)),
+                };
+                self.call::<()>(peer, address, call)
+            };
+            match send().await {
+                // Maybe only the reply was lost. Then the peer knows that it has this piece.
+                Err(CallError::Unreachable(problem)) => match send().await {
+                    Err(CallError::Refused(
+                        refusal @ (Refusal::Declined(_) | Refusal::Invalid(_)),
+                    )) => {
+                        return Err(CallError::Refused(refusal));
+                    }
+                    again => again.map_err(|_| CallError::Unreachable(problem))?,
+                },
+                result => result?,
+            }
+        }
+        Ok(())
     }
 
     /// Offers something by hand, and sends it if the peer accepts. `accepted` is called in
-    /// between.
+    /// between. A transfer that breaks off is not started again.
     pub async fn send_by_hand(
         &self,
         peer: &Peer,
@@ -311,27 +388,25 @@ impl Client {
         content: Payload,
         accepted: impl FnOnce(),
     ) -> Result<Answer, CallError> {
-        let mut unreachable = Vec::new();
-        for address in &peer.addresses {
-            // A transfer that breaks off is not started again at the next address.
-            let peer = Peer {
-                addresses: vec![address.clone()],
-                ..peer.clone()
-            };
-            let answer = match self.offer(&peer, offer).await {
-                Err(CallError::Unreachable(tried)) => {
-                    unreachable.push(tried);
-                    continue;
-                }
-                answer => answer?,
-            };
-            if answer == Answer::Accept {
-                accepted();
-                self.put_content(&peer, &offer.id, content, None).await?;
-            }
-            return Ok(answer);
+        let (answer, address) = self.offer(peer, offer).await?;
+        if answer == Answer::Accept {
+            accepted();
+            self.send_pieces(peer, &address, &offer.id, &content, None)
+                .await?;
         }
-        Err(CallError::unreachable(unreachable))
+        Ok(answer)
+    }
+
+    /// Finds out whether beam answers at a URL, on any device.
+    pub async fn probe(&self, url: &str) -> Result<()> {
+        let request = self.http.post(format!("{}{HELLO}", base_url(url)));
+        let answer = async { success(request.timeout(REPLY_TIMEOUT).send().await?).await };
+        match answer.await {
+            // Beam's answer to a request that isn't signed.
+            Err(error) if error.to_string() == NOT_PAIRED => Ok(()),
+            Err(error) => bail!(describe(&error)),
+            Ok(_) => bail!(NOT_BEAM),
+        }
     }
 
     /// Pairs with the device at `address`, which is showing `code`.
@@ -362,7 +437,7 @@ impl Client {
     ) -> Result<T> {
         let response = self
             .http
-            .post(format!("http://{address}{}", api::PAIR))
+            .post(format!("{}{PAIR}", base_url(address)))
             .timeout(REPLY_TIMEOUT)
             .json(request)
             .send()
@@ -370,30 +445,36 @@ impl Client {
             .map_err(|error| {
                 anyhow!(
                     "can't reach {address} ({}). Check the address, that both devices are on the \
-                     same network, and that `ipclip pair` is still open on the other one",
+                     same network or that it is a URL that works from here, and that `beam pair` \
+                     is still open on the other one",
                     describe(&error.into())
                 )
             })?;
         serde_json::from_slice(&success(response).await?)
-            .with_context(|| format!("{address} did not answer like ipclip does"))
+            .with_context(|| format!("{address} did not answer like beam does"))
     }
 }
 
 impl Link for Client {
     async fn hello(&self, peer: &Peer) -> Result<(), CallError> {
-        let hello = self.node.hello_for(peer)?;
-        let theirs: Hello = self.post(peer, HELLO, &hello).await?;
+        let hello = self.node.hello()?;
+        let (theirs, _): (Hello, _) = self.post(peer, HELLO, &hello).await?;
         Ok(self.node.heard_hello(peer, &theirs)?)
     }
 
-    async fn offer(&self, peer: &Peer, offer: &Offer) -> Result<Answer, CallError> {
+    async fn offer(&self, peer: &Peer, offer: &Offer) -> Result<(Answer, String), CallError> {
         self.post(peer, CLIPS, offer).await
     }
 
-    async fn send_content(&self, peer: &Peer, id: &str, content: Payload) -> Result<(), CallError> {
-        let seconds = content.size() / SLOWEST;
-        let timeout = REPLY_TIMEOUT + Duration::from_secs(seconds);
-        self.put_content(peer, id, content, Some(timeout)).await
+    async fn send_content(
+        &self,
+        peer: &Peer,
+        address: &str,
+        id: &str,
+        content: Payload,
+    ) -> Result<(), CallError> {
+        self.send_pieces(peer, address, id, &content, Some(SLOWEST))
+            .await
     }
 }
 
@@ -406,6 +487,18 @@ fn cause<T: Error + 'static>(error: &anyhow::Error) -> Option<&T> {
 /// from the peer yet.
 async fn success(mut response: Response) -> Result<Vec<u8>> {
     let status = response.status();
+    if let Some(problem) = proxy_problem(status) {
+        bail!(problem);
+    }
+    let kind = response.headers().get(CONTENT_TYPE);
+    if kind.is_some_and(|kind| kind.as_bytes().starts_with(b"text/html")) {
+        ensure!(
+            !status.is_server_error(),
+            "the tunnel or proxy in between answered with error {}. Look up what it means there",
+            status.as_u16()
+        );
+        bail!(NOT_BEAM);
+    }
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await? {
         body.extend_from_slice(&chunk);
@@ -423,6 +516,25 @@ async fn success(mut response: Response) -> Result<Vec<u8>> {
         bail!(text);
     }
     Ok(body)
+}
+
+const NOT_BEAM: &str = "a web page answered instead of beam, like a login page or a check for bots. \
+                        Let requests to this address through without one";
+
+/// What the answers of proxies and tunnels mean. Beam itself doesn't use these.
+fn proxy_problem(status: StatusCode) -> Option<&'static str> {
+    match status.as_u16() {
+        300..400 => Some("it redirects to another address. Use the https:// URL"),
+        413 => Some(
+            "the proxy in between doesn't let it through, because it is too large. Raise its limit \
+             for uploads to at least 33MB",
+        ),
+        502..=504 | 530 => Some(
+            "the tunnel or proxy is there, but it can't reach beam behind it. Check that beam is \
+             running there, and that the tunnel points to its port",
+        ),
+        _ => None,
+    }
 }
 
 /// `reqwest` hides the useful part of an error in its cause.

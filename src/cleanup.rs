@@ -1,4 +1,4 @@
-//! Removes what is too old to keep, once a day.
+//! Removes what is too old to keep.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -6,18 +6,37 @@ use std::time::Duration;
 use anyhow::Result;
 use tokio::time::sleep;
 
-use crate::cache::Tidied;
 use crate::node::Node;
-use crate::util::now_ms;
+use crate::store::Tidied;
+use crate::util::{DAY_MS, now_ms};
 
-const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 const CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
+/// How often to look for copies that can't be sent any more.
+const GIVE_UP_EVERY: Duration = if cfg!(test) {
+    Duration::from_millis(100)
+} else {
+    Duration::from_secs(5)
+};
 
-/// Cleans up whenever the last time was over a day ago.
+/// Drops the copies that no peer can get in time.
+pub async fn give_up(node: Arc<Node>) -> Result<()> {
+    loop {
+        sleep(GIVE_UP_EVERY).await;
+        let node = node.clone();
+        let work = move || node.store.give_up_late();
+        if let Err(error) = tokio::task::spawn_blocking(work).await? {
+            tracing::warn!("can't remove old copies: {error:#}");
+        }
+    }
+}
+
+/// Removes files that were on the clipboard long enough, and cleans up the rest whenever the last
+/// time was over a day ago.
 pub async fn daily(node: Arc<Node>) -> Result<()> {
     loop {
         let node = node.clone();
         let work = move || {
+            node.store.release_files()?;
             if is_due(&node)? {
                 run(&node).map(Some)
             } else {
@@ -42,14 +61,9 @@ fn is_due(node: &Node) -> Result<bool> {
 
 /// Removes expired entries and stray files, and shrinks the database.
 pub fn run(node: &Node) -> Result<Tidied> {
-    let now = now_ms();
-    let days_ago = |days: u32| now - i64::from(days) * DAY_MS;
-    let config = &node.config;
-    let tidied = node
-        .cache
-        .tidy(days_ago(config.history_days), days_ago(config.unsent_days))?;
+    let tidied = node.store.tidy()?;
     node.db.shrink()?;
-    node.db.set_last_cleanup(now)?;
+    node.db.set_last_cleanup(now_ms())?;
     Ok(tidied)
 }
 

@@ -6,6 +6,7 @@ pub mod fake;
 #[cfg(target_os = "macos")]
 pub mod macos;
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -24,8 +25,8 @@ const CHECK_EVERY: Duration = if cfg!(test) {
     Duration::from_secs(30)
 };
 
-/// How long to wait for the system to say whether a folder can be read.
-const ACCESS_ANSWER: Duration = Duration::from_secs(2);
+/// How long to wait for the system to say whether a folder can be used.
+pub const ACCESS_ANSWER: Duration = Duration::from_secs(2);
 
 /// Why something is declined when the disk is almost full.
 pub const LOW_SPACE: &str = "low disk space";
@@ -46,7 +47,7 @@ pub trait Machine: Send + Sync + 'static {
     fn protected_folders(&self) -> Vec<PathBuf>;
 }
 
-/// Whether this program may read a folder.
+/// Whether this program may use a folder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Access {
@@ -54,6 +55,8 @@ pub enum Access {
     Denied,
     /// The system is asking the user.
     Waiting,
+    /// There is no such folder.
+    Missing,
 }
 
 pub struct Health {
@@ -89,7 +92,7 @@ impl Health {
 
     fn problem(&self, size: u64) -> Result<Option<&'static str>> {
         let config = &self.node.config;
-        if self.node.db.paused()? {
+        if self.node.db.switches()?.paused {
             return Ok(Some("syncing is paused there"));
         }
         if let Some(battery) = self.machine.battery()
@@ -101,15 +104,10 @@ impl Health {
         self.space_problem(size)
     }
 
-    /// Why an item of this size doesn't fit in the cache right now, if it doesn't.
+    /// Why there is no space to keep an item of this size right now, if so.
     pub fn space_problem(&self, size: u64) -> Result<Option<&'static str>> {
-        if self.is_low_on_space(self.node.cache.folder(), size)? {
-            return Ok(Some(LOW_SPACE));
-        }
-        if !self.node.cache.has_room(size)? {
-            return Ok(Some("its cache is full"));
-        }
-        Ok(None)
+        let is_low = self.is_low_on_space(self.node.store.folder(), size)?;
+        Ok(is_low.then_some(LOW_SPACE))
     }
 
     /// Whether saving `size` bytes in this folder would leave too little free space.
@@ -118,20 +116,27 @@ impl Health {
         Ok(free.saturating_sub(size) < self.node.config.min_free_space.0)
     }
 
-    /// Finds out which folders ipclip may read, which can make the system ask the user.
+    /// Finds out which folders beam may read, which can make the system ask the user.
     pub async fn folder_access(&self) -> Vec<(PathBuf, Access)> {
         let mut found = Vec::new();
         for folder in self.machine.protected_folders() {
             let path = folder.clone();
-            let look = tokio::task::spawn_blocking(move || std::fs::read_dir(path).is_ok());
-            let access = match timeout(ACCESS_ANSWER, look).await {
-                Ok(Ok(true)) => Access::Allowed,
-                Ok(_) => Access::Denied,
-                Err(_) => Access::Waiting,
-            };
-            found.push((folder, access));
+            let look = move || std::fs::read_dir(path).map(drop);
+            found.push((folder, access(look, ACCESS_ANSWER).await));
         }
         found
+    }
+
+    /// Finds out whether beam can save something in a folder, by doing it. That can make the
+    /// system ask the user, whose answer is waited for this long.
+    pub async fn can_write(&self, folder: PathBuf, wait: Duration) -> Access {
+        let write = move || {
+            let file = tempfile::Builder::new()
+                .prefix(".beam-")
+                .tempfile_in(folder)?;
+            file.close()
+        };
+        access(write, wait).await
     }
 
     fn declined(&self) -> MutexGuard<'_, Option<u64>> {
@@ -164,6 +169,18 @@ impl Health {
             self.remember(size);
         }
         Ok(problem?.is_none())
+    }
+}
+
+async fn access(
+    attempt: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+    wait: Duration,
+) -> Access {
+    match timeout(wait, tokio::task::spawn_blocking(attempt)).await {
+        Ok(Ok(Ok(()))) => Access::Allowed,
+        Ok(Ok(Err(error))) if error.kind() == ErrorKind::NotFound => Access::Missing,
+        Ok(_) => Access::Denied,
+        Err(_) => Access::Waiting,
     }
 }
 

@@ -3,17 +3,24 @@
 use std::net::{IpAddr, Ipv4Addr};
 
 use anyhow::{Result, anyhow, ensure};
+use reqwest::Url;
 
 use crate::config::Config;
 
 pub const DEFAULT_PORT: u16 = 7568;
 
-/// Turns `host`, `host:port`, `::1` or `[::1]:port` into `host:port`.
+/// Turns `host`, `host:port`, `::1` or `[::1]:port` into `host:port`, and checks URLs.
 pub fn normalize(address: &str, default_port: u16) -> Result<String> {
     let invalid = || {
-        anyhow!("\"{address}\" is not an address. Write it like 192.168.1.20 or 192.168.1.20:7568")
+        anyhow!(
+            "\"{address}\" is not an address. Write it like 192.168.1.20, 192.168.1.20:7568 or \
+             https://beam.example.com"
+        )
     };
     let text = address.trim();
+    if text.contains("://") {
+        return normalize_url(text);
+    }
     if let Ok(IpAddr::V6(ip)) = text.parse() {
         return Ok(format!("[{ip}]:{default_port}"));
     }
@@ -35,8 +42,49 @@ pub fn normalize(address: &str, default_port: u16) -> Result<String> {
     Ok(format!("{host}:{port}"))
 }
 
+/// Leaves out the port if it is the usual one for `http` or `https`.
+fn normalize_url(text: &str) -> Result<String> {
+    let url = Url::parse(text).map_err(|error| anyhow!("\"{text}\" is not a URL: {error}"))?;
+    ensure!(
+        matches!(url.scheme(), "http" | "https") && url.port() != Some(0),
+        "\"{text}\" can't be used. URLs start with http:// or https://"
+    );
+    ensure!(
+        url.username().is_empty() && url.password().is_none(),
+        "leave the user name and password out of the URL. beam signs its requests itself"
+    );
+    ensure!(
+        url.path() == "/" && url.query().is_none() && url.fragment().is_none(),
+        "\"{text}\" has something after the host name. beam signs the path of every request, so it \
+         needs a host name of its own, like https://beam.example.com"
+    );
+    Ok(url.origin().ascii_serialization())
+}
+
+/// Whether an address is a URL. What is sent there passes through a proxy or tunnel.
+pub fn is_url(address: &str) -> bool {
+    address.contains("://")
+}
+
+/// Where to send requests for a normalized address.
+pub fn base_url(address: &str) -> String {
+    if is_url(address) {
+        address.to_owned()
+    } else {
+        format!("http://{address}")
+    }
+}
+
 /// The addresses other devices should try to reach this one, best first.
 pub fn own_addresses(config: &Config, port: u16) -> Result<Vec<String>> {
+    let mut addresses = local_addresses(config, port)?;
+    for url in &config.public_urls {
+        addresses.push(normalize(url, port)?);
+    }
+    Ok(addresses)
+}
+
+fn local_addresses(config: &Config, port: u16) -> Result<Vec<String>> {
     if !config.addresses.is_empty() {
         return config
             .addresses
@@ -106,12 +154,38 @@ mod tests {
             "host:0",
             "host:99999",
             "a b",
-            "http://x",
+            "ftp://x",
+            "http://",
+            "https://x:0",
+            "https://x/beam",
+            "https://x/?a=b",
+            "https://x/#a",
+            "https://user@x",
+            "https://:secret@x",
             "[x]",
             "a/b:1",
         ] {
             assert!(normalize(bad, DEFAULT_PORT).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn urls_keep_only_what_is_needed() {
+        for (typed, expected) in [
+            ("https://Beam.Example.com/", "https://beam.example.com"),
+            ("https://x:443", "https://x"),
+            (" http://x:80 ", "http://x"),
+            ("http://x:7568", "http://x:7568"),
+            ("https://[::1]:8443", "https://[::1]:8443"),
+        ] {
+            let url = normalize(typed, DEFAULT_PORT).unwrap();
+            assert_eq!(url, expected);
+            assert!(is_url(&url));
+            assert_eq!(base_url(&url), expected);
+        }
+        assert_eq!(base_url("10.0.0.1:7568"), "http://10.0.0.1:7568");
+        let error = normalize("https://example.com/beam", DEFAULT_PORT).unwrap_err();
+        assert!(error.to_string().contains("a host name of its own"));
     }
 
     #[test]
@@ -133,12 +207,14 @@ mod tests {
     }
 
     #[test]
-    fn chosen_addresses_replace_detected_ones() {
+    fn chosen_addresses_replace_detected_ones_and_urls_come_last() {
         let config = Config {
             addresses: vec!["mac.local".into(), "10.0.0.2:1".into()],
+            public_urls: vec!["https://beam.example.com/".into()],
             ..Config::default()
         };
         let found = own_addresses(&config, 9000).unwrap();
-        assert_eq!(found, ["mac.local:9000", "10.0.0.2:1"]);
+        let expected = ["mac.local:9000", "10.0.0.2:1", "https://beam.example.com"];
+        assert_eq!(found, expected);
     }
 }

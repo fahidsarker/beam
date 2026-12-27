@@ -11,19 +11,32 @@ pub const PAIR: &str = "/v1/pair";
 pub const HELLO: &str = "/v1/hello";
 pub const CLIPS: &str = "/v1/clips";
 
-pub const DEVICE_HEADER: &str = "x-ipclip-device";
-pub const TIME_HEADER: &str = "x-ipclip-time";
-pub const NONCE_HEADER: &str = "x-ipclip-nonce";
-pub const MODE_HEADER: &str = "x-ipclip-mode";
-pub const REPLY_MODE_HEADER: &str = "x-ipclip-reply-mode";
-pub const SIGNATURE_HEADER: &str = "x-ipclip-signature";
+pub const DEVICE_HEADER: &str = "x-beam-device";
+pub const TIME_HEADER: &str = "x-beam-time";
+pub const NONCE_HEADER: &str = "x-beam-nonce";
+pub const MODE_HEADER: &str = "x-beam-mode";
+pub const REPLY_MODE_HEADER: &str = "x-beam-reply-mode";
+pub const SIGNATURE_HEADER: &str = "x-beam-signature";
 
 /// Requests further from this device's clock than this are rejected.
 pub const MAX_CLOCK_DIFFERENCE_MS: i64 = 10 * 60 * 1000;
 
-pub fn content_path(id: &str) -> String {
-    format!("{CLIPS}/{id}/content")
+/// The most content that is sent in one request, so that proxies with a limit for uploads and
+/// tunnels with a time limit let it through.
+pub const PIECE: u64 = 32 << 20;
+
+/// Where a piece of an item's content goes. The path is signed, so nobody can change a piece's
+/// number, or whether it is the last one.
+pub fn piece_path(id: &str, number: u64, last: bool) -> String {
+    format!("{CLIPS}/{id}/{number}/{}", if last { LAST } else { "more" })
 }
+
+/// Marks the last piece.
+pub const LAST: &str = "last";
+
+/// The answer to a request that no paired device signed.
+pub const NOT_PAIRED: &str = "it isn't paired with this device, or one of them has a new key. Run \
+                              `beam pair` to pair them again";
 
 /// Wraps every reply, so the asking device always learns the other's AES setting and clock.
 #[derive(Serialize, Deserialize)]
@@ -51,6 +64,22 @@ pub enum Refusal {
     Failed,
 }
 
+impl Refusal {
+    /// What to write in the log. The full reasons can contain file names, which don't belong there.
+    pub fn for_log(&self) -> &'static str {
+        match self {
+            Self::ClocksDiffer => "the clocks differ too much",
+            Self::Replayed => "it was received before",
+            Self::EncryptionRequired => "it was not encrypted",
+            Self::NotOffered => "it was not offered",
+            Self::Interrupted => "the connection was interrupted",
+            Self::Declined(_) => "it could not be received",
+            Self::Invalid(_) => "it was not valid",
+            Self::Failed => "something went wrong on the receiving device",
+        }
+    }
+}
+
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
@@ -61,7 +90,7 @@ impl fmt::Display for Refusal {
             Self::Interrupted => f.write_str("the connection was interrupted"),
             Self::Declined(reason) => write!(f, "it {reason}"),
             Self::Invalid(reason) => write!(f, "the request was not valid: {reason}"),
-            Self::Failed => f.write_str("something went wrong there, see `ipclip logs` on it"),
+            Self::Failed => f.write_str("something went wrong there, see `beam logs` on it"),
         }
     }
 }
@@ -71,8 +100,10 @@ impl fmt::Display for Refusal {
 pub struct Hello {
     pub addresses: Vec<String>,
     pub max_item_size: u64,
-    /// The newest item received from the device this is sent to.
-    pub last_received: Option<String>,
+    /// Whether this device wants data sent to it encrypted.
+    pub encryption: bool,
+    /// Whether clipboard sync is on.
+    pub clipboard: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,7 +170,7 @@ pub struct Offer {
     pub id: String,
     pub copied_at: i64,
     pub parts: Vec<Part>,
-    /// Sent by hand with `ipclip send`, not copied.
+    /// Sent by hand with `beam send`, not copied.
     pub manual: bool,
 }
 
@@ -217,7 +248,7 @@ pub fn name(parts: &[Part]) -> Option<&str> {
     files(parts)?.name.as_deref()
 }
 
-/// Why something sent by hand is declined unless `ipclip receive` runs.
+/// Why something sent by hand is declined if nobody asked for it.
 pub const NOT_RECEIVING: &str = "not receiving";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -225,9 +256,15 @@ pub const NOT_RECEIVING: &str = "not receiving";
 pub enum Answer {
     Accept,
     AlreadyHave,
-    Deny { reason: String },
-    TooLarge { limit: u64 },
+    Deny {
+        reason: String,
+    },
+    TooLarge {
+        limit: u64,
+    },
     Unsupported,
+    /// Something copied, for a device whose clipboard sync is off.
+    ClipboardOff,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -256,6 +293,8 @@ pub struct Details {
     pub encryption: bool,
     pub addresses: Vec<String>,
     pub max_item_size: u64,
+    /// Whether clipboard sync is on.
+    pub clipboard: bool,
 }
 
 #[cfg(test)]

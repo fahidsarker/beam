@@ -1,13 +1,15 @@
 //! Small helpers shared by every module.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use ring::rand::{SecureRandom, SystemRandom};
+
+pub const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// Milliseconds since the Unix epoch, the unit used in the database and between peers.
 pub fn now_ms() -> i64 {
@@ -39,9 +41,30 @@ pub fn private_file(path: &Path) -> Result<File> {
         .with_context(|| format!("can't open {}", path.display()))
 }
 
+/// Creates a file readable only by its owner, unless another program does so at the same moment.
+/// Then that one stays.
+pub fn create_private(path: &Path, content: &[u8]) -> Result<()> {
+    let folder = path.parent().unwrap_or(path);
+    let create = || {
+        let mut file = tempfile::NamedTempFile::new_in(folder)?;
+        file.write_all(content)?;
+        file.as_file().sync_all()?;
+        match file.persist_noclobber(path) {
+            Err(error) if error.error.kind() != ErrorKind::AlreadyExists => Err(error.error),
+            _ => Ok(()),
+        }
+    };
+    create().with_context(|| format!("can't create {}", path.display()))
+}
+
 /// Replaces a file in one step, readable only by its owner, following a symlink to its target.
 pub fn write_private(path: &Path, content: &[u8]) -> Result<()> {
-    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path = match (fs::canonicalize(path), fs::read_link(path), path.parent()) {
+        (Ok(path), ..) => path,
+        // A link to a file that doesn't exist yet.
+        (Err(_), Ok(target), Some(folder)) => folder.join(target),
+        _ => path.to_path_buf(),
+    };
     let temp = path.with_extension(format!("{}.tmp", hex::encode(random::<4>())));
     let write = || {
         let mut file = private_file(&temp)?;

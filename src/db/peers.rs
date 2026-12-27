@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use super::Db;
 use crate::config::check_name;
 use crate::crypto::{Key, parse_key};
+use crate::net::is_url;
+use crate::protocol::Hello;
 use crate::util::now_ms;
 
 #[derive(Clone, Debug)]
@@ -14,13 +16,15 @@ pub struct Peer {
     pub name: String,
     /// The peer's own setting: whether it wants data sent to it encrypted.
     pub encryption: bool,
+    /// Whether the peer syncs its clipboard.
+    pub clipboard: bool,
     pub max_item_size: u64,
     /// Whether the peer's announcements may change its addresses.
     pub auto_addresses: bool,
     /// How far the peer's clock is ahead of this one.
     pub clock_offset_ms: i64,
     pub last_seen: Option<i64>,
-    /// `host:port`, in the order to try them.
+    /// `host:port` or a URL, in the order to try them.
     pub addresses: Vec<String>,
 }
 
@@ -28,8 +32,10 @@ pub struct NewPeer<'a> {
     pub key: &'a Key,
     pub name: &'a str,
     pub encryption: bool,
+    pub clipboard: bool,
     pub max_item_size: u64,
-    /// The address the user typed. Tried first, and kept even if the peer doesn't announce it.
+    /// The address the user typed. Tried first, unless it is a URL, and kept even if the peer
+    /// doesn't announce it.
     pub typed_address: Option<&'a str>,
     pub addresses: &'a [String],
 }
@@ -42,7 +48,7 @@ pub struct Saved {
 }
 
 const COLUMNS: &str = "id, public_key, name, encryption, max_item_size, auto_addresses, \
-                       clock_offset_ms, last_seen";
+                       clock_offset_ms, last_seen, clipboard";
 
 impl Db {
     pub fn peers(&self) -> Result<Vec<Peer>> {
@@ -79,10 +85,10 @@ impl Db {
                 }
             };
             let id: i64 = tx.query_row(
-                "INSERT INTO peers (public_key, name, encryption, max_item_size, last_seen)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO peers (public_key, name, encryption, max_item_size, last_seen, clipboard)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT (public_key) DO UPDATE SET
-                     encryption = ?3, max_item_size = ?4, last_seen = ?5,
+                     encryption = ?3, max_item_size = ?4, last_seen = ?5, clipboard = ?6,
                      auto_addresses = 1
                  RETURNING id",
                 params![
@@ -90,13 +96,14 @@ impl Db {
                     name,
                     new.encryption,
                     new.max_item_size as i64,
-                    now_ms()
+                    now_ms(),
+                    new.clipboard,
                 ],
                 |row| row.get(0),
             )?;
             let typed = new.typed_address.map(|address| (address.to_owned(), true));
             let announced = new.addresses.iter().map(|address| (address.clone(), false));
-            write_addresses(tx, id, typed.into_iter().chain(announced))?;
+            write_addresses(tx, id, urls_last(typed.into_iter().chain(announced)))?;
             Ok(Saved { name, name_taken })
         })
     }
@@ -146,23 +153,26 @@ impl Db {
             let id = named(tx, name)?.id;
             tx.execute("UPDATE peers SET auto_addresses = 1 WHERE id = ?1", [id])?;
             // Announced addresses take over as they arrive. The current ones work until then.
-            tx.execute(
-                "UPDATE peer_addresses SET typed = 0 WHERE peer_id = ?1",
-                [id],
-            )?;
-            Ok(())
+            let current = read_addresses(tx, id)?.into_iter();
+            let current = current.map(|(address, _)| (address, false));
+            write_addresses(tx, id, urls_last(current))
         })
     }
 
     /// Stores what a peer announced. The order of addresses already known stays the same.
-    pub fn update_peer(&self, id: i64, max_item_size: u64, announced: &[String]) -> Result<()> {
+    pub fn update_peer(&self, id: i64, hello: &Hello, announced: &[String]) -> Result<()> {
         self.write(|tx| {
             let Some(peer) = find(tx, "id", id)? else {
                 return Ok(());
             };
             tx.execute(
-                "UPDATE peers SET max_item_size = ?1 WHERE id = ?2",
-                params![max_item_size as i64, id],
+                "UPDATE peers SET max_item_size = ?1, encryption = ?2, clipboard = ?3 WHERE id = ?4",
+                params![
+                    hello.max_item_size as i64,
+                    hello.encryption,
+                    hello.clipboard,
+                    id
+                ],
             )?;
             if !peer.auto_addresses || announced.is_empty() {
                 return Ok(());
@@ -170,16 +180,31 @@ impl Db {
             let mut addresses = read_addresses(tx, id)?;
             addresses.retain(|(address, typed)| *typed || announced.contains(address));
             addresses.extend(announced.iter().map(|address| (address.clone(), false)));
-            write_addresses(tx, id, addresses)
+            write_addresses(tx, id, urls_last(addresses))
         })
     }
 
-    /// Notes that a peer was just reached, with its current AES setting and clock.
-    pub fn seen(&self, id: i64, encryption: bool, clock_offset_ms: i64, now: i64) -> Result<()> {
+    /// Notes that a peer was just heard from, with the state of its clock.
+    pub fn seen(&self, id: i64, clock_offset_ms: i64, now: i64) -> Result<()> {
         self.lock().execute(
-            "UPDATE peers SET encryption = ?1, clock_offset_ms = ?2, last_seen = ?3 WHERE id = ?4",
-            params![encryption, clock_offset_ms, now, id],
+            "UPDATE peers SET clock_offset_ms = ?1, last_seen = ?2 WHERE id = ?3",
+            params![clock_offset_ms, now, id],
         )?;
+        Ok(())
+    }
+
+    pub fn set_encryption(&self, id: i64, encryption: bool) -> Result<()> {
+        self.lock().execute(
+            "UPDATE peers SET encryption = ?1 WHERE id = ?2",
+            params![encryption, id],
+        )?;
+        Ok(())
+    }
+
+    /// Notes that a peer doesn't sync its clipboard any more.
+    pub fn clipboard_is_off(&self, id: i64) -> Result<()> {
+        let update = "UPDATE peers SET clipboard = 0 WHERE id = ?1";
+        self.lock().execute(update, [id])?;
         Ok(())
     }
 }
@@ -202,6 +227,7 @@ fn read(row: &Row) -> rusqlite::Result<PeerRow> {
             auto_addresses: row.get(5)?,
             clock_offset_ms: row.get(6)?,
             last_seen: row.get(7)?,
+            clipboard: row.get(8)?,
             addresses: Vec::new(),
         },
     })
@@ -229,7 +255,7 @@ fn find(db: &Connection, column: &str, value: impl rusqlite::ToSql) -> Result<Op
 pub fn named(db: &Connection, name: &str) -> Result<Peer> {
     match find(db, "name", name)? {
         Some(peer) => Ok(peer),
-        None => bail!("you have no peer named {name}. See your peers with: ipclip peers"),
+        None => bail!("you have no peer named {name}. See your peers with: beam peers"),
     }
 }
 
@@ -254,6 +280,14 @@ fn read_addresses(db: &Connection, peer: i64) -> Result<Vec<(String, bool)>> {
         )?
         .query_map([peer], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?)
+}
+
+/// Moves URLs behind the other addresses, because the direct way is faster. Otherwise the order stays
+/// the same.
+fn urls_last(addresses: impl IntoIterator<Item = (String, bool)>) -> Vec<(String, bool)> {
+    let mut addresses: Vec<_> = addresses.into_iter().collect();
+    addresses.sort_by_key(|(address, _)| is_url(address));
+    addresses
 }
 
 /// Replaces a peer's addresses, ignoring repeats.
@@ -281,8 +315,7 @@ fn write_addresses(
 mod tests {
     use super::*;
     use crate::config::Home;
-    use crate::db::items::add_item;
-    use crate::protocol::Offer;
+    use crate::db::Approval;
 
     fn db() -> (tempfile::TempDir, Db) {
         let temp = tempfile::tempdir().unwrap();
@@ -295,6 +328,7 @@ mod tests {
             key: &[key; 32],
             name,
             encryption: true,
+            clipboard: true,
             max_item_size: 100,
             typed_address: typed,
             addresses: &addresses.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
@@ -305,7 +339,13 @@ mod tests {
     fn announce(db: &Db, key: u8, addresses: &[&str]) -> Vec<String> {
         let addresses: Vec<_> = addresses.iter().map(|a| a.to_string()).collect();
         let peer = db.peer_by_key(&[key; 32]).unwrap().unwrap();
-        db.update_peer(peer.id, 100, &addresses).unwrap();
+        let hello = Hello {
+            addresses: Vec::new(),
+            max_item_size: 100,
+            encryption: true,
+            clipboard: true,
+        };
+        db.update_peer(peer.id, &hello, &addresses).unwrap();
         db.peer(peer.id).unwrap().unwrap().addresses
     }
 
@@ -377,25 +417,48 @@ mod tests {
     }
 
     #[test]
-    fn removing_a_peer_keeps_the_history() {
+    fn urls_stay_behind_other_addresses_unless_the_user_chose_the_order() {
         let (_temp, db) = db();
-        save(&db, 1, "mac", None, &["a:1"]);
-        let id = db.peers().unwrap()[0].id;
-        for (name, copied_at) in [("new", 2), ("old", 1)] {
-            let offer = Offer {
-                id: name.into(),
-                copied_at,
-                parts: Vec::new(),
-                manual: false,
-            };
-            add_item(&db.lock(), &offer, Some(id)).unwrap();
-        }
-        assert_eq!(db.last_received(id).unwrap().as_deref(), Some("new"));
-        db.remove_peer("mac").unwrap();
-        assert!(db.peers().unwrap().is_empty());
-        assert!(db.has_item("old").unwrap());
-        let syncs = db.syncs(None, None, 10).unwrap();
-        assert!(syncs.iter().all(|sync| sync.peer.is_none() && !sync.sent));
-        assert!(db.remove_peer("mac").is_err());
+        let url = "https://beam.example.com";
+        save(&db, 1, "mac", Some(url), &["lan:1", "https://other"]);
+        let addresses = || db.peer_named("mac").unwrap().addresses;
+        assert_eq!(addresses(), ["lan:1", url, "https://other"]);
+        assert_eq!(
+            announce(&db, 1, &["new:1", "https://other"]),
+            ["new:1", url, "https://other"]
+        );
+        db.set_addresses("mac", &[url.into(), "lan:1".into()])
+            .unwrap();
+        assert_eq!(announce(&db, 1, &["new:1"]), [url, "lan:1"]);
+        db.follow_announcements("mac").unwrap();
+        assert_eq!(addresses(), ["lan:1", url]);
+    }
+
+    #[test]
+    fn an_approval_follows_its_peer() {
+        let (_temp, db) = db();
+        save(&db, 1, "mac", None, &[]);
+        save(&db, 2, "laptop", None, &[]);
+        let approval = |peer: &str, folder: Option<&str>| Approval {
+            peer: peer.into(),
+            folder: folder.map(Into::into),
+            clipboard: folder.is_none(),
+        };
+        assert!(!db.approve(&approval("mac", Some("/a"))).unwrap());
+        assert!(!db.approve(&approval("laptop", Some("/b"))).unwrap());
+        assert!(db.approve(&approval("mac", None)).unwrap(), "replaced");
+        assert!(db.approve(&approval("nobody", None)).is_err());
+        db.rename_peer("mac", "work").unwrap();
+        let expected = [approval("laptop", Some("/b")), approval("work", None)];
+        assert_eq!(db.approvals().unwrap(), expected);
+        let id = db.peer_named("work").unwrap().id;
+        assert_eq!(db.approval_of(id).unwrap(), Some(approval("work", None)));
+
+        db.remove_peer("work").unwrap();
+        assert_eq!(db.approvals().unwrap(), expected[..1]);
+        assert_eq!(db.approval_of(id).unwrap(), None);
+        assert!(db.stop_approving("laptop").unwrap());
+        assert!(!db.stop_approving("laptop").unwrap());
+        assert!(db.stop_approving("nobody").is_err());
     }
 }

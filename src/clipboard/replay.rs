@@ -7,9 +7,9 @@ use std::time::Duration;
 use anyhow::Result;
 use tokio::time::{Instant, sleep, timeout_at};
 
-use super::{Board, Content, Formats};
+use super::{Board, Content};
 use crate::node::Node;
-use crate::protocol::{Offer, files};
+use crate::protocol::Offer;
 
 /// How long something that can't be put back, like a password, may stay before an older item
 /// replaces it.
@@ -65,17 +65,18 @@ impl Replay {
 
     /// Writes the next item if it is time to.
     fn step(&self, not_before: Instant) -> Result<Next> {
-        let (db, cache) = (&self.node.db, &self.node.cache);
-        let paused = db.paused()?;
+        let (db, store) = (&self.node.db, &self.node.store);
+        let switches = db.switches()?;
+        let paused = switches.paused || !switches.clipboard;
         let user_copy = self.board.user_copy();
         let item = match db.next_to_use()? {
-            // Something sent by hand comes first, and doesn't care about the pause.
+            // Something sent by hand comes first, even if syncing is paused or off.
             Some(item) if item.manual || !paused => item,
             _ if paused => return Ok(Next::Idle),
             _ => match db.next_to_restore()? {
                 Some(item) if user_copy.is_some() => {
                     // The user just copied something newer, so there is nothing to put back.
-                    cache.used(&item.id)?;
+                    store.used(&item.id)?;
                     return Ok(Next::Idle);
                 }
                 Some(item) => item,
@@ -103,27 +104,18 @@ impl Replay {
         {
             return Ok(Next::Again);
         }
-        cache.used(&item.id)?;
+        store.used(&item.id)?;
         Ok(Next::Written)
     }
 
     /// Returns `None` if the content is gone or damaged, so that it can't hold up other items.
     fn content(&self, item: &Offer) -> Result<Option<Content>> {
-        if files(&item.parts).is_some() {
-            let files = self.node.cache.files(&item.id)?;
-            if files.is_none() {
-                tracing::error!("the files of {} are gone", item.id);
-            }
-            return Ok(files.map(Content::Files));
+        match self.node.store.content(item) {
+            Ok(Some(content)) => return Ok(Some(content)),
+            Ok(None) => tracing::error!("the content of a received item is gone"),
+            Err(error) => tracing::error!("can't use a received item: {error:#}"),
         }
-        let Some(content) = self.node.cache.read(&item.id)? else {
-            tracing::error!("the content of {} is gone", item.id);
-            return Ok(None);
-        };
-        Ok(Formats::from_parts(&item.parts, &content)
-            .map(Content::Data)
-            .inspect_err(|error| tracing::error!("{} is damaged: {error:#}", item.id))
-            .ok())
+        Ok(None)
     }
 }
 
@@ -134,10 +126,10 @@ mod tests {
     use super::super::Copied;
     use super::super::fake::{FakeClipboard, describe};
     use super::*;
-    use crate::cache::Added;
     use crate::config::Home;
     use crate::db::NewPeer;
     use crate::protocol::{Format, Part};
+    use crate::store::Added;
     use crate::util::now_ms;
 
     struct Setup {
@@ -158,13 +150,17 @@ mod tests {
                 key: &[1; 32],
                 name: "peer",
                 encryption: true,
+                clipboard: true,
                 max_item_size: 100,
                 typed_address: None,
                 addresses: &[],
             };
             node.db.save_peer(&peer).unwrap();
+            node.store.set_clipboard(true).unwrap();
+            node.store.start_history(None).unwrap();
             let fake = FakeClipboard::default();
             let (board, copies) = Board::new(Box::new(fake.clone()));
+            board.turn(true);
             let board = Arc::new(board);
             let replay = Arc::new(Replay::new(node.clone(), board.clone()));
             Self {
@@ -190,8 +186,8 @@ mod tests {
         fn receive(&self, text: &str, seconds_ago: i64) {
             let offer = Self::offer(text, text, now_ms() - seconds_ago * 1000);
             let peer = self.node.db.peers().unwrap()[0].id;
-            let cache = &self.node.cache;
-            let added = cache.add_received(peer, &offer, text.as_bytes());
+            let store = &self.node.store;
+            let added = store.add_received(peer, &offer, text.as_bytes());
             assert_eq!(added.unwrap(), Added::New);
             self.replay.wake();
         }
@@ -202,8 +198,8 @@ mod tests {
             if let Ok(copied) = self.copies.try_recv() {
                 let text = describe(&copied.content);
                 let offer = Self::offer(&format!("own{text}"), &text, copied.at);
-                let cache = &self.node.cache;
-                assert!(cache.add_copy(&offer, text.as_bytes()).unwrap());
+                let store = &self.node.store;
+                store.add_copy(&offer, text.as_bytes()).unwrap();
                 self.replay.wake();
             }
         }
@@ -212,7 +208,7 @@ mod tests {
             tokio::spawn(self.replay.clone().run());
         }
 
-        /// Everything ipclip wrote after waiting this long.
+        /// Everything beam wrote after waiting this long.
         async fn written_after(&self, milliseconds: u64) -> String {
             sleep(Duration::from_millis(milliseconds)).await;
             self.fake.written().join(" ")
@@ -255,6 +251,30 @@ mod tests {
         // Putting it back is not a new copy.
         setup.notice_copy();
         assert!(setup.copies.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn catching_up_works_the_same_without_a_history() {
+        let mut setup = Setup::new();
+        setup.node.store.stop_history().unwrap();
+        for (text, seconds_ago) in [("a", 30), ("b", 20)] {
+            setup.receive(text, seconds_ago);
+        }
+        setup.run();
+        assert_eq!(setup.written_after(500).await, "a");
+        setup.fake.copy("mine");
+        setup.notice_copy();
+        assert_eq!(setup.written_after(60_000).await, "a b mine");
+        // What was used is forgotten, except for what is on the clipboard.
+        let left =
+            setup
+                .node
+                .db
+                .lock()
+                .query_row("SELECT group_concat(id) FROM items", [], |row| {
+                    row.get::<_, String>(0)
+                });
+        assert_eq!(left.unwrap(), "ownmine");
     }
 
     #[tokio::test(start_paused = true)]
@@ -334,7 +354,7 @@ mod tests {
             ..Setup::offer("b", "b", now_ms())
         };
         let peer = setup.node.db.peers().unwrap()[0].id;
-        let added = setup.node.cache.add_received(peer, &offer, &b"b"[..]);
+        let added = setup.node.store.add_received(peer, &offer, &b"b"[..]);
         assert_eq!(added.unwrap(), Added::New);
         setup.replay.wake();
         assert_eq!(setup.written_after(60_000).await, "b");

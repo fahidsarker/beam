@@ -3,6 +3,9 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// Held by tests that use a lot of memory, so that they aren't measured together.
+pub static LARGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct Measured;
 
 static USED: AtomicUsize = AtomicUsize::new(0);

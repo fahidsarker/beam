@@ -9,29 +9,31 @@ pub const OFFER: &str = "id, copied_at, parts, manual";
 /// Later than every other use, even if two happen at once or the clock was changed.
 const NEXT_USE: &str = "(SELECT ifnull(max(used_at), 0) + 1 FROM items)";
 
+/// How an item got here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// Copied on this device, so it is on the clipboard already.
+    Copied,
+    /// From this peer, to be put on the clipboard.
+    Received(i64),
+    /// Sent by hand to a peer, which the item's delivery says.
+    SentByHand,
+    /// Sent by hand by this peer, but not for the clipboard.
+    SavedByHand(i64),
+}
+
 impl Db {
-    pub fn has_item(&self, id: &str) -> Result<bool> {
-        has_item(&self.lock(), id)
+    /// Whether this item was received before.
+    pub fn has_seen(&self, id: &str) -> Result<bool> {
+        has_seen(&self.lock(), id)
     }
 
-    /// Whether something the user copied here at this time can be put back on the clipboard.
+    /// Whether what the user put on the clipboard at this time can be put back there.
     pub fn has_copy_from(&self, copied_at: i64) -> Result<bool> {
         Ok(self
             .lock()
-            .prepare_cached("SELECT 1 FROM items WHERE own AND copied_at = ?1 AND stored")?
+            .prepare_cached("SELECT 1 FROM items WHERE copied_at = ?1 AND used_at > 0 AND stored")?
             .exists([copied_at])?)
-    }
-
-    /// The newest item received from a peer.
-    pub fn last_received(&self, peer: i64) -> Result<Option<String>> {
-        Ok(self
-            .lock()
-            .query_row(
-                "SELECT id FROM items WHERE from_peer = ?1 ORDER BY copied_at DESC LIMIT 1",
-                [peer],
-                |row| row.get(0),
-            )
-            .optional()?)
     }
 
     /// The oldest received item that wasn't on the clipboard yet. Something sent by hand goes
@@ -54,32 +56,60 @@ impl Db {
     }
 }
 
-pub fn has_item(db: &Connection, id: &str) -> Result<bool> {
+pub fn has_seen(db: &Connection, id: &str) -> Result<bool> {
     Ok(db
-        .prepare_cached("SELECT 1 FROM items WHERE id = ?1")?
+        .prepare_cached("SELECT 1 FROM seen_items WHERE id = ?1")?
         .exists([id])?)
 }
 
-/// Records the details of an item, without its content. `from_peer` is `None` for an item that
-/// was copied on this device, which is on the clipboard already.
-pub fn add_item(db: &Connection, offer: &Offer, from_peer: Option<i64>) -> Result<()> {
-    let own = from_peer.is_none();
+/// Records the details of an item, without its content.
+pub fn add_item(db: &Connection, offer: &Offer, origin: Origin, history: u8) -> Result<()> {
+    let (own, peer, used_at) = match origin {
+        Origin::Copied => (true, None, Some(offer.copied_at)),
+        Origin::Received(peer) => (false, Some(peer), None),
+        Origin::SentByHand => (true, None, Some(0)),
+        Origin::SavedByHand(peer) => (false, Some(peer), Some(0)),
+    };
     db.execute(
         &format!(
             "INSERT INTO items
-                 (id, from_peer, own, kind, size, copied_at, parts, used_at, name, manual)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, iif(?3, max(?6, {NEXT_USE}), NULL), ?8, ?9)"
+                 (id, from_peer, own, manual, kind, name, size, parts, copied_at, used_at, history)
+             VALUES (?1, (SELECT id FROM peers WHERE id = ?2), ?3, ?4, ?5, ?6, ?7, ?8, ?9,
+                     iif(?10 > 0, max(?10, {NEXT_USE}), ?10), ?11)"
         ),
         params![
             offer.id,
-            from_peer,
+            peer,
             own,
-            kind(&offer.parts),
-            offer.size() as i64,
-            offer.copied_at,
-            serde_json::to_string(&offer.parts)?,
-            name(&offer.parts),
             offer.manual,
+            kind(&offer.parts),
+            name(&offer.parts),
+            offer.size() as i64,
+            serde_json::to_string(&offer.parts)?,
+            offer.copied_at,
+            used_at,
+            history,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Turns an item into one that the user put on the clipboard just now. It gets a new ID, because
+/// the peers would refuse the old one.
+pub fn renew_item(db: &Connection, id: &str, new: &Offer) -> Result<()> {
+    db.execute(
+        &format!(
+            "UPDATE items SET id = ?1, manual = 0, name = ?2, size = ?3, parts = ?4,
+                 copied_at = ?5, used_at = max(?5, {NEXT_USE})
+             WHERE id = ?6"
+        ),
+        params![
+            new.id,
+            name(&new.parts),
+            new.size() as i64,
+            serde_json::to_string(&new.parts)?,
+            new.copied_at,
+            id,
         ],
     )?;
     Ok(())
@@ -107,9 +137,10 @@ fn newest(db: &Connection) -> Result<Option<Offer>> {
     offer(
         db,
         &format!(
-            "WITH last AS (SELECT ifnull(max(copied_at), 0) AS copy FROM items WHERE own)
+            "WITH last AS
+                 (SELECT ifnull(max(copied_at), 0) AS copy FROM items WHERE own AND used_at > 0)
              SELECT {OFFER} FROM items, last
-             WHERE stored AND (used_at > last.copy OR own AND copied_at = last.copy)
+             WHERE stored AND used_at > 0 AND (used_at > last.copy OR own AND copied_at = last.copy)
              ORDER BY copied_at DESC, used_at DESC, items.rowid DESC LIMIT 1"
         ),
     )
@@ -118,7 +149,7 @@ fn newest(db: &Connection) -> Result<Option<Offer>> {
 fn last_used(db: &Connection) -> Result<Option<String>> {
     Ok(db
         .query_row(
-            "SELECT id FROM items WHERE used_at IS NOT NULL
+            "SELECT id FROM items WHERE used_at > 0
              ORDER BY used_at DESC, rowid DESC LIMIT 1",
             [],
             |row| row.get(0),

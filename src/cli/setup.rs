@@ -4,23 +4,34 @@ use std::io::{self, Write, stdout};
 
 use anyhow::{Result, bail};
 
-use super::{background, pair};
+use super::{background, clipboard, pair};
 use crate::config::{Config, Home};
 use crate::control;
-use crate::db::Db;
 use crate::net;
+use crate::node::Node;
 use crate::service::Service;
 
 const AUTOMATIC: &str = "auto";
+const NONE: &str = "none";
 
-/// Asks the questions. `read` returns one line of input, which is empty at the end.
+/// Asks the questions. `port` is saved first, if it can be used. `read` returns one line of input,
+/// which is empty at the end.
 pub async fn run(
     home: &Home,
     service: &impl Service,
+    port: Option<u16>,
     read: impl FnMut() -> io::Result<String>,
 ) -> Result<()> {
     let mut questions = Questions { read };
     let before = Config::load(home)?;
+    if let Some(port) = port {
+        let config = Config {
+            port,
+            ..before.clone()
+        };
+        background::check_new_port(home, &config).await?;
+        Config::set(home, "port", &port.to_string())?;
+    }
     println!("Press Enter to keep the answer in brackets.\n");
 
     println!("What other devices will call this one: lowercase letters, digits and dashes.");
@@ -29,9 +40,10 @@ pub async fn run(
     let found = net::own_addresses(
         &Config {
             addresses: Vec::new(),
+            public_urls: Vec::new(),
             ..before.clone()
         },
-        before.port,
+        port.unwrap_or(before.port),
     )?;
     let found = if found.is_empty() {
         "none right now".into()
@@ -48,37 +60,56 @@ pub async fn run(
     };
     questions.set(home, "addresses", "Addresses", &current)?;
 
+    println!("\nIf you run a tunnel or proxy that leads to beam, its URL, like");
+    println!("https://beam.example.com. Other devices use it when they are not on your network.");
+    let current = match before.public_urls.join(" ") {
+        none if none.is_empty() => NONE.into(),
+        urls => urls,
+    };
+    questions.set(home, "public_urls", "Public URLs", &current)?;
+
     println!("\nEncryption keeps others on the network from reading what is sent to this device.");
     let encryption = questions.yes("Turn encryption on?", before.encryption)?;
     Config::set(home, "encryption", if encryption { "on" } else { "off" })?;
 
+    println!("\nbeam can also sync what you copy with your paired devices that have this on too.");
+    let node = Node::open(home)?;
+    let is_on = node.db.switches()?.clipboard;
+    let clipboard = questions.yes("Sync the clipboard?", is_on)?;
+    if clipboard != is_on {
+        clipboard::switch(home, &node, clipboard).await?;
+    }
+
     println!();
     if control::status(home).await?.is_some() {
         if Config::load(home)? != before {
-            println!("Restarting ipclip, so it uses the new settings.");
-            background::restart(home, service).await?;
+            println!("Restarting beam, so it uses the new settings.");
+            background::restart(home, service, None, true).await?;
         }
-    } else if questions.yes("Start ipclip now, and at every login?", true)? {
-        background::start(home, service).await?;
+    } else if questions.yes("Start beam now, and at every login?", true)? {
+        background::start(home, service, None).await?;
     } else {
-        println!("Start it later with `ipclip start`, then pair a device with `ipclip pair`.");
+        println!("Start it later with `beam start`, then pair a device with `beam pair`.");
         return Ok(());
     }
 
     println!();
-    let is_first = Db::open(home)?.peers()?.is_empty();
+    let is_first = node.db.peers()?.is_empty();
     if questions.yes("Pair another device now?", is_first)? {
-        println!("ipclip has to be set up on the other device too.");
+        println!("beam has to be set up on the other device too.");
         if questions.yes("Does it already show a pairing code?", false)? {
             questions.join(home).await?;
         } else {
             pair::host(home, None).await?;
         }
-        println!("\nDone. Copy something on one device and paste it on the other.");
+        println!("\nDone. To send something, run this on the device that gets it:");
+        println!("  beam receive <folder>");
+        println!("and this on the other one:");
+        println!("  beam send <its name> <files or folders>");
     } else {
-        println!("Pair one later with: ipclip pair");
+        println!("Pair one later with: beam pair");
     }
-    println!("If something doesn't work, run: ipclip doctor");
+    println!("If something doesn't work, run: beam doctor");
     Ok(())
 }
 
@@ -93,7 +124,7 @@ impl<R: FnMut() -> io::Result<String>> Questions<R> {
         let line = (self.read)()?;
         if line.is_empty() {
             println!();
-            bail!("setup needs an answer. Continue in a terminal with: ipclip setup");
+            bail!("setup needs an answer. Continue in a terminal with: beam setup");
         }
         Ok(line.trim().to_owned())
     }
@@ -103,10 +134,9 @@ impl<R: FnMut() -> io::Result<String>> Questions<R> {
         loop {
             let answer = self.ask(&format!("{question} [{current}]"))?;
             let answer = if answer.is_empty() { current } else { &answer };
-            let value = if answer == AUTOMATIC && setting == "addresses" {
-                ""
-            } else {
-                answer
+            let value = match (setting, answer) {
+                ("addresses", AUTOMATIC) | ("public_urls", NONE) => "",
+                _ => answer,
             };
             match Config::set(home, setting, value) {
                 Ok(()) => return Ok(()),
@@ -163,41 +193,69 @@ mod tests {
             "work-mac",
             "a b/",
             "10.0.0.2 mac.local",
+            "https://example.com/path",
+            "https://beam.example.com",
             "maybe",
             "n",
+            "y",
             "n",
         ]);
-        run(&home, &NoService, read).await.unwrap();
+        run(&home, &NoService, None, read).await.unwrap();
+        let clipboard = || Node::open(&home).unwrap().db.switches().unwrap().clipboard;
+        assert!(clipboard());
         let config = Config::load(&home).unwrap();
         assert_eq!(config.name, "work-mac");
         assert_eq!(config.addresses, ["10.0.0.2", "mac.local"]);
+        assert_eq!(config.public_urls, ["https://beam.example.com"]);
         assert!(!config.encryption);
 
         // Pressing Enter changes nothing, and `auto` goes back to finding the addresses.
-        run(&home, &NoService, answers(&["", "", "", "n"]))
-            .await
-            .unwrap();
+        let read = answers(&["", "", "", "", "", "n"]);
+        run(&home, &NoService, None, read).await.unwrap();
         assert_eq!(Config::load(&home).unwrap(), config);
-        run(&home, &NoService, answers(&["", "auto", "y", "n"]))
-            .await
-            .unwrap();
+        assert!(clipboard());
+        let read = answers(&["", "auto", "none", "y", "n", "n"]);
+        run(&home, &NoService, None, read).await.unwrap();
+        assert!(!clipboard());
         let config = Config::load(&home).unwrap();
         assert!(config.addresses.is_empty() && config.encryption);
+        assert!(config.public_urls.is_empty());
 
-        let error = run(&home, &NoService, answers(&[""])).await.unwrap_err();
-        assert!(error.to_string().contains("ipclip setup"), "{error}");
+        let error = run(&home, &NoService, None, answers(&[""]))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("beam setup"), "{error}");
     }
 
     #[tokio::test]
-    async fn setup_is_enough_to_start_syncing() {
+    async fn setup_is_enough_to_start_sending_and_syncing() {
         let a = TestDevice::start("a", &[]).await;
         let b = TestDevice::start("b", &[]).await;
         let (_connection, code) = b.show_code().await;
         let address = b.address();
         // After a wrong code, it asks again.
-        let pairing = ["", "", "", "y", "y", &address, "0000-0000", &address, &code];
-        run(&a.home, &NoService, answers(&pairing)).await.unwrap();
+        let mut pairing = vec!["", "", "", "", "", "y", "y"];
+        pairing.extend([&address[..], "0000-0000", &address, &code]);
+        let read = answers(&pairing);
+        run(&a.home, &NoService, None, read).await.unwrap();
         a.clipboard.copy("hello");
         b.receives("hello").await;
+    }
+
+    #[tokio::test]
+    async fn a_port_is_checked_before_anything_is_asked() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = Home::open(Some(temp.path().join("home"))).unwrap();
+        Config::set(&home, "listen", "127.0.0.1").unwrap();
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = other.local_addr().unwrap().port();
+        let try_port = || run(&home, &NoService, Some(port), answers(&[]));
+        let error = try_port().await.unwrap_err().to_string();
+        assert!(error.contains("already used"), "{error}");
+        assert_ne!(Config::load(&home).unwrap().port, port);
+        drop(other);
+        let error = try_port().await.unwrap_err().to_string();
+        assert!(error.contains("needs an answer"), "{error}");
+        assert_eq!(Config::load(&home).unwrap().port, port);
     }
 }

@@ -1,9 +1,6 @@
-use std::sync::{Arc, Mutex};
-
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
 use tokio::time::sleep;
 
+use super::proxy::{contains, record_traffic};
 use super::{QUIET, TestDevice, eventually};
 use crate::client::Link;
 
@@ -124,7 +121,8 @@ async fn a_peer_that_turned_encryption_on_gets_encrypted_data() {
     let b = TestDevice::start("b", &[]).await;
     a.pair_with(&b).await;
     // What a would remember if b had encryption off until now.
-    a.node().db.seen(a.peer("b").id, false, 0, 0).unwrap();
+    let db = &a.node().db;
+    db.set_encryption(a.peer("b").id, false).unwrap();
     let (address, traffic) = record_traffic(b.address()).await;
     a.set_addresses("b", &[&address]);
     a.clipboard.copy("still private");
@@ -178,35 +176,4 @@ async fn a_second_copy_with_the_same_home_does_not_start() {
     assert!(error.to_string().contains("already running"));
     let status = crate::control::status(&a.home).await.unwrap().unwrap();
     assert_eq!(status.addresses, [a.address()]);
-}
-
-fn contains(traffic: &[u8], text: &str) -> bool {
-    traffic
-        .windows(text.len())
-        .any(|part| part == text.as_bytes())
-}
-
-/// Forwards connections to `target`, keeping a copy of everything sent there.
-async fn record_traffic(target: String) -> (String, Arc<Mutex<Vec<u8>>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap().to_string();
-    let traffic = Arc::new(Mutex::new(Vec::new()));
-    let recorded = traffic.clone();
-    tokio::spawn(async move {
-        while let Ok((from, _)) = listener.accept().await {
-            let to = TcpStream::connect(&target).await.unwrap();
-            let (mut from_read, mut from_write) = from.into_split();
-            let (mut to_read, mut to_write) = to.into_split();
-            tokio::spawn(async move { tokio::io::copy(&mut to_read, &mut from_write).await });
-            let recorded = recorded.clone();
-            tokio::spawn(async move {
-                let mut buffer = vec![0; 64 * 1024];
-                while let Ok(count @ 1..) = from_read.read(&mut buffer).await {
-                    recorded.lock().unwrap().extend(&buffer[..count]);
-                    to_write.write_all(&buffer[..count]).await.unwrap();
-                }
-            });
-        }
-    });
-    (address, traffic)
 }
