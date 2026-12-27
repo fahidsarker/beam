@@ -4,6 +4,7 @@ mod background;
 mod config;
 mod pair;
 mod peers;
+mod syncs;
 
 use std::path::PathBuf;
 
@@ -60,6 +61,23 @@ enum Command {
         #[command(subcommand)]
         action: Option<peers::Action>,
     },
+    /// List what was sent and received, and what is still waiting
+    Syncs(syncs::Syncs),
+    /// Contact a peer now and send what it missed
+    Sync {
+        /// The peer's name
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        peer: Option<String>,
+        /// Contact every peer
+        #[arg(long)]
+        all: bool,
+    },
+    /// Stop sending and receiving for now. Items wait until `ipclip resume`
+    Pause,
+    /// Continue after `ipclip pause`
+    Resume,
+    /// Remove old entries and unneeded files now. This also happens every day
+    Cleanup,
     /// List and change settings
     Config {
         #[command(subcommand)]
@@ -90,6 +108,11 @@ pub fn run() -> Result<()> {
                 None => pair::host(&home, name).await,
             },
             Command::Peers { action } => peers::run(&home, action),
+            Command::Syncs(syncs) => syncs::run(&home, syncs),
+            Command::Sync { peer, .. } => syncs::sync(&home, peer).await,
+            Command::Pause => syncs::pause(&home),
+            Command::Resume => syncs::resume(&home).await,
+            Command::Cleanup => syncs::cleanup(&home),
             Command::Config { action } => config::run(&home, action).await,
             Command::Daemon => daemon::run(&home).await,
         }

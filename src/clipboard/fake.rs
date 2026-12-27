@@ -29,6 +29,10 @@ impl FakeClipboard {
         self.set(text, None, true);
     }
 
+    pub fn clear(&self) {
+        self.set("", None, false);
+    }
+
     pub fn change_during_next_read(&self) {
         self.0.lock().unwrap().change_during_read = true;
     }
@@ -62,6 +66,9 @@ impl Clipboard for FakeClipboard {
         }
         if fake.concealed {
             return Ok(Found::Skipped("concealed"));
+        }
+        if fake.text.is_empty() {
+            return Ok(Found::Nothing);
         }
         Ok(Found::Content {
             content: Content {

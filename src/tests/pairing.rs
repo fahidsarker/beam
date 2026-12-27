@@ -1,7 +1,13 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::TestDevice;
+use crate::client::Link;
+use crate::clipboard::Board;
+use crate::clipboard::replay::Replay;
 use crate::db::Saved;
+use crate::delivery::Delivery;
+use crate::health::Health;
 use crate::server::Server;
 
 fn wrong(code: &str) -> String {
@@ -67,8 +73,14 @@ async fn three_wrong_codes_cancel_pairing_on_both_sides() {
 async fn an_expired_code_fails() {
     let a = TestDevice::start("a", &[]).await;
     let b = TestDevice::start("b", &[]).await;
-    let (board, _copies) = crate::clipboard::Board::new(Box::new(b.clipboard.clone()));
-    let server = std::sync::Arc::new(Server::new(b.node().clone(), board.into()));
+    let node = b.node();
+    let (board, _copies) = Board::new(Box::new(b.clipboard.clone()));
+    let server = Arc::new(Server::new(
+        node.clone(),
+        Arc::new(Health::new(node.clone(), Box::new(b.machine.clone()))),
+        Arc::new(Delivery::new(node.clone(), Arc::new(b.client()))),
+        Arc::new(Replay::new(node.clone(), Arc::new(board))),
+    ));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let (code, _result) = server.open_pairing(Duration::ZERO);

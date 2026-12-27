@@ -3,7 +3,7 @@
 use reqwest::{Client, Method, StatusCode};
 
 use super::TestDevice;
-use crate::client::CallError;
+use crate::client::{CallError, Link};
 use crate::crypto::stream::{Mode, open, seal};
 use crate::crypto::{Head, Nonce, Purpose};
 use crate::protocol::*;

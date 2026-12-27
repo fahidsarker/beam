@@ -2,6 +2,7 @@
 
 use anyhow::{Result, ensure};
 
+use crate::cache::Cache;
 use crate::config::{Config, Home};
 use crate::crypto::stream::Mode;
 use crate::crypto::{Device, parse_key};
@@ -15,6 +16,7 @@ const MAX_ADDRESSES: usize = 16;
 pub struct Node {
     pub config: Config,
     pub db: Db,
+    pub cache: Cache,
     pub device: Device,
     /// The port in use. The same as in the settings, except in tests.
     pub port: u16,
@@ -23,10 +25,12 @@ pub struct Node {
 impl Node {
     pub fn open(home: &Home) -> Result<Self> {
         let config = Config::load(home)?;
+        let db = Db::open(home)?;
         Ok(Self {
             port: config.port,
+            cache: Cache::open(home, &config, db.clone())?,
             config,
-            db: Db::open(home)?,
+            db,
             device: Device::load(home)?,
         })
     }

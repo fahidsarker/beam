@@ -47,14 +47,19 @@ pub fn own_addresses(config: &Config, port: u16) -> Result<Vec<String>> {
     if !config.listen.is_unspecified() {
         return Ok(vec![normalize(&config.listen.to_string(), port)?]);
     }
-    let found = if_addrs::get_if_addrs()?
+    let best = best_first(detected_addresses()?.into_iter());
+    Ok(best.iter().map(|ip| format!("{ip}:{port}")).collect())
+}
+
+/// The addresses this device has on its networks right now.
+pub fn detected_addresses() -> Result<Vec<Ipv4Addr>> {
+    Ok(if_addrs::get_if_addrs()?
         .into_iter()
         .filter_map(|interface| match interface.ip() {
             IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_link_local() => Some(ip),
             _ => None,
-        });
-    let best = best_first(found);
-    Ok(best.iter().map(|ip| format!("{ip}:{port}")).collect())
+        })
+        .collect())
 }
 
 /// Sorts addresses by [`preference`], otherwise keeping the system's order, without repeats.

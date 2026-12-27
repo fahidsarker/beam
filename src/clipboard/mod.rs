@@ -4,13 +4,16 @@
 pub mod fake;
 #[cfg(target_os = "macos")]
 pub mod macos;
+pub mod replay;
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
 use anyhow::{Result, bail, ensure};
+use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::time::Instant;
 
 use crate::protocol::{Format, Part};
 use crate::util::now_ms;
@@ -64,6 +67,9 @@ pub enum Found {
         /// Set on content ipclip wrote itself.
         tag: Option<String>,
     },
+    /// Nothing that was copied here: the clipboard is empty, or Universal Clipboard brought the
+    /// content from another device. If that one runs ipclip, it sends the item itself.
+    Nothing,
     /// Something ipclip leaves alone, and why.
     Skipped(&'static str),
 }
@@ -84,11 +90,21 @@ pub struct Copied {
     pub at: i64,
 }
 
+/// Something the user copied that is still on the clipboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UserCopy {
+    pub at: i64,
+    /// The same moment, on a clock that nobody can change.
+    pub since: Instant,
+}
+
 /// Tells the user's own copies apart from what ipclip put on the clipboard.
 pub struct Board {
     clipboard: Box<dyn Clipboard>,
     state: Mutex<State>,
     copies: UnboundedSender<Copied>,
+    /// Signalled when the clipboard changed or there is a new item for it.
+    pub news: Notify,
 }
 
 struct State {
@@ -96,6 +112,8 @@ struct State {
     seen: i64,
     /// The last item written here, until the user copies something else.
     ours: Option<(String, Content)>,
+    /// What the user copied last, unless something of ours replaced it.
+    user_copy: Option<UserCopy>,
 }
 
 impl Board {
@@ -105,11 +123,13 @@ impl Board {
         let state = Mutex::new(State {
             seen: clipboard.change_count(),
             ours: None,
+            user_copy: None,
         });
         let board = Self {
             clipboard,
             state,
             copies,
+            news: Notify::new(),
         };
         (board, receiver)
     }
@@ -125,15 +145,25 @@ impl Board {
         });
     }
 
-    /// Puts a received item on the clipboard. May block.
-    pub fn write(&self, id: &str, content: Content) -> Result<()> {
+    /// Puts an item on the clipboard, replacing `expected`. Returns false if the user copied
+    /// something else in the meantime. May block.
+    pub fn write(&self, id: &str, content: Content, expected: Option<UserCopy>) -> Result<bool> {
         let mut state = self.lock();
-        // The user may have copied something since the last check. Don't lose it.
         self.check(&mut state);
+        // The second part is a change that `check` could not read yet.
+        if state.user_copy != expected || state.seen != self.clipboard.change_count() {
+            return Ok(false);
+        }
         self.clipboard.write(&content, id)?;
         state.seen = self.clipboard.change_count();
         state.ours = Some((id.to_owned(), content));
-        Ok(())
+        state.user_copy = None;
+        Ok(true)
+    }
+
+    /// What the user copied, if it is still on the clipboard. May block.
+    pub fn user_copy(&self) -> Option<UserCopy> {
+        self.lock().user_copy
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -152,6 +182,8 @@ impl Board {
             return;
         }
         state.seen = count;
+        let at = now_ms();
+        let since = Instant::now();
         match found {
             Ok(Found::Content { content, tag }) => {
                 // Some apps rewrite the clipboard after every change, with or without our tag.
@@ -159,18 +191,23 @@ impl Board {
                     .ours
                     .as_ref()
                     .is_some_and(|(id, ours)| tag.as_ref() == Some(id) || content == *ours);
-                if !ours {
-                    state.ours = None;
-                    let at = now_ms();
-                    let _ = self.copies.send(Copied { content, at });
+                if ours {
+                    return;
                 }
+                let _ = self.copies.send(Copied { content, at });
             }
-            Ok(Found::Skipped(reason)) => {
+            Ok(Found::Nothing) => {
                 state.ours = None;
-                tracing::debug!("copied item left alone: {reason}");
+                state.user_copy = None;
+                self.news.notify_one();
+                return;
             }
+            Ok(Found::Skipped(reason)) => tracing::debug!("copied item left alone: {reason}"),
             Err(error) => tracing::warn!("can't read the clipboard: {error:#}"),
         }
+        state.ours = None;
+        state.user_copy = Some(UserCopy { at, since });
+        self.news.notify_one();
     }
 }
 
@@ -194,6 +231,11 @@ mod tests {
         board.check(&mut board.lock());
     }
 
+    fn write(board: &Board, id: &str, content: &str) {
+        let expected = board.user_copy();
+        assert!(board.write(id, text(content), expected).unwrap());
+    }
+
     fn next(copies: &mut UnboundedReceiver<Copied>) -> Option<String> {
         copies.try_recv().ok().map(|copied| copied.content.text)
     }
@@ -215,7 +257,7 @@ mod tests {
     #[test]
     fn received_items_are_not_reported_back() {
         let (fake, board, mut copies) = setup();
-        board.write("id", text("from peer")).unwrap();
+        write(&board, "id", "from peer");
         check(&board);
         // A clipboard app rewrites it without the tag, then with the tag but other content.
         fake.copy("from peer");
@@ -235,11 +277,17 @@ mod tests {
     fn a_copy_made_just_before_an_item_arrives_is_not_lost() {
         let (fake, board, mut copies) = setup();
         fake.copy("mine");
-        board.write("id", text("theirs")).unwrap();
-        check(&board);
+        assert!(!board.write("id", text("theirs"), None).unwrap());
+        assert_eq!(fake.text(), "mine");
         assert_eq!(next(&mut copies).as_deref(), Some("mine"));
+        write(&board, "id", "theirs");
+        check(&board);
         assert_eq!(next(&mut copies), None);
         assert_eq!(fake.text(), "theirs");
+        // Even if the new content can't be read yet.
+        fake.copy("mine");
+        fake.change_during_next_read();
+        assert!(!board.write("id", text("theirs"), None).unwrap());
     }
 
     #[test]
@@ -252,6 +300,32 @@ mod tests {
         fake.change_during_next_read();
         check(&board);
         assert_eq!(next(&mut copies), None);
+    }
+
+    #[test]
+    fn the_board_knows_whether_the_users_copy_is_still_there() {
+        let (fake, board, _copies) = setup();
+        assert_eq!(board.user_copy(), None);
+        for copy in [FakeClipboard::copy, FakeClipboard::copy_concealed] {
+            copy(&fake, "mine");
+            check(&board);
+            assert!(board.user_copy().is_some());
+            write(&board, "id", "theirs");
+            assert_eq!(board.user_copy(), None);
+        }
+        // A password manager empties the clipboard after a while.
+        fake.copy_concealed("hunter2");
+        check(&board);
+        fake.clear();
+        check(&board);
+        assert_eq!(board.user_copy(), None);
+        // What was written before is gone too, so copying the same text counts.
+        write(&board, "id", "theirs");
+        fake.clear();
+        check(&board);
+        fake.copy("theirs");
+        check(&board);
+        assert!(board.user_copy().is_some());
     }
 
     #[test]

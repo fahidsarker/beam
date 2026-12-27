@@ -60,6 +60,10 @@ impl Db {
         find(&self.lock(), "public_key", hex::encode(key))
     }
 
+    pub fn peer_named(&self, name: &str) -> Result<Peer> {
+        named(&self.lock(), name)
+    }
+
     /// Adds a paired device, or updates it if this key was paired before.
     pub fn save_peer(&self, new: &NewPeer) -> Result<Saved> {
         check_name(new.name)?;
@@ -222,7 +226,7 @@ fn find(db: &Connection, column: &str, value: impl rusqlite::ToSql) -> Result<Op
         .transpose()
 }
 
-fn named(db: &Connection, name: &str) -> Result<Peer> {
+pub fn named(db: &Connection, name: &str) -> Result<Peer> {
     match find(db, "name", name)? {
         Some(peer) => Ok(peer),
         None => bail!("you have no peer named {name}. See your peers with: ipclip peers"),
@@ -277,6 +281,8 @@ fn write_addresses(
 mod tests {
     use super::*;
     use crate::config::Home;
+    use crate::db::items::add_item;
+    use crate::protocol::Offer;
 
     fn db() -> (tempfile::TempDir, Db) {
         let temp = tempfile::tempdir().unwrap();
@@ -375,19 +381,21 @@ mod tests {
         let (_temp, db) = db();
         save(&db, 1, "mac", None, &["a:1"]);
         let id = db.peers().unwrap()[0].id;
-        let item = |id, peer, copied_at| super::super::Item {
-            id,
-            from_peer: Some(peer),
-            kind: "text",
-            size: 1,
-            copied_at,
-        };
-        db.add_item(&item("new", id, 2)).unwrap();
-        db.add_item(&item("old", id, 1)).unwrap();
+        for (name, copied_at) in [("new", 2), ("old", 1)] {
+            let offer = Offer {
+                id: name.into(),
+                copied_at,
+                parts: Vec::new(),
+                manual: false,
+            };
+            add_item(&db.lock(), &offer, "text", Some(id)).unwrap();
+        }
         assert_eq!(db.last_received(id).unwrap().as_deref(), Some("new"));
         db.remove_peer("mac").unwrap();
         assert!(db.peers().unwrap().is_empty());
         assert!(db.has_item("old").unwrap());
+        let syncs = db.syncs(None, None, 10).unwrap();
+        assert!(syncs.iter().all(|sync| sync.peer.is_none() && !sync.sent));
         assert!(db.remove_peer("mac").is_err());
     }
 }

@@ -26,8 +26,8 @@ impl Clipboard for MacClipboard {
     fn read(&self) -> Result<Found> {
         autoreleasepool(|_| {
             let types = self.0.available_formats().map_err(|error| anyhow!(error))?;
-            if let Some(reason) = reason_to_skip(&types) {
-                return Ok(Found::Skipped(reason));
+            if let Some(found) = without_reading(&types) {
+                return Ok(found);
             }
             let text = self.0.get_text().map_err(|error| anyhow!(error))?;
             if text.is_empty() {
@@ -53,7 +53,8 @@ impl Clipboard for MacClipboard {
     }
 }
 
-fn reason_to_skip(types: &[String]) -> Option<&'static str> {
+/// Decides about content that ipclip leaves alone, from its types only.
+fn without_reading(types: &[String]) -> Option<Found> {
     let has = |name: &str| types.iter().any(|kind| kind == name);
     if [
         // The convention password managers follow, see nspasteboard.org.
@@ -65,15 +66,14 @@ fn reason_to_skip(types: &[String]) -> Option<&'static str> {
     .into_iter()
     .any(has)
     {
-        Some("it is marked as private")
-    } else if has("com.apple.is-remote-clipboard") {
-        // Only the device where something was copied sends it.
-        Some("Universal Clipboard brought it from another device")
+        Some(Found::Skipped("it is marked as private"))
+    } else if types.is_empty() || has("com.apple.is-remote-clipboard") {
+        Some(Found::Nothing)
     } else if has("public.file-url") {
         // A copied file also offers its name as text.
-        Some("files are not supported yet")
+        Some(Found::Skipped("files are not supported yet"))
     } else if !has("public.utf8-plain-text") {
-        Some("it has no text")
+        Some(Found::Skipped("it has no text"))
     } else {
         None
     }
@@ -87,17 +87,21 @@ mod tests {
     fn private_remote_and_file_items_are_skipped() {
         let skipped = |types: &[&str]| {
             let types: Vec<_> = types.iter().map(|kind| kind.to_string()).collect();
-            reason_to_skip(&types).is_some()
+            matches!(without_reading(&types), Some(Found::Skipped(_)))
         };
         let text = "public.utf8-plain-text";
-        assert!(!skipped(&[text]));
-        assert!(!skipped(&["public.html", text, "public.tiff", TAG]));
+        for readable in [vec![text], vec!["public.html", text, "public.tiff", TAG]] {
+            let types: Vec<_> = readable.iter().map(|kind| kind.to_string()).collect();
+            assert!(without_reading(&types).is_none());
+        }
         assert!(skipped(&[text, "org.nspasteboard.ConcealedType"]));
         assert!(skipped(&[text, "org.nspasteboard.TransientType"]));
         assert!(skipped(&[text, "com.agilebits.onepassword"]));
-        assert!(skipped(&[text, "com.apple.is-remote-clipboard"]));
         assert!(skipped(&["public.file-url", text]));
         assert!(skipped(&["public.png"]));
-        assert!(skipped(&[]));
+        for nothing in [vec![], vec![text, "com.apple.is-remote-clipboard"]] {
+            let types: Vec<_> = nothing.iter().map(|kind| kind.to_string()).collect();
+            assert!(matches!(without_reading(&types), Some(Found::Nothing)));
+        }
     }
 }

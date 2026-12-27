@@ -5,6 +5,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::sleep;
 
 use super::{QUIET, TestDevice, eventually};
+use crate::client::Link;
 
 /// Nothing listens here: port 1 is reserved.
 const DEAD: &str = "127.0.0.1:1";

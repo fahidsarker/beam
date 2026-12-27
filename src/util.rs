@@ -24,6 +24,11 @@ pub fn random<const N: usize>() -> [u8; N] {
     bytes
 }
 
+/// The size of a file, or 0 if it can't be read.
+pub fn file_size(path: &Path) -> u64 {
+    fs::metadata(path).map_or(0, |file| file.len())
+}
+
 /// Opens a file for appending, creating it readable only by its owner.
 pub fn private_file(path: &Path) -> Result<File> {
     OpenOptions::new()

@@ -127,13 +127,25 @@ pub async fn status(home: &Home) -> Result<()> {
         "Encryption: {}",
         if config.encryption { "on" } else { "off" }
     );
-    let peers = Db::open(home)?.peers()?;
+    let db = Db::open(home)?;
+    if db.paused()? {
+        println!("Syncing:    paused. Continue with: ipclip resume");
+    }
+    let peers = db.peers()?;
     if peers.is_empty() {
         println!("Peers:      none yet. Add one with: ipclip pair");
     }
     for (n, peer) in peers.iter().enumerate() {
         let label = if n == 0 { "Peers:" } else { "" };
-        println!("{label:<11} {} (seen {})", peer.name, ago(peer.last_seen));
+        let unsent = match db.unsent(peer.id)? {
+            0 => String::new(),
+            count => format!(", {count} to send"),
+        };
+        println!(
+            "{label:<11} {} (seen {}{unsent})",
+            peer.name,
+            ago(peer.last_seen)
+        );
     }
     for warning in peers.iter().filter_map(clock_warning) {
         println!("\nWarning: {warning}");

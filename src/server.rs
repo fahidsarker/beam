@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Json, Path, Request, State};
@@ -17,11 +17,15 @@ use serde::de::DeserializeOwned;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
-use crate::clipboard::{Board, Content};
+use crate::cache::Added;
+use crate::clipboard::Content;
+use crate::clipboard::replay::Replay;
 use crate::crypto::pairing::{Host, Refused};
 use crate::crypto::stream::{Mode, Opener, seal};
 use crate::crypto::{Channel, Head, Nonce, Purpose, parse_key};
-use crate::db::{Item, Peer, Saved};
+use crate::db::{Peer, Saved};
+use crate::delivery::{Delivery, Event};
+use crate::health::Health;
 use crate::node::Node;
 use crate::protocol::*;
 use crate::util::now_ms;
@@ -40,11 +44,11 @@ const NO_CODE: &str = "there's no active pairing code there. Run `ipclip pair` o
 
 pub struct Server {
     node: Arc<Node>,
-    board: Arc<Board>,
+    health: Arc<Health>,
+    delivery: Arc<Delivery>,
+    replay: Arc<Replay>,
     pairing: Mutex<Option<Pairing>>,
     offers: Mutex<HashMap<(i64, String), Accepted>>,
-    /// Held while an item is stored, so one that arrives twice is used once.
-    storing: tokio::sync::Mutex<()>,
 }
 
 struct Pairing {
@@ -58,13 +62,19 @@ struct Accepted {
 }
 
 impl Server {
-    pub fn new(node: Arc<Node>, board: Arc<Board>) -> Self {
+    pub fn new(
+        node: Arc<Node>,
+        health: Arc<Health>,
+        delivery: Arc<Delivery>,
+        replay: Arc<Replay>,
+    ) -> Self {
         Self {
             node,
-            board,
+            health,
+            delivery,
+            replay,
             pairing: Mutex::default(),
             offers: Mutex::default(),
-            storing: tokio::sync::Mutex::default(),
         }
     }
 
@@ -107,9 +117,14 @@ impl Server {
         self.offers.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn consider(&self, peer: &Peer, offer: Offer) -> Result<Answer, Refusal> {
+    /// Decides about an offer. May block.
+    fn consider(&self, peer: &Peer, mut offer: Offer) -> Result<Answer, Refusal> {
         let valid_id = (1..=64).contains(&offer.id.len())
-            && offer.id.bytes().all(|b| b.is_ascii_alphanumeric());
+            // The ID can become a file name, where macOS doesn't tell "a" from "A".
+            && offer
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
         if !valid_id {
             return Err(Refusal::Invalid("the item has no usable ID".into()));
         }
@@ -129,49 +144,42 @@ impl Server {
         if !offer.parts.iter().any(usable) {
             return Ok(Answer::Unsupported);
         }
+        if let Some(reason) = self.health.decline(offer.size()).map_err(failed)? {
+            let reason = reason.into();
+            return Ok(Answer::Deny { reason });
+        }
+        // With a clock that is ahead, it would count as the newest item for too long.
+        offer.copied_at = offer.copied_at.min(now_ms());
         let mut offers = self.offers();
         offers.retain(|_, accepted| accepted.at.elapsed() < OFFER_LIFETIME);
         if offers.len() >= MAX_OFFERS {
-            return Err(Refusal::Invalid(
-                "too many items were offered but not sent".into(),
-            ));
+            return Err(failed(anyhow!("too many items were offered but not sent")));
         }
         let at = Instant::now();
         offers.insert((peer.id, offer.id.clone()), Accepted { offer, at });
         Ok(Answer::Accept)
     }
 
-    /// Puts a complete item on the clipboard, unless another copy of it got there first.
-    async fn store(
-        self: Arc<Self>,
-        peer: Peer,
-        offer: Offer,
-        data: Vec<u8>,
-    ) -> Result<(), Refusal> {
-        let content = Content::from_parts(&offer.parts, &data)
+    /// Keeps a complete item until it is its turn on the clipboard.
+    fn store(&self, peer: &Peer, offer: &Offer, data: &[u8]) -> Result<(), Refusal> {
+        let content = Content::from_parts(&offer.parts, data)
             .map_err(|error| Refusal::Invalid(error.to_string()))?;
-        let _storing = self.storing.lock().await;
-        if self.node.db.has_item(&offer.id).map_err(failed)? {
-            return Ok(());
-        }
-        let kind = content.kind();
-        let (board, id) = (self.board.clone(), offer.id.clone());
-        tokio::task::spawn_blocking(move || board.write(&id, content))
-            .await
-            .map_err(|error| failed(error.into()))?
-            .map_err(failed)?;
-        self.node
-            .db
-            .add_item(&Item {
-                id: &offer.id,
-                from_peer: Some(peer.id),
-                kind,
-                size: offer.size(),
-                copied_at: offer.copied_at,
-            })
+        let added = self
+            .node
+            .cache
+            .add_received(peer.id, offer, content.kind(), data)
             .map_err(failed)?;
         self.offers().remove(&(peer.id, offer.id.clone()));
-        tracing::info!("received {} from {}", offer.id, peer.name);
+        match added {
+            Added::New => {
+                tracing::info!("received {} from {}", offer.id, peer.name);
+                self.replay.wake();
+            }
+            Added::Known => {}
+            // Something else took the space after the offer was accepted. The sender offers it
+            // again and is told to wait.
+            Added::Full => return Err(Refusal::Interrupted),
+        }
         Ok(())
     }
 }
@@ -265,9 +273,9 @@ impl Verified {
         let mut body = std::mem::take(&mut self.body).into_data_stream();
         while let Some(received) = timeout(STALLED, body.next())
             .await
-            .map_err(|_| invalid("the data stopped arriving"))?
+            .map_err(|_| Refusal::Interrupted)?
         {
-            let received = received.map_err(|_| invalid("the connection was lost"))?;
+            let received = received.map_err(|_| Refusal::Interrupted)?;
             opener
                 .push(&received, &mut data)
                 .map_err(|error| invalid(&error.to_string()))?;
@@ -335,6 +343,7 @@ async fn hello(State(server): State<Arc<Server>>, request: Request) -> Response 
     let result = async {
         let theirs: Hello = request.message().await?;
         node.heard_hello(&request.peer, &theirs).map_err(failed)?;
+        server.delivery.tell(request.peer.id, Event::Online);
         tracing::info!("{} is online", request.peer.name);
         node.hello_for(&request.peer).map_err(failed)
     }
@@ -348,7 +357,12 @@ async fn clips(State(server): State<Arc<Server>>, request: Request) -> Response 
         Err(response) => return response,
     };
     let result = match request.message().await {
-        Ok(offer) => server.consider(&request.peer, offer),
+        Ok(offer) => {
+            let (server, peer) = (server.clone(), request.peer.clone());
+            tokio::task::spawn_blocking(move || server.consider(&peer, offer))
+                .await
+                .unwrap_or_else(|error| Err(failed(error.into())))
+        }
         Err(refusal) => Err(refusal),
     };
     request.reply_to(&server.node, result)
@@ -384,8 +398,8 @@ async fn receive(server: &Arc<Server>, request: &mut Verified, id: String) -> Re
         };
     };
     let data = request.read(offer.size()).await?;
-    // A separate task, so a sender that hangs up now can't stop it halfway.
-    tokio::spawn(server.clone().store(peer, offer, data))
+    let server = server.clone();
+    tokio::task::spawn_blocking(move || server.store(&peer, &offer, &data))
         .await
         .map_err(|error| failed(error.into()))?
 }

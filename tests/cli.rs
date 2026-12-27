@@ -70,3 +70,27 @@ fn errors_say_what_to_do_next() {
     assert!(error.contains("can't reach 127.0.0.1:1"), "{error}");
     assert!(error.contains("Connection refused"), "{error}");
 }
+
+#[test]
+fn syncing_can_be_paused_and_cleaned_up_while_ipclip_is_stopped() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = &temp.path().join("home");
+    assert!(succeeds(home, &["syncs"]).contains("Nothing to show yet"));
+    assert!(succeeds(home, &["syncs", "--status", "waiting"]).contains("Nothing to show yet"));
+    assert!(fails(home, &["syncs", "--peer", "nobody"]).contains("ipclip peers"));
+    assert!(succeeds(home, &["syncs", "clear"]).contains("Deleted 0 entries"));
+    assert!(fails(home, &["sync", "nobody"]).contains("ipclip peers"));
+    assert!(fails(home, &["sync", "--all"]).contains("ipclip start"));
+    assert!(fails(home, &["sync"]).contains("<PEER>"));
+
+    assert!(succeeds(home, &["pause"]).contains("ipclip resume"));
+    assert!(succeeds(home, &["status"]).contains("paused"));
+    assert!(fails(home, &["sync", "--all"]).contains("ipclip resume"));
+    assert!(succeeds(home, &["resume"]).contains("Syncing again"));
+    assert!(!succeeds(home, &["status"]).contains("paused"));
+    assert!(fails(home, &["resume"]).contains("isn't paused"));
+
+    std::fs::write(home.join("cache/stray"), "left over").unwrap();
+    assert!(succeeds(home, &["cleanup"]).contains("1 stray file,"));
+    assert!(!home.join("cache/stray").exists());
+}

@@ -66,6 +66,11 @@ impl Home {
         self.dir.join("ipclip.sock")
     }
 
+    /// Holds the content of larger items.
+    pub fn cache(&self) -> PathBuf {
+        self.dir.join("cache")
+    }
+
     pub fn log(&self) -> PathBuf {
         self.dir.join("ipclip.log")
     }
@@ -122,6 +127,14 @@ impl From<Size> for String {
     }
 }
 
+/// Which items are kept for a peer that can't be reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CacheMode {
+    All,
+    Latest,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -132,8 +145,17 @@ pub struct Config {
     pub encryption: bool,
     pub max_item_size: Size,
     pub cache_size: Size,
+    pub cache_mode: CacheMode,
     pub max_concurrent_peers: usize,
+    pub retry_delays_seconds: Vec<u64>,
+    pub denied_retry_minutes: u64,
+    pub min_free_space: Size,
+    pub min_battery_percent: u8,
     pub poll_interval_ms: u64,
+    pub replay_interval_ms: u64,
+    pub replay_pause_seconds: u64,
+    pub history_days: u32,
+    pub unsent_days: u32,
 }
 
 impl Default for Config {
@@ -146,8 +168,17 @@ impl Default for Config {
             encryption: true,
             max_item_size: Size(100_000_000),
             cache_size: Size(250_000_000),
+            cache_mode: CacheMode::All,
             max_concurrent_peers: 5,
+            retry_delays_seconds: vec![2, 5, 15, 30, 60],
+            denied_retry_minutes: 60,
+            min_free_space: Size(1_000_000_000),
+            min_battery_percent: 20,
             poll_interval_ms: 400,
+            replay_interval_ms: 1000,
+            replay_pause_seconds: 10,
+            history_days: 30,
+            unsent_days: 7,
         }
     }
 }
@@ -180,9 +211,10 @@ impl Config {
         }
         ensure!(self.max_item_size.0 > 0, "max_item_size can't be 0");
         ensure!(
-            self.max_item_size <= self.cache_size,
-            "max_item_size ({}) can't be larger than cache_size ({}), because an item has to fit \
-             in the cache. Raise cache_size first, or choose a smaller limit",
+            self.max_item_size.0 <= self.cache_size.0 / 2,
+            "max_item_size ({}) can't be more than half of cache_size ({}), because the cache has \
+             to hold the item on the clipboard and the next one. Raise cache_size first, or choose \
+             a smaller limit",
             self.max_item_size,
             self.cache_size
         );
@@ -193,6 +225,31 @@ impl Config {
         ensure!(
             (100..=10_000).contains(&self.poll_interval_ms),
             "poll_interval_ms must be between 100 and 10000"
+        );
+        let delays = &self.retry_delays_seconds;
+        ensure!(
+            delays.len() <= 20 && delays.iter().all(|delay| (1..=86_400).contains(delay)),
+            "retry_delays_seconds can hold up to 20 numbers between 1 and 86400"
+        );
+        ensure!(
+            (1..=1440).contains(&self.denied_retry_minutes),
+            "denied_retry_minutes must be between 1 and 1440"
+        );
+        ensure!(
+            self.min_battery_percent <= 100,
+            "min_battery_percent must be between 0 and 100"
+        );
+        ensure!(
+            self.replay_interval_ms <= 60_000,
+            "replay_interval_ms can't be more than 60000"
+        );
+        ensure!(
+            self.replay_pause_seconds <= 3600,
+            "replay_pause_seconds can't be more than 3600"
+        );
+        ensure!(
+            (1..=3650).contains(&self.history_days) && (1..=3650).contains(&self.unsent_days),
+            "history_days and unsent_days must be between 1 and 3650"
         );
         Ok(())
     }
@@ -229,6 +286,10 @@ impl Config {
             Value::Array(_) => value
                 .split([',', ' '])
                 .filter(|part| !part.is_empty())
+                .map(|part| match part.parse::<i64>() {
+                    Ok(number) => number.into(),
+                    Err(_) => Value::from(part),
+                })
                 .collect::<Array>()
                 .into(),
             _ => Value::from(value),
@@ -253,7 +314,13 @@ fn show(item: &Item) -> String {
     match item.as_value() {
         Some(Value::String(text)) => text.value().clone(),
         Some(Value::Array(list)) => {
-            let parts: Vec<_> = list.iter().filter_map(Value::as_str).collect();
+            let parts: Vec<_> = list
+                .iter()
+                .map(|part| match part.as_str() {
+                    Some(text) => text.to_owned(),
+                    None => part.to_string().trim().to_owned(),
+                })
+                .collect();
             parts.join(", ")
         }
         _ => item.to_string().trim().to_owned(),
@@ -309,15 +376,40 @@ addresses = []
 # Ask other devices to encrypt what they send here.
 encryption = {encryption}
 
-# The largest item to send or receive, and the most space the cache may use.
+# The largest item to send or receive, and the most space the cache may use. The cache must be at
+# least twice as large as the largest item.
 max_item_size = "{max_item_size}"
 cache_size = "{cache_size}"
+
+# What to keep for a device that can't be reached: "all" items, or only the "latest".
+cache_mode = "{cache_mode}"
 
 # How many devices to send to at the same time.
 max_concurrent_peers = {max_concurrent_peers}
 
+# When to try again after failing to reach a device. After the last one, ipclip waits until the
+# device is back or something new is copied.
+retry_delays_seconds = {retry_delays_seconds:?}
+
+# When to try again after a device declined an item, if it doesn't say sooner that it is ready.
+denied_retry_minutes = {denied_retry_minutes}
+
+# Decline items that would leave less free space than this, or while the battery is below this
+# level and not charging.
+min_free_space = "{min_free_space}"
+min_battery_percent = {min_battery_percent}
+
 # How often to check the clipboard for changes.
 poll_interval_ms = {poll_interval_ms}
+
+# When several items arrive at once: the time between them, and how long to wait after you copy
+# something yourself.
+replay_interval_ms = {replay_interval_ms}
+replay_pause_seconds = {replay_pause_seconds}
+
+# How long to keep the list of synced items, and items that could not be sent.
+history_days = {history_days}
+unsent_days = {unsent_days}
 "#,
         name = config.name,
         port = config.port,
@@ -325,8 +417,20 @@ poll_interval_ms = {poll_interval_ms}
         encryption = config.encryption,
         max_item_size = config.max_item_size,
         cache_size = config.cache_size,
+        cache_mode = match config.cache_mode {
+            CacheMode::All => "all",
+            CacheMode::Latest => "latest",
+        },
         max_concurrent_peers = config.max_concurrent_peers,
+        retry_delays_seconds = config.retry_delays_seconds,
+        denied_retry_minutes = config.denied_retry_minutes,
+        min_free_space = config.min_free_space,
+        min_battery_percent = config.min_battery_percent,
         poll_interval_ms = config.poll_interval_ms,
+        replay_interval_ms = config.replay_interval_ms,
+        replay_pause_seconds = config.replay_pause_seconds,
+        history_days = config.history_days,
+        unsent_days = config.unsent_days,
     )
 }
 
@@ -363,6 +467,13 @@ mod tests {
         let config = Config::load(&home).unwrap();
         assert!(!config.encryption);
         assert_eq!(config.addresses, ["10.0.0.2", "mac.local:9000"]);
+        Config::set(&home, "retry_delays_seconds", "1 2").unwrap();
+        Config::set(&home, "cache_mode", "latest").unwrap();
+        let config = Config::load(&home).unwrap();
+        assert_eq!(config.retry_delays_seconds, [1, 2]);
+        assert_eq!(config.cache_mode, CacheMode::Latest);
+        let entries = config.entries().unwrap();
+        assert!(entries.contains(&("retry_delays_seconds".into(), "1, 2".into())));
     }
 
     #[test]
@@ -379,6 +490,12 @@ mod tests {
             ("encryption", "maybe"),
             ("max_item_size", "lots"),
             ("listen", "somewhere"),
+            ("addresses", "7568"),
+            ("cache_mode", "some"),
+            ("retry_delays_seconds", "0"),
+            ("retry_delays_seconds", "soon"),
+            ("min_battery_percent", "101"),
+            ("unsent_days", "0"),
             ("prot", "7000"),
         ] {
             assert!(Config::set(&home, key, value).is_err(), "{key} = {value}");
@@ -387,10 +504,17 @@ mod tests {
     }
 
     #[test]
-    fn an_item_limit_above_the_cache_size_is_explained() {
+    fn an_item_limit_too_large_for_the_cache_is_explained() {
         let (_temp, home) = home();
-        let error = Config::set(&home, "max_item_size", "300MB").unwrap_err();
-        assert!(format!("{error:#}").contains("can't be larger than cache_size (250MB)"));
+        for size in ["300MB", "126MB"] {
+            let error = Config::set(&home, "max_item_size", size).unwrap_err();
+            let error = format!("{error:#}");
+            assert!(
+                error.contains("more than half of cache_size (250MB)"),
+                "{error}"
+            );
+        }
+        Config::set(&home, "max_item_size", "125MB").unwrap();
         Config::set(&home, "cache_size", "1GB").unwrap();
         Config::set(&home, "max_item_size", "300MB").unwrap();
     }

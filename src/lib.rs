@@ -3,6 +3,8 @@
 #[cfg(not(target_os = "macos"))]
 compile_error!("ipclip only supports macOS for now");
 
+mod cache;
+mod cleanup;
 pub mod cli;
 mod client;
 mod clipboard;
@@ -12,8 +14,10 @@ mod crypto;
 mod daemon;
 mod db;
 mod delivery;
+mod health;
 mod net;
 mod node;
+mod presence;
 mod protocol;
 mod server;
 mod service;

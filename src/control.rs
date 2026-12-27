@@ -11,9 +11,11 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
+use crate::clipboard::replay::Replay;
 use crate::config::Home;
 use crate::crypto::pairing::CODE_LIFETIME;
 use crate::db::Saved;
+use crate::delivery::Delivery;
 use crate::node::Node;
 use crate::server::Server;
 
@@ -22,6 +24,18 @@ pub enum Ask {
     Status,
     /// Shows a pairing code. It stays valid only while the connection is open.
     Pair,
+    /// Contacts one peer, or all of them, and sends what they missed.
+    Sync {
+        peer: Option<String>,
+    },
+}
+
+/// The result of contacting a peer.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Contacted {
+    pub name: String,
+    /// Why it could not be reached, if so.
+    pub problem: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -98,20 +112,30 @@ pub async fn listen(home: &Home) -> Result<UnixListener> {
     Ok(listener)
 }
 
-pub async fn serve(listener: UnixListener, node: Arc<Node>, server: Arc<Server>) -> Result<()> {
+/// The parts of the background program that commands use.
+pub struct Parts {
+    pub node: Arc<Node>,
+    pub server: Arc<Server>,
+    pub delivery: Arc<Delivery>,
+    pub replay: Arc<Replay>,
+}
+
+pub async fn serve(listener: UnixListener, parts: Parts) -> Result<()> {
+    let parts = Arc::new(parts);
     loop {
         let (stream, _) = listener.accept().await?;
-        let (node, server) = (node.clone(), server.clone());
+        let parts = parts.clone();
         tokio::spawn(async move {
             let connection = Connection(BufReader::new(stream));
-            if let Err(error) = answer(connection, &node, &server).await {
+            if let Err(error) = answer(connection, &parts).await {
                 tracing::debug!("a command disconnected: {error:#}");
             }
         });
     }
 }
 
-async fn answer(mut connection: Connection, node: &Node, server: &Server) -> Result<()> {
+async fn answer(mut connection: Connection, parts: &Parts) -> Result<()> {
+    let (node, server) = (&parts.node, &parts.server);
     match connection.receive().await? {
         Ask::Status => {
             let status = Status {
@@ -140,6 +164,11 @@ async fn answer(mut connection: Connection, node: &Node, server: &Server) -> Res
             .await;
             server.close_pairing(&code);
             outcome
+        }
+        Ask::Sync { peer } => {
+            parts.replay.wake();
+            let contacted = parts.delivery.contact(peer.as_deref()).await?;
+            connection.send(&contacted).await
         }
     }
 }

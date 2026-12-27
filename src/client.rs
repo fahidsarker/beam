@@ -27,6 +27,24 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 const SLOWEST: u64 = 250_000;
 const MAX_REPLY: usize = 64 * 1024;
 
+/// The requests that deliver items. A fake one lets tests control the clock.
+pub trait Link: Send + Sync + 'static {
+    /// Tells a peer this device is online, and stores what it says about itself.
+    fn hello(&self, peer: &Peer) -> impl Future<Output = Result<(), CallError>> + Send;
+    fn offer(
+        &self,
+        peer: &Peer,
+        offer: &Offer,
+    ) -> impl Future<Output = Result<Answer, CallError>> + Send;
+    /// Sends the content of an item that the peer accepted.
+    fn send_content(
+        &self,
+        peer: &Peer,
+        id: &str,
+        content: Bytes,
+    ) -> impl Future<Output = Result<(), CallError>> + Send;
+}
+
 /// Why a peer could not be asked, or did not do what was asked.
 #[derive(Debug)]
 pub enum CallError {
@@ -75,33 +93,6 @@ impl Client {
             .pool_max_idle_per_host(0)
             .build()?;
         Ok(Self { node, http })
-    }
-
-    /// Tells a peer this device is online, and stores what it says about itself.
-    pub async fn hello(&self, peer: &Peer) -> Result<(), CallError> {
-        let hello = self.node.hello_for(peer)?;
-        let theirs: Hello = self.post(peer, HELLO, &hello).await?;
-        Ok(self.node.heard_hello(peer, &theirs)?)
-    }
-
-    pub async fn offer(&self, peer: &Peer, offer: &Offer) -> Result<Answer, CallError> {
-        self.post(peer, CLIPS, offer).await
-    }
-
-    pub async fn send_content(
-        &self,
-        peer: &Peer,
-        id: &str,
-        content: Bytes,
-    ) -> Result<(), CallError> {
-        let seconds = content.len() as u64 / SLOWEST;
-        let call = Call {
-            method: Method::PUT,
-            path: &content_path(id),
-            body: content,
-            timeout: REPLY_TIMEOUT + Duration::from_secs(seconds),
-        };
-        self.call(peer, call).await
     }
 
     async fn post<T: DeserializeOwned>(
@@ -243,6 +234,29 @@ impl Client {
             })?;
         serde_json::from_slice(&success(response).await?)
             .with_context(|| format!("{address} did not answer like ipclip does"))
+    }
+}
+
+impl Link for Client {
+    async fn hello(&self, peer: &Peer) -> Result<(), CallError> {
+        let hello = self.node.hello_for(peer)?;
+        let theirs: Hello = self.post(peer, HELLO, &hello).await?;
+        Ok(self.node.heard_hello(peer, &theirs)?)
+    }
+
+    async fn offer(&self, peer: &Peer, offer: &Offer) -> Result<Answer, CallError> {
+        self.post(peer, CLIPS, offer).await
+    }
+
+    async fn send_content(&self, peer: &Peer, id: &str, content: Bytes) -> Result<(), CallError> {
+        let seconds = content.len() as u64 / SLOWEST;
+        let call = Call {
+            method: Method::PUT,
+            path: &content_path(id),
+            body: content,
+            timeout: REPLY_TIMEOUT + Duration::from_secs(seconds),
+        };
+        self.call(peer, call).await
     }
 }
 

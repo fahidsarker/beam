@@ -1,5 +1,6 @@
 //! Whole copies of ipclip talking to each other, with fake clipboards and temporary folders.
 
+mod catching_up;
 mod pairing;
 mod requests;
 mod syncing;
@@ -17,6 +18,7 @@ use crate::config::{Config, Home};
 use crate::control::{Ask, Code, Connection};
 use crate::daemon::Daemon;
 use crate::db::{Peer, Saved};
+use crate::health::fake::FakeMachine;
 use crate::node::Node;
 
 /// Long enough for a change to be noticed and sent, when checking that nothing happens.
@@ -24,6 +26,7 @@ const QUIET: Duration = Duration::from_millis(600);
 
 struct TestDevice {
     clipboard: FakeClipboard,
+    machine: FakeMachine,
     daemon: Daemon,
     node: Arc<Node>,
     home: Home,
@@ -39,6 +42,8 @@ impl TestDevice {
             ("listen", "127.0.0.1"),
             ("addresses", "127.0.0.1"),
             ("poll_interval_ms", "100"),
+            ("replay_interval_ms", "20"),
+            ("replay_pause_seconds", "1"),
         ]
         .iter()
         .chain(settings)
@@ -46,11 +51,13 @@ impl TestDevice {
             Config::set(&home, key, value).unwrap();
         }
         let clipboard = FakeClipboard::default();
-        let (daemon, node) = run(&home, &clipboard).await;
+        let machine = FakeMachine::default();
+        let (daemon, node) = run(&home, &clipboard, &machine).await;
         Self {
             daemon,
             node,
             clipboard,
+            machine,
             home,
             _folder: folder,
         }
@@ -62,7 +69,7 @@ impl TestDevice {
         for (key, value) in settings {
             Config::set(&self.home, key, value).unwrap();
         }
-        (self.daemon, self.node) = run(&self.home, &self.clipboard).await;
+        (self.daemon, self.node) = run(&self.home, &self.clipboard, &self.machine).await;
     }
 
     async fn stop(&mut self) {
@@ -115,13 +122,14 @@ impl TestDevice {
     }
 }
 
-async fn run(home: &Home, clipboard: &FakeClipboard) -> (Daemon, Arc<Node>) {
+async fn run(home: &Home, clipboard: &FakeClipboard, machine: &FakeMachine) -> (Daemon, Arc<Node>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut node = Node::open(home).unwrap();
     node.port = listener.local_addr().unwrap().port();
     let node = Arc::new(node);
     let clipboard = Box::new(clipboard.clone());
-    let daemon = Daemon::start(home, node.clone(), listener, clipboard).await;
+    let machine = Box::new(machine.clone());
+    let daemon = Daemon::start(home, node.clone(), listener, clipboard, machine).await;
     (daemon.unwrap(), node)
 }
 

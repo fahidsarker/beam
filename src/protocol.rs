@@ -40,6 +40,8 @@ pub enum Refusal {
     EncryptionRequired,
     /// The content was sent without being offered and accepted first.
     NotOffered,
+    /// The content did not arrive completely. Sending it again may work.
+    Interrupted,
     Invalid(String),
     Failed,
 }
@@ -51,6 +53,7 @@ impl fmt::Display for Refusal {
             Self::Replayed => f.write_str("it already received this request"),
             Self::EncryptionRequired => f.write_str("it only accepts encrypted data"),
             Self::NotOffered => f.write_str("it did not expect this item"),
+            Self::Interrupted => f.write_str("the connection was interrupted"),
             Self::Invalid(reason) => write!(f, "the request was not valid: {reason}"),
             Self::Failed => f.write_str("something went wrong there, see `ipclip logs` on it"),
         }
