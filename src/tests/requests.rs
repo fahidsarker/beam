@@ -1,5 +1,6 @@
 //! Requests a well-behaved client would never send.
 
+use bytes::Bytes;
 use reqwest::{Client, Method, StatusCode};
 
 use super::TestDevice;
@@ -93,10 +94,7 @@ fn offer(id: &str, size: u64) -> Offer {
     Offer {
         id: id.into(),
         copied_at: now_ms(),
-        parts: vec![Part {
-            format: Format::Text,
-            size,
-        }],
+        parts: vec![Part::data(Format::Text, size)],
         manual: false,
     }
 }
@@ -173,7 +171,9 @@ async fn content_must_be_offered_and_match_the_offer() {
         Err(CallError::Refused(refusal)) => refusal,
         other => panic!("{other:?}"),
     };
-    let send = |id: &'static str, text: &'static str| client.send_content(&peer, id, text.into());
+    let send = |id: &'static str, text: &'static str| {
+        client.send_content(&peer, id, Bytes::from(text).into())
+    };
 
     assert_eq!(refused(send("new", "hi").await), Refusal::NotOffered);
     client.offer(&peer, &offer("x", 2)).await.unwrap();
@@ -198,10 +198,7 @@ async fn offers_get_a_clear_answer() {
     let (a, b) = pair().await;
     let (client, peer) = (a.client(), a.peer("b"));
     let limit = b.node().config.max_item_size.0;
-    let unknown = Part {
-        format: Format::Unknown,
-        size: 5,
-    };
+    let unknown = Part::data(Format::Unknown, 5);
     let manual = Offer {
         manual: true,
         ..offer("m", 1)

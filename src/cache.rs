@@ -1,27 +1,85 @@
 //! The content of items that still have to be sent or put on the clipboard, within a size limit.
-//! It is dropped as soon as nothing needs it, except for the latest item.
+//! It is dropped as soon as nothing needs it, except for the latest item, and received files that
+//! an app may still be using.
 
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, Params, Transaction, params};
+use tempfile::TempDir;
 
 use crate::config::{CacheMode, Config, Home};
+use crate::content::files::contents;
 use crate::db::items::{add_item, has_item, protected, use_item};
 use crate::db::{Db, Status, UNSENT, add_deliveries, set_status};
 use crate::protocol::Offer;
-use crate::util;
+use crate::util::{self, now_ms};
 
 /// Larger content is kept in its own file instead of in the database.
 const MAX_IN_DATABASE: usize = 16 * 1024;
+/// How long received files stay after they were put on the clipboard, if there is room.
+const KEEP_FILES_MS: i64 = 24 * 60 * 60 * 1000;
+/// Marks folders that are still being filled.
+const DRAFT: &str = ".part";
 
 pub struct Cache {
     db: Db,
     folder: PathBuf,
     limit: u64,
     mode: CacheMode,
+    /// The space set aside for drafts.
+    reserved: Arc<AtomicU64>,
+}
+
+/// A folder for files that are still arriving, with space set aside for them. Dropping it removes
+/// them again.
+pub struct Draft {
+    folder: TempDir,
+    size: u64,
+    reserved: Arc<AtomicU64>,
+}
+
+impl Draft {
+    pub fn path(&self) -> &Path {
+        self.folder.path()
+    }
+}
+
+impl Drop for Draft {
+    fn drop(&mut self) {
+        // Unlike the `TempDir`, this can remove read-only folders. It is gone if it was stored.
+        let _ = remove(self.path());
+        self.reserved.fetch_sub(self.size, Ordering::SeqCst);
+    }
+}
+
+/// The content of a new item.
+pub enum Keep<'a> {
+    Data(&'a [u8]),
+    Files(Draft),
+    /// Files that were saved outside of the cache.
+    Elsewhere(Vec<PathBuf>),
+}
+
+impl<'a> From<&'a [u8]> for Keep<'a> {
+    fn from(data: &'a [u8]) -> Self {
+        Self::Data(data)
+    }
+}
+
+impl Keep<'_> {
+    /// How much more space it needs in the cache.
+    fn size(&self) -> u64 {
+        match self {
+            Self::Data(data) => data.len() as u64,
+            Self::Files(_) | Self::Elsewhere(_) => 0,
+        }
+    }
 }
 
 /// What happened to a received item.
@@ -51,7 +109,37 @@ impl Cache {
             folder,
             limit: config.cache_size.0,
             mode: config.cache_mode,
+            reserved: Arc::default(),
         })
+    }
+
+    /// Makes room for files of this size. Returns `None` if that is not possible.
+    pub fn draft(&self, size: u64) -> Result<Option<Draft>> {
+        self.db.write(|tx| {
+            if !self.make_room(tx, size)? {
+                return Ok(None);
+            }
+            let folder = tempfile::Builder::new()
+                .suffix(DRAFT)
+                .tempdir_in(&self.folder)?;
+            self.reserved.fetch_add(size, Ordering::SeqCst);
+            Ok(Some(Draft {
+                folder,
+                size,
+                reserved: self.reserved.clone(),
+            }))
+        })
+    }
+
+    /// Removes what was left when ipclip was killed. Only for the background program, because
+    /// nothing else uses drafts.
+    pub fn remove_drafts(&self) -> Result<()> {
+        for path in contents(&self.folder)? {
+            if is_draft(&path) {
+                remove(&path)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn folder(&self) -> &Path {
@@ -60,7 +148,8 @@ impl Cache {
 
     /// Records something copied on this device and queues it for every peer. Returns false if the
     /// cache has no room for it, because of received items that weren't on the clipboard yet.
-    pub fn add_copy(&self, offer: &Offer, kind: &str, content: &[u8]) -> Result<bool> {
+    pub fn add_copy<'a>(&self, offer: &Offer, content: impl Into<Keep<'a>>) -> Result<bool> {
+        let content = content.into();
         self.db.write(|tx| {
             if self.mode == CacheMode::Latest {
                 tx.execute(
@@ -71,9 +160,9 @@ impl Cache {
                     [],
                 )?;
             }
-            add_item(tx, offer, kind, None)?;
+            add_item(tx, offer, None)?;
             add_deliveries(tx, &offer.id)?;
-            let fits = self.make_room(tx, content.len() as u64)?;
+            let fits = self.make_room(tx, content.size())?;
             if fits {
                 self.store(tx, &offer.id, content)?;
             } else {
@@ -83,28 +172,64 @@ impl Cache {
         })
     }
 
+    /// Records something copied on this device that no peer will get.
+    pub fn add_skipped(&self, offer: &Offer, reason: &str) -> Result<()> {
+        self.db.write(|tx| {
+            add_item(tx, offer, None)?;
+            add_deliveries(tx, &offer.id)?;
+            tx.execute(
+                "UPDATE deliveries SET status = 'skipped', reason = ?1 WHERE item_id = ?2",
+                [reason, &offer.id],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Records an item from a peer, to be put on the clipboard.
-    pub fn add_received(
+    pub fn add_received<'a>(
         &self,
         peer: i64,
         offer: &Offer,
-        kind: &str,
-        content: &[u8],
+        content: impl Into<Keep<'a>>,
     ) -> Result<Added> {
+        let content = content.into();
         self.db.write(|tx| {
             if has_item(tx, &offer.id)? {
                 return Ok(Added::Known);
             }
-            if !self.make_room(tx, content.len() as u64)? {
+            if !self.make_room(tx, content.size())? {
                 return Ok(Added::Full);
             }
-            add_item(tx, offer, kind, Some(peer))?;
+            add_item(tx, offer, Some(peer))?;
             self.store(tx, &offer.id, content)?;
             Ok(Added::New)
         })
     }
 
-    /// The content of an item, or `None` if it is gone.
+    /// Where the files of an item are, or `None` if they are gone.
+    pub fn files(&self, id: &str) -> Result<Option<Vec<PathBuf>>> {
+        let elsewhere: Option<Option<String>> = self
+            .db
+            .lock()
+            .query_row(
+                "SELECT CAST(content AS TEXT) FROM items WHERE id = ?1 AND stored",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let mut paths = match elsewhere {
+            None => return Ok(None),
+            Some(Some(paths)) => serde_json::from_str(&paths)?,
+            Some(None) => match contents(&self.folder.join(id)) {
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+                paths => paths.context("can't read an item from the cache")?,
+            },
+        };
+        paths.retain(|path| path.symlink_metadata().is_ok());
+        Ok((!paths.is_empty()).then_some(paths))
+    }
+
+    /// The content of an item that is not files, or `None` if it is gone.
     pub fn read(&self, id: &str) -> Result<Option<Vec<u8>>> {
         let content: Option<Option<Vec<u8>>> = self
             .db
@@ -129,7 +254,7 @@ impl Cache {
     pub fn settle(&self, id: &str, peer: i64, status: Status, reason: Option<&str>) -> Result<()> {
         self.db.write(|tx| {
             set_status(tx, id, peer, status, reason)?;
-            self.release(tx)
+            self.release(tx, now_ms() - KEEP_FILES_MS)
         })
     }
 
@@ -137,7 +262,7 @@ impl Cache {
     pub fn used(&self, id: &str) -> Result<()> {
         self.db.write(|tx| {
             use_item(tx, id)?;
-            self.release(tx)
+            self.release(tx, now_ms() - KEEP_FILES_MS)
         })
     }
 
@@ -188,64 +313,77 @@ impl Cache {
             ),
             [before],
         )?;
-        self.release(tx)?;
+        let transfers = tx.execute("DELETE FROM transfers WHERE time < ?1", [before])?;
+        self.release(tx, before.max(now_ms() - KEEP_FILES_MS))?;
         let [current, newest] = protected(tx)?;
         let received: Vec<bool> = tx
             .prepare(&format!(
                 "DELETE FROM items
-                 WHERE copied_at < ?1 AND used_at IS NOT NULL AND id NOT IN (?2, ?3)
+                 WHERE copied_at < ?1 AND used_at IS NOT NULL AND NOT stored
+                     AND id NOT IN (?2, ?3)
                      AND NOT EXISTS (SELECT 1 FROM deliveries WHERE item_id = id AND {UNSENT})
                  RETURNING NOT own"
             ))?
             .query_map(params![before, current, newest], |row| row.get(0))?
             .collect::<Result<_, _>>()?;
         let received = received.into_iter().filter(|received| *received).count();
-        Ok(deliveries + received)
+        Ok(deliveries + transfers + received)
     }
 
     fn remove_strays(&self, tx: &Transaction) -> Result<usize> {
         let mut known =
             tx.prepare("SELECT 1 FROM items WHERE id = ?1 AND stored AND content IS NULL")?;
         let mut removed = 0;
-        for file in fs::read_dir(&self.folder)? {
-            let file = file?;
-            if file.file_type()?.is_file() && !known.exists([file.file_name().to_string_lossy()])? {
-                fs::remove_file(file.path())?;
+        for path in contents(&self.folder)? {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            if !is_draft(&path) && !known.exists([name])? {
+                remove(&path)?;
                 removed += 1;
             }
         }
         Ok(removed)
     }
 
-    fn store(&self, tx: &Transaction, id: &str, content: &[u8]) -> Result<()> {
-        let small = content.len() <= MAX_IN_DATABASE;
-        if !small {
-            util::write_private(&self.folder.join(id), content)?;
-        }
+    fn store(&self, tx: &Transaction, id: &str, content: Keep) -> Result<()> {
+        let path = self.folder.join(id);
+        let (stored, in_database) = match content {
+            Keep::Data(data) if data.len() <= MAX_IN_DATABASE => (1, Some(data.to_vec())),
+            Keep::Data(data) => {
+                util::write_private(&path, data)?;
+                (1, None)
+            }
+            Keep::Files(draft) => {
+                fs::rename(draft.path(), &path).context("can't add files to the cache")?;
+                (1, None)
+            }
+            Keep::Elsewhere(paths) => (2, Some(serde_json::to_vec(&paths)?)),
+        };
         tx.execute(
-            "UPDATE items SET stored = 1, content = ?1 WHERE id = ?2",
-            params![small.then_some(content), id],
+            "UPDATE items SET stored = ?1, content = ?2 WHERE id = ?3",
+            params![stored, in_database, id],
         )?;
         Ok(())
     }
 
-    /// Makes sure that `size` more bytes stay within the limit, giving up the oldest unsent items
-    /// if necessary. Returns false, without giving up any, if that is not enough.
+    /// Makes sure that `size` more bytes stay within the limit, giving up received files that were
+    /// used, then the oldest unsent items, if necessary. Returns false, without giving up any, if
+    /// that is not enough.
     fn make_room(&self, tx: &Transaction, size: u64) -> Result<bool> {
-        self.release(tx)?;
+        self.release(tx, now_ms() - KEEP_FILES_MS)?;
         if !self.can_fit(tx, size)? {
             return Ok(false);
         }
-        let mut total = total_size(tx, "SELECT sum(size) FROM items WHERE stored", [])?;
-        let unsent: Vec<(String, i64)> = tx
+        let mut total = total_size(tx, "SELECT sum(size) FROM items WHERE stored = 1", [])?
+            + self.reserved.load(Ordering::SeqCst);
+        let least_needed: Vec<(String, i64)> = tx
             .prepare(
                 "SELECT id, size FROM items
-                 WHERE stored AND used_at IS NOT NULL AND id NOT IN (?1, ?2)
-                 ORDER BY copied_at, rowid",
+                 WHERE stored = 1 AND used_at IS NOT NULL AND id NOT IN (?1, ?2)
+                 ORDER BY own, copied_at, rowid",
             )?
             .query_map(protected(tx)?, |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<Result<_, _>>()?;
-        for (id, freed) in unsent {
+        for (id, freed) in least_needed {
             if total + size <= self.limit {
                 break;
             }
@@ -261,21 +399,25 @@ impl Cache {
     fn can_fit(&self, db: &Connection, size: u64) -> Result<bool> {
         let fixed = total_size(
             db,
-            "SELECT sum(size) FROM items WHERE stored AND (used_at IS NULL OR id IN (?1, ?2))",
+            "SELECT sum(size) FROM items WHERE stored = 1 AND (used_at IS NULL OR id IN (?1, ?2))",
             protected(db)?,
         )?;
-        Ok(fixed.saturating_add(size) <= self.limit)
+        let needed = fixed.saturating_add(self.reserved.load(Ordering::SeqCst));
+        Ok(needed.saturating_add(size) <= self.limit)
     }
 
-    /// Drops the content of every item that nothing needs any more.
-    fn release(&self, tx: &Transaction) -> Result<()> {
+    /// Drops the content of every item that nothing needs any more. Received files are kept if they
+    /// were put on the clipboard after `files_from`.
+    fn release(&self, tx: &Transaction, files_from: i64) -> Result<()> {
+        let [current, newest] = protected(tx)?;
         let done: Vec<String> = tx
             .prepare_cached(&format!(
                 "SELECT id FROM items
                  WHERE stored AND used_at IS NOT NULL AND id NOT IN (?1, ?2)
-                     AND NOT EXISTS (SELECT 1 FROM deliveries WHERE item_id = id AND {UNSENT})"
+                     AND NOT EXISTS (SELECT 1 FROM deliveries WHERE item_id = id AND {UNSENT})
+                     AND NOT (stored = 1 AND kind = 'files' AND NOT own AND used_at > ?3)"
             ))?
-            .query_map(protected(tx)?, |row| row.get(0))?
+            .query_map(params![current, newest, files_from], |row| row.get(0))?
             .collect::<Result<_, _>>()?;
         for id in done {
             self.drop_content(tx, &id)?;
@@ -288,13 +430,41 @@ impl Cache {
             "UPDATE items SET stored = 0, content = NULL WHERE id = ?1",
             [id],
         )?;
-        match fs::remove_file(self.folder.join(id)) {
-            Err(error) if error.kind() != ErrorKind::NotFound => {
-                Err(error).context("can't remove an item from the cache")
+        remove(&self.folder.join(id)).context("can't remove an item from the cache")
+    }
+}
+
+fn is_draft(path: &Path) -> bool {
+    path.to_string_lossy().ends_with(DRAFT)
+}
+
+/// Removes a file or folder, if it is there.
+pub fn remove(path: &Path) -> io::Result<()> {
+    let result = match path.symlink_metadata() {
+        Ok(details) if details.is_dir() => match fs::remove_dir_all(path) {
+            Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+                make_writable(path).and_then(|()| fs::remove_dir_all(path))
             }
-            _ => Ok(()),
+            result => result,
+        },
+        Ok(_) => fs::remove_file(path),
+        Err(error) => Err(error),
+    };
+    match result {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+/// Received folders can be read-only, which keeps what is in them from being removed.
+fn make_writable(folder: &Path) -> io::Result<()> {
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o700))?;
+    for path in contents(folder)? {
+        if path.symlink_metadata()?.is_dir() {
+            make_writable(&path)?;
         }
     }
+    Ok(())
 }
 
 /// Gives up sending an item to the peers that didn't get it yet.
@@ -367,10 +537,7 @@ mod tests {
         Offer {
             id: id.into(),
             copied_at,
-            parts: vec![Part {
-                format: Format::Text,
-                size: size as u64,
-            }],
+            parts: vec![Part::data(Format::Text, size as u64)],
             manual: false,
         }
     }
@@ -379,16 +546,14 @@ mod tests {
         fn copy(&self, id: &str, copied_at: i64, size: usize) -> bool {
             let content = vec![b'x'; size];
             let offer = offer(id, copied_at, size);
-            let added = self.cache.add_copy(&offer, "text", &content).unwrap();
+            let added = self.cache.add_copy(&offer, &content[..]).unwrap();
             self.check_limit();
             added
         }
 
         fn receive(&self, id: &str, copied_at: i64, size: usize) -> Added {
             let (content, offer) = (vec![b'x'; size], offer(id, copied_at, size));
-            let added = self
-                .cache
-                .add_received(self.peers[0], &offer, "text", &content);
+            let added = self.cache.add_received(self.peers[0], &offer, &content[..]);
             self.check_limit();
             added.unwrap()
         }
@@ -546,5 +711,129 @@ mod tests {
         assert_eq!(setup.cache.clear(true).unwrap(), 2);
         assert_eq!(setup.stored(), ["latest"]);
         assert_eq!(setup.db.unsent(setup.peers[0]).unwrap(), 0);
+    }
+
+    impl Setup {
+        /// Files that arrived completely, but were not added yet.
+        fn draft(&self, size: usize) -> Option<Draft> {
+            let draft = self.cache.draft(size as u64).unwrap()?;
+            fs::create_dir(draft.path().join("dir")).unwrap();
+            fs::write(draft.path().join("dir/file"), vec![b'x'; size]).unwrap();
+            Some(draft)
+        }
+
+        fn receive_files(&self, id: &str, copied_at: i64, size: usize) {
+            let draft = self.draft(size).unwrap();
+            let offer = Offer {
+                parts: vec![Part::data(Format::Files, size as u64)],
+                ..offer(id, copied_at, 0)
+            };
+            let added = self
+                .cache
+                .add_received(self.peers[0], &offer, Keep::Files(draft));
+            assert_eq!(added.unwrap(), Added::New);
+        }
+
+        fn has_files(&self, id: &str) -> bool {
+            let files = self.cache.files(id).unwrap();
+            assert_eq!(files.is_some(), self.home.cache().join(id).exists());
+            files.is_some()
+        }
+    }
+
+    #[test]
+    fn received_files_stay_for_a_day_if_there_is_room() {
+        let setup = setup(CacheMode::All);
+        for (n, id) in ["a", "b", "c"].iter().enumerate() {
+            setup.receive_files(id, n as i64, 30_000);
+            setup.cache.used(id).unwrap();
+        }
+        assert_eq!(setup.cache.clear(false).unwrap(), 2);
+        assert!(!setup.has_files("a") && !setup.has_files("b") && setup.has_files("c"));
+
+        setup.receive_files("d", 4, 30_000);
+        setup.cache.used("d").unwrap();
+        assert!(setup.has_files("c"));
+        // They are given up before unsent items, unless they are on the clipboard.
+        assert!(setup.copy("unsent", 0, 30_000));
+        setup.receive_files("e", 5, 30_000);
+        assert!(!setup.has_files("c") && setup.has_files("d") && setup.has_files("e"));
+        assert_eq!(setup.db.unsent(setup.peers[0]).unwrap(), 1);
+
+        setup.cache.used("e").unwrap();
+        let yesterday = now_ms() - KEEP_FILES_MS;
+        let update = "UPDATE items SET used_at = ?1 WHERE id = 'd'";
+        setup.db.lock().execute(update, [yesterday]).unwrap();
+        setup.cache.tidy(0, 0).unwrap();
+        assert!(!setup.has_files("d") && setup.has_files("e"));
+    }
+
+    #[test]
+    fn files_that_are_still_arriving_count_towards_the_limit() {
+        let setup = setup(CacheMode::All);
+        let draft = setup.draft(60_000).unwrap();
+        assert!(!setup.cache.has_room(40_001).unwrap());
+        assert!(setup.draft(40_001).is_none());
+        assert_eq!(setup.receive("a", 1, 40_001), Added::Full);
+        // Cleaning up leaves them alone.
+        assert_eq!(setup.cache.tidy(0, 0).unwrap().stray_files, 0);
+        assert!(draft.path().exists());
+        drop(draft);
+        assert_eq!(setup.receive("a", 1, 40_001), Added::New);
+        assert_eq!(fs::read_dir(setup.home.cache()).unwrap().count(), 1);
+        // Left over when ipclip is killed.
+        fs::create_dir(setup.home.cache().join("x.part")).unwrap();
+        setup.cache.remove_drafts().unwrap();
+        assert_eq!(fs::read_dir(setup.home.cache()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn read_only_folders_can_be_removed() {
+        let setup = setup(CacheMode::All);
+        let draft = |setup: &Setup| {
+            let draft = setup.cache.draft(10).unwrap().unwrap();
+            let folder = draft.path().join("folder/inside");
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("file"), "x").unwrap();
+            for folder in [&folder, &draft.path().join("folder")] {
+                fs::set_permissions(folder, fs::Permissions::from_mode(0o500)).unwrap();
+            }
+            draft
+        };
+        let left = |setup: &Setup| contents(setup.cache.folder()).unwrap().len();
+        drop(draft(&setup));
+        assert_eq!(left(&setup), 0);
+
+        let offer = Offer {
+            parts: vec![Part::data(Format::Files, 10)],
+            ..offer("a", 1, 0)
+        };
+        let content = Keep::Files(draft(&setup));
+        let added = setup.cache.add_received(setup.peers[0], &offer, content);
+        assert_eq!(added.unwrap(), Added::New);
+        assert_eq!(left(&setup), 1);
+        remove(&setup.cache.folder().join("a")).unwrap();
+        assert_eq!(left(&setup), 0);
+    }
+
+    #[test]
+    fn files_saved_elsewhere_are_never_removed() {
+        let setup = setup(CacheMode::All);
+        let path = setup.home.dir().join("saved.txt");
+        fs::write(&path, "x").unwrap();
+        let offer = Offer {
+            parts: vec![Part::data(Format::Files, 5_000_000)],
+            ..offer("a", 1, 0)
+        };
+        let content = Keep::Elsewhere(vec![path.clone()]);
+        let added = setup.cache.add_received(setup.peers[0], &offer, content);
+        assert_eq!(added.unwrap(), Added::New);
+        assert_eq!(setup.cache.files("a").unwrap(), Some(vec![path.clone()]));
+        // They don't take up room here.
+        assert!(setup.copy("b", 2, 90_000));
+        setup.cache.used("a").unwrap();
+        setup.cache.used("b").unwrap();
+        assert!(setup.cache.files("a").unwrap().is_none());
+        assert!(path.exists());
     }
 }

@@ -2,10 +2,11 @@
 
 use anyhow::{Result, ensure};
 use clap::Subcommand;
+use serde_json::json;
 
-use super::ago;
+use super::{ago, print_json};
 use crate::config::{Config, Home, Size};
-use crate::db::Db;
+use crate::db::{Db, Peer};
 use crate::net;
 
 #[derive(Subcommand)]
@@ -28,9 +29,14 @@ pub enum Action {
     },
 }
 
-pub fn run(home: &Home, action: Option<Action>) -> Result<()> {
+pub fn run(home: &Home, action: Option<Action>, json: bool) -> Result<()> {
     let db = Db::open(home)?;
     match action.unwrap_or(Action::List) {
+        Action::List if json => {
+            let peers = db.peers()?;
+            let peers: Result<Vec<_>> = peers.iter().map(|peer| as_json(&db, peer)).collect();
+            print_json(&peers?)?;
+        }
         Action::List => list(&db)?,
         Action::Rename { name, new_name } => {
             db.rename_peer(&name, &new_name)?;
@@ -61,6 +67,19 @@ pub fn run(home: &Home, action: Option<Action>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+pub fn as_json(db: &Db, peer: &Peer) -> Result<serde_json::Value> {
+    Ok(json!({
+        "name": peer.name,
+        "addresses": peer.addresses,
+        "automatic_addresses": peer.auto_addresses,
+        "encryption": peer.encryption,
+        "max_item_size": Size(peer.max_item_size),
+        "last_seen": peer.last_seen,
+        "clock_offset_ms": peer.clock_offset_ms,
+        "unsent": db.unsent(peer.id)?,
+    }))
 }
 
 fn list(db: &Db) -> Result<()> {

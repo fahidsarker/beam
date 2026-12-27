@@ -19,7 +19,7 @@ use crate::config::Home;
 use crate::util;
 
 /// Each entry upgrades the database by one version.
-const MIGRATIONS: [&str; 2] = [
+const MIGRATIONS: [&str; 3] = [
     "
     CREATE TABLE peers (
         id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -53,7 +53,8 @@ const MIGRATIONS: [&str; 2] = [
     CREATE INDEX seen_requests_by_expiry ON seen_requests (expires_at);
 ",
     // `used_at` is when an item was last put on the clipboard here, by a copy or by ipclip.
-    // `stored` is set while its content is kept, in `content` or else in a file.
+    // `stored` is 1 while its content is kept, in `content` or else in the cache folder. It is 2
+    // if the item is files that were saved elsewhere, and `content` says where.
     "
     ALTER TABLE items ADD COLUMN own INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE items ADD COLUMN parts TEXT NOT NULL DEFAULT '[]';
@@ -72,6 +73,21 @@ const MIGRATIONS: [&str; 2] = [
         PRIMARY KEY (item_id, peer_id)
     ) STRICT;
     CREATE INDEX deliveries_by_peer ON deliveries (peer_id, status);
+",
+    // `manual` is set on items sent by hand. If they are only saved in a folder, they never become
+    // items, and are listed in `transfers`.
+    "
+    ALTER TABLE items ADD COLUMN manual INTEGER NOT NULL DEFAULT 0;
+    CREATE TABLE transfers (
+        peer_id INTEGER REFERENCES peers ON DELETE SET NULL,
+        sent    INTEGER NOT NULL,
+        kind    TEXT    NOT NULL,
+        name    TEXT,
+        size    INTEGER NOT NULL,
+        time    INTEGER NOT NULL,
+        reason  TEXT
+    ) STRICT;
+    ALTER TABLE items ADD COLUMN name TEXT;
 ",
 ];
 

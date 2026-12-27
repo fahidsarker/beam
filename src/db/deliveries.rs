@@ -1,11 +1,13 @@
 use anyhow::Result;
 use clap::ValueEnum;
 use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::Serialize;
 
-use super::items::read_offer;
+use super::items::{OFFER, read_offer};
 use super::peers::named;
 use super::{Db, Transaction};
-use crate::protocol::Offer;
+use crate::protocol::{self, Offer, Part};
+use crate::util::now_ms;
 
 /// What became of an item: one status for each peer it was meant for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -21,6 +23,8 @@ pub enum Status {
     Expired,
     /// Came from a peer
     Received,
+    /// Sent by hand, but it did not arrive
+    Failed,
 }
 
 impl Status {
@@ -32,6 +36,7 @@ impl Status {
             Self::Skipped => "skipped",
             Self::Expired => "expired",
             Self::Received => "received",
+            Self::Failed => "failed",
         }
     }
 }
@@ -40,13 +45,17 @@ impl Status {
 pub const UNSENT: &str = "status IN ('queued', 'waiting')";
 
 /// One line of the history: an item going to or coming from one peer.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Sync {
     pub copied_at: i64,
     /// `None` if the peer was removed.
     pub peer: Option<String>,
     pub sent: bool,
+    /// Whether it was sent by hand.
+    pub manual: bool,
     pub kind: String,
+    /// The name of a file, or of the first one.
+    pub name: Option<String>,
     pub size: u64,
     pub status: String,
     pub reason: Option<String>,
@@ -57,7 +66,7 @@ impl Db {
     pub fn next_to_send(&self, peer: i64) -> Result<Option<Offer>> {
         self.lock()
             .prepare_cached(&format!(
-                "SELECT id, copied_at, parts FROM deliveries JOIN items ON id = item_id
+                "SELECT {OFFER} FROM deliveries JOIN items ON id = item_id
                  WHERE peer_id = ?1 AND {UNSENT}
                  ORDER BY copied_at, items.rowid LIMIT 1"
             ))?
@@ -101,20 +110,54 @@ impl Db {
         }
         let mut query = db.prepare(
             "SELECT * FROM (
-                 SELECT copied_at, name, 1, kind, size, status, reason, items.rowid AS number
+                 SELECT copied_at, peers.name AS peer, 1, manual, kind, items.name, size, status,
+                        reason, items.rowid AS number
                  FROM deliveries
                  JOIN items ON items.id = item_id
                  JOIN peers ON peers.id = peer_id
                  UNION ALL
-                 SELECT copied_at, name, 0, kind, size, 'received',
+                 SELECT copied_at, peers.name, 0, manual, kind, items.name, size, 'received',
                         iif(used_at IS NULL, 'not on the clipboard yet', NULL), items.rowid
                  FROM items LEFT JOIN peers ON peers.id = from_peer WHERE NOT own
+                 UNION ALL
+                 SELECT time, peers.name, sent, 1, kind, transfers.name, size,
+                        CASE WHEN reason IS NOT NULL THEN 'failed'
+                             WHEN sent THEN 'sent' ELSE 'received' END,
+                        reason, transfers.rowid
+                 FROM transfers LEFT JOIN peers ON peers.id = peer_id
              )
-             WHERE (?1 IS NULL OR name = ?1) AND (?2 IS NULL OR status = ?2)
-             ORDER BY copied_at DESC, number DESC, name LIMIT ?3",
+             WHERE (?1 IS NULL OR peer = ?1) AND (?2 IS NULL OR status = ?2)
+             ORDER BY copied_at DESC, number DESC, peer LIMIT ?3",
         )?;
         let rows = query.query_map(params![peer, status.map(Status::name), limit], read)?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+}
+
+impl Db {
+    /// Records something sent by hand to or from a peer. `problem` says why it did not arrive.
+    pub fn add_transfer(
+        &self,
+        peer: i64,
+        sent: bool,
+        parts: &[Part],
+        problem: Option<&str>,
+    ) -> Result<()> {
+        let size = parts.iter().map(|part| part.size as i64).sum::<i64>();
+        self.lock().execute(
+            "INSERT INTO transfers (peer_id, sent, kind, name, size, time, reason)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                peer,
+                sent,
+                protocol::kind(parts),
+                protocol::name(parts),
+                size,
+                now_ms(),
+                problem
+            ],
+        )?;
+        Ok(())
     }
 }
 
@@ -146,9 +189,11 @@ fn read(row: &Row) -> rusqlite::Result<Sync> {
         copied_at: row.get(0)?,
         peer: row.get(1)?,
         sent: row.get(2)?,
-        kind: row.get(3)?,
-        size: row.get::<_, i64>(4)? as u64,
-        status: row.get(5)?,
-        reason: row.get(6)?,
+        manual: row.get(3)?,
+        kind: row.get(4)?,
+        name: row.get(5)?,
+        size: row.get::<_, i64>(6)? as u64,
+        status: row.get(7)?,
+        reason: row.get(8)?,
     })
 }

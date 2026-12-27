@@ -80,6 +80,7 @@ async fn an_expired_code_fails() {
         Arc::new(Health::new(node.clone(), Box::new(b.machine.clone()))),
         Arc::new(Delivery::new(node.clone(), Arc::new(b.client()))),
         Arc::new(Replay::new(node.clone(), Arc::new(board))),
+        Arc::default(),
     ));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();

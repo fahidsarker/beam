@@ -1,5 +1,7 @@
 //! The background program: watches the clipboard, answers peers and commands.
 
+use std::ffi::OsStr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,24 +9,32 @@ use anyhow::{Context, Result};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc::UnboundedReceiver;
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet, spawn_blocking};
+use tokio::time::timeout;
 
+use crate::cache::Keep;
 use crate::cleanup;
 use crate::client::Client;
 use crate::clipboard::replay::Replay;
-use crate::clipboard::{Board, Clipboard, Copied};
-use crate::config::{Home, Size};
+use crate::clipboard::{Board, Clipboard, Content, Copied};
+use crate::config::Home;
+use crate::content::files::{self, Snapshot};
 use crate::control;
 use crate::delivery::{Delivery, Event};
 use crate::health::{Health, Machine};
 use crate::node::Node;
 use crate::presence;
 use crate::protocol::Offer;
+use crate::receiving::Inbox;
 use crate::server::Server;
 use crate::util;
 
 /// The log is emptied at startup once it is larger than this.
 const MAX_LOG: u64 = 5_000_000;
+
+/// How long copied files may take to be read. It takes forever if macOS asks for permission and
+/// nobody answers, and later copies have to wait.
+const FILE_ACCESS: Duration = Duration::from_secs(30);
 
 /// A running background program. Dropping it stops everything.
 pub struct Daemon {
@@ -46,17 +56,23 @@ impl Daemon {
         let replay = Arc::new(Replay::new(node.clone(), board.clone()));
         let health = Arc::new(Health::new(node.clone(), machine));
         let delivery = Arc::new(Delivery::new(node.clone(), client));
+        let inbox = Arc::new(Inbox::default());
+        node.cache.remove_drafts()?;
         let server = Arc::new(Server::new(
             node.clone(),
             health.clone(),
             delivery.clone(),
             replay.clone(),
+            inbox.clone(),
         ));
         let parts = control::Parts {
             node: node.clone(),
             server: server.clone(),
             delivery: delivery.clone(),
             replay: replay.clone(),
+            board: board.clone(),
+            health: health.clone(),
+            inbox,
         };
 
         let mut tasks = JoinSet::new();
@@ -98,8 +114,7 @@ async fn send_copies(
     mut copies: UnboundedReceiver<Copied>,
 ) -> Result<()> {
     while let Some(copied) = copies.recv().await {
-        let node = node.clone();
-        match tokio::task::spawn_blocking(move || keep_copy(&node, copied)).await? {
+        match keep_copy(node.clone(), copied).await {
             Ok(()) => delivery.tell_all(Event::Copied),
             Err(error) => tracing::error!("can't send a copied item: {error:#}"),
         }
@@ -110,29 +125,75 @@ async fn send_copies(
 }
 
 /// Queues a copied item for every peer.
-fn keep_copy(node: &Node, copied: Copied) -> Result<()> {
-    let offer = Offer {
-        id: hex::encode(util::random::<16>()),
-        copied_at: copied.at,
-        parts: copied.content.parts(),
-        manual: false,
-    };
-    let (size, limit) = (offer.size(), node.config.max_item_size);
-    if size > limit.0 {
-        tracing::warn!(
-            "a copied item was not sent: {} is over the {limit} limit",
-            Size(size)
-        );
-        return Ok(());
+async fn keep_copy(node: Arc<Node>, copied: Copied) -> Result<()> {
+    let at = copied.at;
+    match copied.content {
+        Content::Data(formats) => {
+            spawn_blocking(move || {
+                let offer = Offer::new(at, formats.parts(), false);
+                let limit = node.config.max_item_size;
+                if offer.size() > limit.0 {
+                    return skip(&node, &offer, &files::over_limit(limit));
+                }
+                add(&node, &offer, Keep::Data(&formats.into_bytes()))
+            })
+            .await?
+        }
+        Content::Files(paths) => {
+            let (keeper, copied) = (node.clone(), paths.clone());
+            let snapshot = spawn_blocking(move || {
+                let limit = keeper.config.max_item_size;
+                files::snapshot(&keeper.cache, &copied, limit)
+            });
+            let snapshot = in_time(snapshot, &paths, FILE_ACCESS).await?;
+            spawn_blocking(move || {
+                for (part, reason) in snapshot.left_out {
+                    skip(&node, &Offer::new(at, vec![part], false), &reason)?;
+                }
+                match snapshot.kept {
+                    // Added last, so it counts as what is on the clipboard.
+                    Some((draft, part)) => {
+                        let offer = Offer::new(at, vec![part], false);
+                        add(&node, &offer, Keep::Files(draft))
+                    }
+                    None => Ok(()),
+                }
+            })
+            .await?
+        }
     }
-    let kind = copied.content.kind();
-    if !node
-        .cache
-        .add_copy(&offer, kind, &copied.content.into_bytes())?
-    {
+}
+
+/// Gives up on a snapshot that takes too long, so that it can't hold up later copies.
+async fn in_time(
+    snapshot: JoinHandle<Result<Snapshot>>,
+    paths: &[PathBuf],
+    limit: Duration,
+) -> Result<Snapshot> {
+    // If it finishes later after all, it is dropped, which removes its files.
+    if let Ok(snapshot) = timeout(limit, snapshot).await {
+        return snapshot?;
+    }
+    let names: Vec<_> = paths.iter().filter_map(|path| path.file_name()).collect();
+    let names: Vec<_> = names.into_iter().map(OsStr::to_owned).collect();
+    let reason = "it took too long to read. If macOS asks whether ipclip may read it, allow it, \
+                  then copy it again. See: ipclip doctor";
+    Ok(Snapshot {
+        kept: None,
+        left_out: vec![(files::named(&names, 0), reason.into())],
+    })
+}
+
+fn add(node: &Node, offer: &Offer, content: Keep) -> Result<()> {
+    if !node.cache.add_copy(offer, content)? {
         tracing::warn!("a copied item was not sent: the cache is full");
     }
     Ok(())
+}
+
+fn skip(node: &Node, offer: &Offer, reason: &str) -> Result<()> {
+    tracing::info!("a copied item was not sent: {reason}");
+    node.cache.add_skipped(offer, reason)
 }
 
 /// Runs the background program until it is told to stop.
@@ -151,7 +212,7 @@ pub async fn run(home: &Home) -> Result<()> {
     let listener = TcpListener::bind(place)
         .await
         .with_context(|| format!("can't listen on port {}", node.config.port))?;
-    let clipboard = Box::new(crate::clipboard::macos::MacClipboard::new()?);
+    let clipboard = Box::new(crate::clipboard::macos::MacClipboard::default());
     let mut terminate = signal(SignalKind::terminate())?;
     let machine = Box::new(crate::health::macos::Mac);
     let mut daemon = Daemon::start(home, node, listener, clipboard, machine).await?;
@@ -163,4 +224,41 @@ pub async fn run(home: &Home) -> Result<()> {
     }
     tracing::info!("ipclip stopped");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::eventually;
+
+    #[tokio::test]
+    async fn files_that_nobody_allows_to_be_read_are_given_up() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = Home::open(Some(temp.path().join("home"))).unwrap();
+        let node = Arc::new(Node::open(&home).unwrap());
+        let path = temp.path().join("report.pdf");
+        std::fs::write(&path, "x").unwrap();
+        let paths = [path];
+        let (answer, answered) = std::sync::mpsc::channel();
+        let (keeper, copied) = (node.clone(), paths.to_vec());
+        let snapshot = spawn_blocking(move || {
+            answered.recv()?;
+            files::snapshot(&keeper.cache, &copied, keeper.config.max_item_size)
+        });
+        let given_up = in_time(snapshot, &paths, Duration::from_millis(10)).await;
+        let given_up = given_up.unwrap();
+        assert!(given_up.kept.is_none());
+        let (part, reason) = &given_up.left_out[0];
+        assert_eq!(part.name.as_deref(), Some("report.pdf"));
+        assert!(reason.contains("ipclip doctor"));
+
+        // The user allows it later. The copy is not needed any more.
+        answer.send(()).unwrap();
+        drop(answer);
+        eventually("removing the late copy", || {
+            Arc::strong_count(&node) == 1
+                && files::contents(node.cache.folder()).unwrap().is_empty()
+        })
+        .await;
+    }
 }

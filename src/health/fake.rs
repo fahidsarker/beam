@@ -1,6 +1,6 @@
 //! A computer whose battery and disk are set by tests.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -34,5 +34,9 @@ impl Machine for FakeMachine {
 
     fn free_space(&self, _: &Path) -> Result<u64> {
         Ok(self.0.lock().unwrap().1)
+    }
+
+    fn protected_folders(&self) -> Vec<PathBuf> {
+        vec!["/usr".into(), "/no/such/folder".into()]
     }
 }

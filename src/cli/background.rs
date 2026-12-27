@@ -7,9 +7,11 @@ use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use serde_json::json;
 use tokio::time::sleep;
 
-use super::ago;
+use super::peers::as_json;
+use super::{ago, print_json};
 use crate::config::{Config, Home};
 use crate::control;
 use crate::db::{Db, Peer};
@@ -57,7 +59,7 @@ pub async fn stop(home: &Home, service: &impl Service) -> Result<()> {
 }
 
 /// Stops the background program. Returns whether it was set up.
-async fn halt(home: &Home, service: &impl Service) -> Result<bool> {
+pub async fn halt(home: &Home, service: &impl Service) -> Result<bool> {
     let was_set_up = service.stop()?;
     if let Some(running) = control::status(home).await? {
         bail!(
@@ -77,7 +79,7 @@ pub async fn restart(home: &Home, service: &impl Service) -> Result<()> {
 }
 
 /// Explains a port conflict here, where the user sees it, instead of in the log.
-fn check_port(config: &Config) -> Result<()> {
+pub fn check_port(config: &Config) -> Result<()> {
     let port = config.port;
     match TcpListener::bind((config.listen, port)) {
         Ok(_) => Ok(()),
@@ -110,9 +112,22 @@ fn port_owner(port: u16) -> Option<String> {
     Some(format!("{} (process {})", field('c')?, field('p')?))
 }
 
-pub async fn status(home: &Home) -> Result<()> {
+pub async fn status(home: &Home, json: bool) -> Result<()> {
     let config = Config::load(home)?;
-    match control::status(home).await? {
+    let running = control::status(home).await?;
+    let db = Db::open(home)?;
+    if json {
+        let peers = db.peers()?;
+        let peers: Result<Vec<_>> = peers.iter().map(|peer| as_json(&db, peer)).collect();
+        return print_json(&json!({
+            "name": config.name,
+            "running": running,
+            "encryption": config.encryption,
+            "paused": db.paused()?,
+            "peers": peers?,
+        }));
+    }
+    match running {
         Some(running) => {
             println!(
                 "ipclip {} is running (process {})",
@@ -127,7 +142,6 @@ pub async fn status(home: &Home) -> Result<()> {
         "Encryption: {}",
         if config.encryption { "on" } else { "off" }
     );
-    let db = Db::open(home)?;
     if db.paused()? {
         println!("Syncing:    paused. Continue with: ipclip resume");
     }
@@ -153,7 +167,7 @@ pub async fn status(home: &Home) -> Result<()> {
     Ok(())
 }
 
-fn clock_warning(peer: &Peer) -> Option<String> {
+pub fn clock_warning(peer: &Peer) -> Option<String> {
     let offset = peer.clock_offset_ms;
     if offset.saturating_abs() <= CLOCK_WARNING_MS {
         return None;

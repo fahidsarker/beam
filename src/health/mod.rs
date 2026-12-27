@@ -6,12 +6,13 @@ pub mod fake;
 #[cfg(target_os = "macos")]
 pub mod macos;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use anyhow::Result;
-use tokio::time::sleep;
+use serde::{Deserialize, Serialize};
+use tokio::time::{sleep, timeout};
 
 use crate::delivery::{Delivery, Event};
 use crate::node::Node;
@@ -22,6 +23,12 @@ const CHECK_EVERY: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(30)
 };
+
+/// How long to wait for the system to say whether a folder can be read.
+const ACCESS_ANSWER: Duration = Duration::from_secs(2);
+
+/// Why something is declined when the disk is almost full.
+pub const LOW_SPACE: &str = "low disk space";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Battery {
@@ -35,6 +42,18 @@ pub trait Machine: Send + Sync + 'static {
     fn battery(&self) -> Option<Battery>;
     /// The free space, in bytes, on the disk that holds this folder.
     fn free_space(&self, folder: &Path) -> Result<u64>;
+    /// The folders that programs may only read if the user allows it.
+    fn protected_folders(&self) -> Vec<PathBuf>;
+}
+
+/// Whether this program may read a folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Access {
+    Allowed,
+    Denied,
+    /// The system is asking the user.
+    Waiting,
 }
 
 pub struct Health {
@@ -79,14 +98,40 @@ impl Health {
         {
             return Ok(Some("low battery"));
         }
-        let free = self.machine.free_space(self.node.cache.folder())?;
-        if free.saturating_sub(size) < config.min_free_space.0 {
-            return Ok(Some("low disk space"));
+        self.space_problem(size)
+    }
+
+    /// Why an item of this size doesn't fit in the cache right now, if it doesn't.
+    pub fn space_problem(&self, size: u64) -> Result<Option<&'static str>> {
+        if self.is_low_on_space(self.node.cache.folder(), size)? {
+            return Ok(Some(LOW_SPACE));
         }
         if !self.node.cache.has_room(size)? {
             return Ok(Some("its cache is full"));
         }
         Ok(None)
+    }
+
+    /// Whether saving `size` bytes in this folder would leave too little free space.
+    pub fn is_low_on_space(&self, folder: &Path, size: u64) -> Result<bool> {
+        let free = self.machine.free_space(folder)?;
+        Ok(free.saturating_sub(size) < self.node.config.min_free_space.0)
+    }
+
+    /// Finds out which folders ipclip may read, which can make the system ask the user.
+    pub async fn folder_access(&self) -> Vec<(PathBuf, Access)> {
+        let mut found = Vec::new();
+        for folder in self.machine.protected_folders() {
+            let path = folder.clone();
+            let look = tokio::task::spawn_blocking(move || std::fs::read_dir(path).is_ok());
+            let access = match timeout(ACCESS_ANSWER, look).await {
+                Ok(Ok(true)) => Access::Allowed,
+                Ok(_) => Access::Denied,
+                Err(_) => Access::Waiting,
+            };
+            found.push((folder, access));
+        }
+        found
     }
 
     fn declined(&self) -> MutexGuard<'_, Option<u64>> {

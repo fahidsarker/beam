@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
 
-use super::ago;
+use super::{ago, count, print_json, readable_size};
 use crate::config::Home;
 use crate::control::{Ask, Connection, Contacted};
 use crate::db::{Db, Status};
@@ -24,6 +24,9 @@ pub struct Syncs {
     /// How many items to show
     #[arg(short = 'n', long, default_value_t = 20)]
     lines: u32,
+    /// Print as JSON. Times are in milliseconds since 1970
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Subcommand)]
@@ -51,6 +54,9 @@ pub fn run(home: &Home, syncs: Syncs) -> Result<()> {
 
 fn list(home: &Home, syncs: &Syncs) -> Result<()> {
     let found = Db::open(home)?.syncs(syncs.peer.as_deref(), syncs.status, syncs.lines)?;
+    if syncs.json {
+        return print_json(&found);
+    }
     if found.is_empty() {
         println!("Nothing to show yet.");
         return Ok(());
@@ -63,10 +69,18 @@ fn list(home: &Home, syncs: &Syncs) -> Result<()> {
             format!("{} {peer}", if sync.sent { "to" } else { "from" }),
             sync.kind,
             readable_size(sync.size),
-            match sync.reason {
-                Some(reason) => format!("{}: {reason}", sync.status),
-                None => sync.status,
-            },
+            [
+                sync.status,
+                if sync.manual {
+                    " by hand".into()
+                } else {
+                    String::new()
+                },
+                sync.reason
+                    .map_or(String::new(), |reason| format!(": {reason}")),
+                sync.name.map_or(String::new(), |name| format!(" ({name})")),
+            ]
+            .concat(),
         ));
     }
     let width = rows.iter().map(|row| row.1.len()).max().unwrap_or(0).max(4);
@@ -145,19 +159,4 @@ pub fn cleanup(home: &Home) -> Result<()> {
         readable_size(freed)
     );
     Ok(())
-}
-
-fn count(number: usize, one: &str, many: &str) -> String {
-    format!("{number} {}", if number == 1 { one } else { many })
-}
-
-/// A rounded size, like `1.2MB`.
-fn readable_size(bytes: u64) -> String {
-    let size = bytes as f64;
-    match bytes {
-        ..1_000 => format!("{bytes}B"),
-        1_000..1_000_000 => format!("{:.1}KB", size / 1e3),
-        1_000_000..1_000_000_000 => format!("{:.1}MB", size / 1e6),
-        _ => format!("{:.1}GB", size / 1e9),
-    }
 }

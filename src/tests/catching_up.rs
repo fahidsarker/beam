@@ -29,7 +29,7 @@ impl TestDevice {
         statuses.collect()
     }
 
-    async fn sync(&self, peer: Option<&str>) -> Vec<Contacted> {
+    pub async fn sync(&self, peer: Option<&str>) -> Vec<Contacted> {
         let mut connection = Connection::open(&self.home).await.unwrap().unwrap();
         let peer = peer.map(str::to_owned);
         connection.send(&Ask::Sync { peer }).await.unwrap();

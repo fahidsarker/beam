@@ -5,6 +5,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::util::random;
+
 pub const PAIR: &str = "/v1/pair";
 pub const HELLO: &str = "/v1/hello";
 pub const CLIPS: &str = "/v1/clips";
@@ -42,6 +44,9 @@ pub enum Refusal {
     NotOffered,
     /// The content did not arrive completely. Sending it again may work.
     Interrupted,
+    /// Something sent by hand could not be received. Says what the device did, like "stopped
+    /// receiving".
+    Declined(String),
     Invalid(String),
     Failed,
 }
@@ -54,6 +59,7 @@ impl fmt::Display for Refusal {
             Self::EncryptionRequired => f.write_str("it only accepts encrypted data"),
             Self::NotOffered => f.write_str("it did not expect this item"),
             Self::Interrupted => f.write_str("the connection was interrupted"),
+            Self::Declined(reason) => write!(f, "it {reason}"),
             Self::Invalid(reason) => write!(f, "the request was not valid: {reason}"),
             Self::Failed => f.write_str("something went wrong there, see `ipclip logs` on it"),
         }
@@ -73,6 +79,11 @@ pub struct Hello {
 #[serde(rename_all = "snake_case")]
 pub enum Format {
     Text,
+    Html,
+    Rtf,
+    Png,
+    /// Files and folders, as a tar stream. Never combined with other parts.
+    Files,
     /// Sent by a newer version. Ignored, as long as there is another part to use.
     #[serde(other)]
     Unknown,
@@ -82,7 +93,44 @@ pub enum Format {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Part {
     pub format: Format,
+    /// The number of bytes. For files, their total size without the archive around them.
     pub size: u64,
+    /// What to call the files in the history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// How many files, folders and links the archive holds.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub entries: u64,
+}
+
+/// More than the archive needs for the details of one file, with the longest possible names.
+const MAX_ENTRY_DETAILS: u64 = 8 * 1024;
+const MAX_NAME: usize = 100;
+
+impl Part {
+    pub fn data(format: Format, size: u64) -> Self {
+        Self {
+            format,
+            size,
+            name: None,
+            entries: 0,
+        }
+    }
+
+    /// The most bytes it can take on the way.
+    fn max_length(&self) -> u64 {
+        match self.format {
+            // One entry more, for the end of the archive.
+            Format::Files => (self.entries.saturating_add(1))
+                .saturating_mul(MAX_ENTRY_DETAILS)
+                .saturating_add(self.size),
+            _ => self.size,
+        }
+    }
+}
+
+fn is_zero(number: &u64) -> bool {
+    *number == 0
 }
 
 /// Offered before the content, so nothing large is uploaded only to be declined.
@@ -96,12 +144,81 @@ pub struct Offer {
 }
 
 impl Offer {
+    /// A new item with its own ID.
+    pub fn new(copied_at: i64, parts: Vec<Part>, manual: bool) -> Self {
+        Self {
+            id: hex::encode(random::<16>()),
+            copied_at,
+            parts,
+            manual,
+        }
+    }
+
     pub fn size(&self) -> u64 {
-        self.parts
-            .iter()
-            .fold(0, |total, part| total.saturating_add(part.size))
+        total(&self.parts, |part| part.size)
+    }
+
+    /// The most bytes its content can take on the way.
+    pub fn max_length(&self) -> u64 {
+        total(&self.parts, Part::max_length)
+    }
+
+    /// Whether this version can do something with it.
+    pub fn is_usable(&self) -> bool {
+        match files(&self.parts) {
+            Some(files) => files.entries > 0,
+            None => {
+                let formats = || self.parts.iter().map(|part| part.format);
+                let usable = |part: &Part| {
+                    matches!(part.format, Format::Text | Format::Png) && part.size > 0
+                };
+                !formats().any(|format| format == Format::Files) && self.parts.iter().any(usable)
+            }
+        }
+    }
+
+    /// Removes what could upset a terminal from the names.
+    pub fn clean_names(&mut self) {
+        for name in self.parts.iter_mut().filter_map(|part| part.name.as_mut()) {
+            let clean = name.chars().filter(|c| !c.is_control());
+            *name = clean.take(MAX_NAME).collect();
+        }
     }
 }
+
+fn total(parts: &[Part], size: impl Fn(&Part) -> u64) -> u64 {
+    parts
+        .iter()
+        .fold(0, |total, part| total.saturating_add(size(part)))
+}
+
+/// The files, if that is what these parts are.
+pub fn files(parts: &[Part]) -> Option<&Part> {
+    match parts {
+        [part] if part.format == Format::Files => Some(part),
+        _ => None,
+    }
+}
+
+/// The word for an item in the history.
+pub fn kind(parts: &[Part]) -> &'static str {
+    let has = |format| parts.iter().any(|part| part.format == format);
+    if has(Format::Files) {
+        "files"
+    } else if has(Format::Text) {
+        "text"
+    } else {
+        "image"
+    }
+}
+
+/// The name of an item in the history, if it has one.
+pub fn name(parts: &[Part]) -> Option<&str> {
+    files(parts)?.name.as_deref()
+}
+
+/// Why something sent by hand is declined unless `ipclip receive` runs.
+pub const NOT_RECEIVING: &str = "not receiving";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -151,5 +268,37 @@ mod tests {
         let parts: Vec<Part> = serde_json::from_str(parts).unwrap();
         assert_eq!(parts[0].format, Format::Text);
         assert_eq!(parts[1].format, Format::Unknown);
+    }
+
+    #[test]
+    fn only_items_with_something_to_use_are_usable() {
+        let usable = |parts: &[Part]| Offer::new(0, parts.to_vec(), false).is_usable();
+        let part = Part::data;
+        let files = |entries| Part {
+            entries,
+            ..part(Format::Files, 0)
+        };
+        assert!(usable(&[part(Format::Text, 1), part(Format::Html, 9)]));
+        assert!(usable(&[part(Format::Png, 1)]));
+        // An empty file is still a file.
+        assert!(usable(&[files(1)]));
+        assert!(!usable(&[files(0)]));
+        assert!(!usable(&[files(1), part(Format::Text, 1)]));
+        assert!(!usable(&[part(Format::Html, 1)]));
+        assert!(!usable(&[part(Format::Text, 0)]));
+        assert!(!usable(&[]));
+    }
+
+    #[test]
+    fn names_cannot_upset_the_terminal() {
+        let part = Part {
+            name: Some(format!("a\x1b[2J\n{}", "b".repeat(500))),
+            ..Part::data(Format::Files, 1)
+        };
+        let mut offer = Offer::new(0, vec![part], false);
+        offer.clean_names();
+        let name = name(&offer.parts).unwrap();
+        assert!(name.starts_with("a[2Jbbb"));
+        assert_eq!(name.len(), MAX_NAME);
     }
 }

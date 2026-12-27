@@ -9,6 +9,7 @@ pub mod cli;
 mod client;
 mod clipboard;
 mod config;
+mod content;
 mod control;
 mod crypto;
 mod daemon;
@@ -19,6 +20,7 @@ mod net;
 mod node;
 mod presence;
 mod protocol;
+mod receiving;
 mod server;
 mod service;
 #[cfg(test)]

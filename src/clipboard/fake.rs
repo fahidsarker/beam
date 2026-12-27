@@ -1,10 +1,12 @@
 //! An in-memory clipboard for tests.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 
 use super::{Clipboard, Content, Found};
+use crate::protocol::Format;
 
 #[derive(Clone, Default)]
 pub struct FakeClipboard(Arc<Mutex<Fake>>);
@@ -12,49 +14,80 @@ pub struct FakeClipboard(Arc<Mutex<Fake>>);
 #[derive(Default)]
 struct Fake {
     count: i64,
-    text: String,
+    content: Option<Content>,
     tag: Option<String>,
     concealed: bool,
     change_during_read: bool,
     /// Everything ipclip wrote, oldest first.
-    written: Vec<String>,
+    written: Vec<Content>,
 }
 
 impl FakeClipboard {
     pub fn copy(&self, text: &str) {
-        self.set(text, None, false);
+        self.copy_content(Content::text(text));
+    }
+
+    pub fn copy_files(&self, paths: &[PathBuf]) {
+        self.copy_content(Content::Files(paths.to_vec()));
+    }
+
+    pub fn copy_content(&self, content: Content) {
+        self.set(Some(content), None, false);
     }
 
     pub fn copy_concealed(&self, text: &str) {
-        self.set(text, None, true);
+        self.set(Some(Content::text(text)), None, true);
     }
 
     pub fn clear(&self) {
-        self.set("", None, false);
+        self.set(None, None, false);
     }
 
     pub fn change_during_next_read(&self) {
         self.0.lock().unwrap().change_during_read = true;
     }
 
+    pub fn content(&self) -> Option<Content> {
+        self.0.lock().unwrap().content.clone()
+    }
+
     pub fn text(&self) -> String {
-        self.0.lock().unwrap().text.clone()
+        self.content().as_ref().map(describe).unwrap_or_default()
     }
 
+    /// The text, or the locations of the files, of everything ipclip wrote.
     pub fn written(&self) -> Vec<String> {
-        self.0.lock().unwrap().written.clone()
+        let fake = self.0.lock().unwrap();
+        fake.written.iter().map(describe).collect()
     }
 
-    fn set(&self, text: &str, tag: Option<String>, concealed: bool) {
+    fn set(&self, content: Option<Content>, tag: Option<String>, concealed: bool) {
         let mut fake = self.0.lock().unwrap();
         fake.count += 1;
-        fake.text = text.to_owned();
+        fake.content = content;
         fake.tag = tag;
         fake.concealed = concealed;
     }
 }
 
+pub fn describe(content: &Content) -> String {
+    match content {
+        Content::Data(formats) => {
+            let text = formats.get(Format::Text).unwrap_or(b"an image");
+            String::from_utf8_lossy(text).into_owned()
+        }
+        Content::Files(paths) => {
+            let paths: Vec<_> = paths.iter().map(|path| path.to_string_lossy()).collect();
+            paths.join(", ")
+        }
+    }
+}
+
 impl Clipboard for FakeClipboard {
+    fn problem(&self) -> Option<&'static str> {
+        None
+    }
+
     fn change_count(&self) -> i64 {
         self.0.lock().unwrap().count
     }
@@ -67,20 +100,18 @@ impl Clipboard for FakeClipboard {
         if fake.concealed {
             return Ok(Found::Skipped("concealed"));
         }
-        if fake.text.is_empty() {
-            return Ok(Found::Nothing);
-        }
-        Ok(Found::Content {
-            content: Content {
-                text: fake.text.clone(),
+        Ok(match &fake.content {
+            None => Found::Nothing,
+            Some(content) => Found::Content {
+                content: content.clone(),
+                tag: fake.tag.clone(),
             },
-            tag: fake.tag.clone(),
         })
     }
 
     fn write(&self, content: &Content, tag: &str) -> Result<()> {
-        self.set(&content.text, Some(tag.to_owned()), false);
-        self.0.lock().unwrap().written.push(content.text.clone());
+        self.set(Some(content.clone()), Some(tag.to_owned()), false);
+        self.0.lock().unwrap().written.push(content.clone());
         Ok(())
     }
 }

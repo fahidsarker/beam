@@ -6,11 +6,13 @@ pub mod fake;
 pub mod macos;
 pub mod replay;
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use ring::digest::{self, Digest};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::Instant;
@@ -18,45 +20,91 @@ use tokio::time::Instant;
 use crate::protocol::{Format, Part};
 use crate::util::now_ms;
 
-/// What was copied, in every form ipclip can carry. For now that is plain text.
+/// What was copied.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Content {
-    pub text: String,
+pub enum Content {
+    Data(Formats),
+    /// Files and folders, by their location.
+    Files(Vec<PathBuf>),
 }
 
+/// The same thing in every format ipclip can carry, like formatted and plain text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Formats(Vec<(Format, Vec<u8>)>);
+
 impl Content {
-    pub fn kind(&self) -> &'static str {
-        "text"
+    pub fn text(text: &str) -> Self {
+        Self::Data(Formats(vec![(Format::Text, text.into())]))
+    }
+
+    /// Recognizes the content, also when an app put only its plain text back on the clipboard.
+    fn fingerprint(&self) -> Digest {
+        let mut hash = digest::Context::new(&digest::SHA256);
+        match self {
+            Self::Data(formats) => match formats.get(Format::Text) {
+                Some(text) => hash.update(text),
+                None => formats.0.iter().for_each(|(_, data)| hash.update(data)),
+            },
+            Self::Files(paths) => {
+                for path in paths {
+                    hash.update(path.as_os_str().as_encoded_bytes());
+                    hash.update(b"\0");
+                }
+            }
+        }
+        hash.finish()
+    }
+}
+
+impl Formats {
+    /// Leaves out empty formats. Returns `None` if nothing is left to use.
+    pub fn new(mut formats: Vec<(Format, Vec<u8>)>) -> Option<Self> {
+        formats.retain(|(_, data)| !data.is_empty());
+        let formats = Self(formats);
+        let is_usable = formats.get(Format::Text).is_some() || formats.get(Format::Png).is_some();
+        is_usable.then_some(formats)
+    }
+
+    pub fn get(&self, format: Format) -> Option<&[u8]> {
+        let mut formats = self.0.iter();
+        let (_, data) = formats.find(|(this, _)| *this == format)?;
+        Some(data)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (Format, &[u8])> {
+        self.0.iter().map(|(format, data)| (*format, &data[..]))
     }
 
     pub fn parts(&self) -> Vec<Part> {
-        vec![Part {
-            format: Format::Text,
-            size: self.text.len() as u64,
-        }]
+        self.iter()
+            .map(|(format, data)| Part::data(format, data.len() as u64))
+            .collect()
     }
 
     pub fn into_bytes(self) -> Vec<u8> {
-        self.text.into_bytes()
+        let mut data = self.0.into_iter().map(|(_, data)| data);
+        let mut all = data.next().unwrap_or_default();
+        data.for_each(|data| all.extend(data));
+        all
     }
 
     /// Reads content sent by a peer, ignoring parts this version doesn't know.
     pub fn from_parts(parts: &[Part], mut data: &[u8]) -> Result<Self> {
-        let mut text = None;
+        let mut formats = Vec::new();
         for part in parts {
             let Some((this, rest)) = data.split_at_checked(part.size as usize) else {
                 bail!("the content is shorter than announced");
             };
             data = rest;
-            if part.format == Format::Text {
-                text = Some(std::str::from_utf8(this)?.to_owned());
+            match part.format {
+                Format::Files | Format::Unknown => continue,
+                Format::Text => drop(std::str::from_utf8(this)?),
+                Format::Html | Format::Rtf | Format::Png => {}
             }
+            formats.push((part.format, this.to_vec()));
         }
         ensure!(data.is_empty(), "the content is longer than announced");
-        match text {
-            Some(text) if !text.is_empty() => Ok(Self { text }),
-            _ => bail!("there is no text in it"),
-        }
+        Self::new(formats).context("there is no text or image in it")
     }
 }
 
@@ -76,6 +124,8 @@ pub enum Found {
 
 /// The operating system's clipboard.
 pub trait Clipboard: Send + Sync + 'static {
+    /// Why the system keeps ipclip from reading the clipboard, if it does.
+    fn problem(&self) -> Option<&'static str>;
     /// A number that changes whenever the clipboard does.
     fn change_count(&self) -> i64;
     fn read(&self) -> Result<Found>;
@@ -111,9 +161,14 @@ struct State {
     /// The change count that was last dealt with.
     seen: i64,
     /// The last item written here, until the user copies something else.
-    ours: Option<(String, Content)>,
+    ours: Option<Ours>,
     /// What the user copied last, unless something of ours replaced it.
     user_copy: Option<UserCopy>,
+}
+
+struct Ours {
+    id: String,
+    content: Digest,
 }
 
 impl Board {
@@ -147,18 +202,26 @@ impl Board {
 
     /// Puts an item on the clipboard, replacing `expected`. Returns false if the user copied
     /// something else in the meantime. May block.
-    pub fn write(&self, id: &str, content: Content, expected: Option<UserCopy>) -> Result<bool> {
+    pub fn write(&self, id: &str, content: &Content, expected: Option<UserCopy>) -> Result<bool> {
         let mut state = self.lock();
         self.check(&mut state);
         // The second part is a change that `check` could not read yet.
         if state.user_copy != expected || state.seen != self.clipboard.change_count() {
             return Ok(false);
         }
-        self.clipboard.write(&content, id)?;
+        self.clipboard.write(content, id)?;
         state.seen = self.clipboard.change_count();
-        state.ours = Some((id.to_owned(), content));
+        state.ours = Some(Ours {
+            id: id.to_owned(),
+            content: content.fingerprint(),
+        });
         state.user_copy = None;
         Ok(true)
+    }
+
+    /// Why the clipboard can't be read, if that is so.
+    pub fn problem(&self) -> Option<&'static str> {
+        self.clipboard.problem()
     }
 
     /// What the user copied, if it is still on the clipboard. May block.
@@ -187,11 +250,11 @@ impl Board {
         match found {
             Ok(Found::Content { content, tag }) => {
                 // Some apps rewrite the clipboard after every change, with or without our tag.
-                let ours = state
-                    .ours
-                    .as_ref()
-                    .is_some_and(|(id, ours)| tag.as_ref() == Some(id) || content == *ours);
-                if ours {
+                let is_ours = state.ours.as_ref().is_some_and(|ours| {
+                    tag.as_ref() == Some(&ours.id)
+                        || content.fingerprint().as_ref() == ours.content.as_ref()
+                });
+                if is_ours {
                     return;
                 }
                 let _ = self.copies.send(Copied { content, at });
@@ -213,11 +276,11 @@ impl Board {
 
 #[cfg(test)]
 mod tests {
-    use super::fake::FakeClipboard;
+    use super::fake::{FakeClipboard, describe};
     use super::*;
 
     fn text(text: &str) -> Content {
-        Content { text: text.into() }
+        Content::text(text)
     }
 
     fn setup() -> (FakeClipboard, Board, UnboundedReceiver<Copied>) {
@@ -233,11 +296,14 @@ mod tests {
 
     fn write(board: &Board, id: &str, content: &str) {
         let expected = board.user_copy();
-        assert!(board.write(id, text(content), expected).unwrap());
+        assert!(board.write(id, &text(content), expected).unwrap());
     }
 
     fn next(copies: &mut UnboundedReceiver<Copied>) -> Option<String> {
-        copies.try_recv().ok().map(|copied| copied.content.text)
+        copies
+            .try_recv()
+            .ok()
+            .map(|copied| describe(&copied.content))
     }
 
     #[test]
@@ -277,7 +343,7 @@ mod tests {
     fn a_copy_made_just_before_an_item_arrives_is_not_lost() {
         let (fake, board, mut copies) = setup();
         fake.copy("mine");
-        assert!(!board.write("id", text("theirs"), None).unwrap());
+        assert!(!board.write("id", &text("theirs"), None).unwrap());
         assert_eq!(fake.text(), "mine");
         assert_eq!(next(&mut copies).as_deref(), Some("mine"));
         write(&board, "id", "theirs");
@@ -287,7 +353,7 @@ mod tests {
         // Even if the new content can't be read yet.
         fake.copy("mine");
         fake.change_during_next_read();
-        assert!(!board.write("id", text("theirs"), None).unwrap());
+        assert!(!board.write("id", &text("theirs"), None).unwrap());
     }
 
     #[test]
@@ -329,15 +395,55 @@ mod tests {
     }
 
     #[test]
+    fn formatted_text_is_recognized_by_its_plain_text() {
+        let (fake, board, mut copies) = setup();
+        let formatted = Formats::new(vec![
+            (Format::Text, "hi".into()),
+            (Format::Html, "<b>hi</b>".into()),
+        ]);
+        let formatted = Content::Data(formatted.unwrap());
+        assert!(board.write("id", &formatted, None).unwrap());
+        // A clipboard app strips the formatting.
+        fake.copy("hi");
+        check(&board);
+        assert_eq!(next(&mut copies), None);
+        let files = |names: &[&str]| Content::Files(names.iter().map(PathBuf::from).collect());
+        assert!(board.write("id", &files(&["/a", "/b"]), None).unwrap());
+        fake.copy_content(files(&["/a", "/b"]));
+        check(&board);
+        assert_eq!(next(&mut copies), None);
+        fake.copy_content(files(&["/a/b"]));
+        check(&board);
+        assert_eq!(next(&mut copies).as_deref(), Some("/a/b"));
+    }
+
+    #[test]
     fn content_must_match_what_was_announced() {
-        let part = |format, size| Part { format, size };
+        let part = Part::data;
+        let read = |parts: &[Part], data: &[u8]| Formats::from_parts(parts, data);
         let parts = [part(Format::Text, 2), part(Format::Unknown, 3)];
-        assert_eq!(Content::from_parts(&parts, b"hixyz").unwrap(), text("hi"));
-        assert!(Content::from_parts(&parts, b"hixy").is_err());
-        assert!(Content::from_parts(&parts, b"hixyz!").is_err());
-        assert!(Content::from_parts(&parts[1..], b"xyz").is_err());
-        assert!(Content::from_parts(&parts[..1], b"\xff\xff").is_err());
-        assert!(Content::from_parts(&[part(Format::Text, 0)], b"").is_err());
-        assert!(Content::from_parts(&[part(Format::Text, u64::MAX)], b"x").is_err());
+        assert_eq!(Content::Data(read(&parts, b"hixyz").unwrap()), text("hi"));
+        assert!(read(&parts, b"hixy").is_err());
+        assert!(read(&parts, b"hixyz!").is_err());
+        assert!(read(&parts[1..], b"xyz").is_err());
+        assert!(read(&parts[..1], b"\xff\xff").is_err());
+        assert!(read(&[part(Format::Text, 0)], b"").is_err());
+        assert!(read(&[part(Format::Text, u64::MAX)], b"x").is_err());
+        assert!(read(&[part(Format::Html, 1)], b"x").is_err());
+    }
+
+    #[test]
+    fn every_format_survives_the_way() {
+        let formats = Formats::new(vec![
+            (Format::Text, "hi".into()),
+            (Format::Html, "<b>hi</b>".into()),
+            (Format::Rtf, Vec::new()),
+            (Format::Png, vec![0xff, 0]),
+        ])
+        .unwrap();
+        let parts = formats.parts();
+        assert_eq!(parts.len(), 3);
+        let sent = formats.clone().into_bytes();
+        assert_eq!(Formats::from_parts(&parts, &sent).unwrap(), formats);
     }
 }

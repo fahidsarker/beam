@@ -7,9 +7,9 @@ use std::time::Duration;
 use anyhow::Result;
 use tokio::time::{Instant, sleep, timeout_at};
 
-use super::{Board, Content};
+use super::{Board, Content, Formats};
 use crate::node::Node;
-use crate::protocol::Offer;
+use crate::protocol::{Offer, files};
 
 /// How long something that can't be put back, like a password, may stay before an older item
 /// replaces it.
@@ -66,13 +66,13 @@ impl Replay {
     /// Writes the next item if it is time to.
     fn step(&self, not_before: Instant) -> Result<Next> {
         let (db, cache) = (&self.node.db, &self.node.cache);
-        if db.paused()? {
-            return Ok(Next::Idle);
-        }
+        let paused = db.paused()?;
         let user_copy = self.board.user_copy();
         let item = match db.next_to_use()? {
-            Some(item) => item,
-            None => match db.next_to_restore()? {
+            // Something sent by hand comes first, and doesn't care about the pause.
+            Some(item) if item.manual || !paused => item,
+            _ if paused => return Ok(Next::Idle),
+            _ => match db.next_to_restore()? {
                 Some(item) if user_copy.is_some() => {
                     // The user just copied something newer, so there is nothing to put back.
                     cache.used(&item.id)?;
@@ -99,7 +99,7 @@ impl Replay {
             return Ok(Next::Wait(from));
         }
         if let Some(content) = self.content(&item)?
-            && !self.board.write(&item.id, content, user_copy)?
+            && !self.board.write(&item.id, &content, user_copy)?
         {
             return Ok(Next::Again);
         }
@@ -109,11 +109,19 @@ impl Replay {
 
     /// Returns `None` if the content is gone or damaged, so that it can't hold up other items.
     fn content(&self, item: &Offer) -> Result<Option<Content>> {
+        if files(&item.parts).is_some() {
+            let files = self.node.cache.files(&item.id)?;
+            if files.is_none() {
+                tracing::error!("the files of {} are gone", item.id);
+            }
+            return Ok(files.map(Content::Files));
+        }
         let Some(content) = self.node.cache.read(&item.id)? else {
             tracing::error!("the content of {} is gone", item.id);
             return Ok(None);
         };
-        Ok(Content::from_parts(&item.parts, &content)
+        Ok(Formats::from_parts(&item.parts, &content)
+            .map(Content::Data)
             .inspect_err(|error| tracing::error!("{} is damaged: {error:#}", item.id))
             .ok())
     }
@@ -124,11 +132,12 @@ mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::super::Copied;
-    use super::super::fake::FakeClipboard;
+    use super::super::fake::{FakeClipboard, describe};
     use super::*;
     use crate::cache::Added;
     use crate::config::Home;
     use crate::db::NewPeer;
+    use crate::protocol::{Format, Part};
     use crate::util::now_ms;
 
     struct Setup {
@@ -172,7 +181,7 @@ mod tests {
             Offer {
                 id: id.into(),
                 copied_at,
-                parts: Content { text: text.into() }.parts(),
+                parts: vec![Part::data(Format::Text, text.len() as u64)],
                 manual: false,
             }
         }
@@ -182,7 +191,7 @@ mod tests {
             let offer = Self::offer(text, text, now_ms() - seconds_ago * 1000);
             let peer = self.node.db.peers().unwrap()[0].id;
             let cache = &self.node.cache;
-            let added = cache.add_received(peer, &offer, "text", text.as_bytes());
+            let added = cache.add_received(peer, &offer, text.as_bytes());
             assert_eq!(added.unwrap(), Added::New);
             self.replay.wake();
         }
@@ -191,10 +200,10 @@ mod tests {
         fn notice_copy(&mut self) {
             self.board.check(&mut self.board.lock());
             if let Ok(copied) = self.copies.try_recv() {
-                let text = copied.content.text;
+                let text = describe(&copied.content);
                 let offer = Self::offer(&format!("own{text}"), &text, copied.at);
                 let cache = &self.node.cache;
-                assert!(cache.add_copy(&offer, "text", text.as_bytes()).unwrap());
+                assert!(cache.add_copy(&offer, text.as_bytes()).unwrap());
                 self.replay.wake();
             }
         }
@@ -319,8 +328,18 @@ mod tests {
         setup.receive("a", 30);
         setup.run();
         assert_eq!(setup.written_after(60_000).await, "");
+        // Except for something sent by hand.
+        let offer = Offer {
+            manual: true,
+            ..Setup::offer("b", "b", now_ms())
+        };
+        let peer = setup.node.db.peers().unwrap()[0].id;
+        let added = setup.node.cache.add_received(peer, &offer, &b"b"[..]);
+        assert_eq!(added.unwrap(), Added::New);
+        setup.replay.wake();
+        assert_eq!(setup.written_after(60_000).await, "b");
         setup.node.db.set_paused(false).unwrap();
         setup.replay.wake();
-        assert_eq!(setup.written_after(100).await, "a");
+        assert_eq!(setup.written_after(5_000).await, "b a b");
     }
 }

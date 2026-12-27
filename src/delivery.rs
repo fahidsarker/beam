@@ -5,16 +5,18 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use anyhow::Result;
+use bytes::Bytes;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::{Instant, timeout_at};
 
-use crate::client::{CallError, Client, Link};
+use crate::client::{CallError, Client, Link, Payload};
 use crate::config::Size;
+use crate::content::archive::Archive;
 use crate::control::Contacted;
 use crate::db::{Peer, Status};
 use crate::node::Node;
-use crate::protocol::{Answer, Offer, Refusal};
+use crate::protocol::{Answer, Offer, Refusal, files};
 
 /// A reason to look at a peer's queue again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,18 +272,29 @@ impl<L: Link> Worker<L> {
     async fn send(&self, peer: &Peer, offer: &Offer) -> Result<Sent, CallError> {
         let answer = self.link.offer(peer, offer).await?;
         if answer == Answer::Accept {
-            let (node, id) = (self.node.clone(), offer.id.clone());
-            let content = tokio::task::spawn_blocking(move || node.cache.read(&id))
+            let (node, offer) = (self.node.clone(), offer.clone());
+            let id = offer.id.clone();
+            let content = tokio::task::spawn_blocking(move || payload(&node, &offer))
                 .await
                 .map_err(anyhow::Error::from)??;
             let Some(content) = content else {
                 return Ok(Sent::Gone);
             };
-            self.link
-                .send_content(peer, &offer.id, content.into())
-                .await?;
+            self.link.send_content(peer, &id, content).await?;
         }
         Ok(Sent::Answered(answer))
+    }
+}
+
+/// The content of an item from the cache, or `None` if it isn't there any more.
+fn payload(node: &Node, offer: &Offer) -> Result<Option<Payload>> {
+    if files(&offer.parts).is_none() {
+        let content = node.cache.read(&offer.id)?;
+        return Ok(content.map(|content| Bytes::from(content).into()));
+    }
+    match node.cache.files(&offer.id)? {
+        Some(paths) => Ok(Some(Archive::of(&paths)?.into())),
+        None => Ok(None),
     }
 }
 
@@ -293,7 +306,6 @@ enum Sent {
 
 #[cfg(test)]
 mod tests {
-    use bytes::Bytes;
     use tokio::time::sleep;
 
     use super::*;
@@ -340,7 +352,10 @@ mod tests {
             self.contact()
         }
 
-        async fn send_content(&self, _: &Peer, _: &str, content: Bytes) -> Result<(), CallError> {
+        async fn send_content(&self, _: &Peer, _: &str, content: Payload) -> Result<(), CallError> {
+            let Payload::Data(content) = content else {
+                panic!("these tests only copy text");
+            };
             self.received.lock().unwrap().push(content);
             Ok(())
         }
@@ -398,13 +413,10 @@ mod tests {
             let offer = Offer {
                 id: format!("item{}", self.copies),
                 copied_at: self.copies,
-                parts: vec![Part {
-                    format: Format::Text,
-                    size: text.len() as u64,
-                }],
+                parts: vec![Part::data(Format::Text, text.len() as u64)],
                 manual: false,
             };
-            let added = self.node.cache.add_copy(&offer, "text", text.as_bytes());
+            let added = self.node.cache.add_copy(&offer, text.as_bytes());
             assert!(added.unwrap());
             self.tell(Event::Copied);
         }

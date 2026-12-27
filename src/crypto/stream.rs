@@ -4,6 +4,8 @@
 //! A chunk is a 4-byte header (its length, with the top bit set on the last chunk), the data, and
 //! a 16-byte AES-256-GCM tag.
 
+use std::io::{self, Write};
+
 use anyhow::{Result, bail, ensure};
 use bytes::{Bytes, BytesMut};
 use ring::aead::{self, Aad, LessSafeKey, UnboundKey};
@@ -117,6 +119,46 @@ impl Sealer {
     }
 }
 
+/// Protects a body while it is being written, without knowing its length in advance.
+pub struct SealedWriter<F> {
+    sealer: Sealer,
+    /// Kept back, because the last chunk is sealed differently.
+    chunk: Vec<u8>,
+    send: F,
+}
+
+impl<F: FnMut(Bytes) -> io::Result<()>> SealedWriter<F> {
+    /// Every finished chunk is passed to `send`.
+    pub fn new(sealer: Sealer, send: F) -> Self {
+        Self {
+            sealer,
+            chunk: Vec::with_capacity(CHUNK),
+            send,
+        }
+    }
+
+    /// Has to be called at the end. Without it, the body counts as cut off.
+    pub fn finish(mut self) -> io::Result<()> {
+        (self.send)(self.sealer.seal(&self.chunk, true))
+    }
+}
+
+impl<F: FnMut(Bytes) -> io::Result<()>> Write for SealedWriter<F> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.chunk.len() == CHUNK && !data.is_empty() {
+            (self.send)(self.sealer.seal(&self.chunk, false))?;
+            self.chunk.clear();
+        }
+        let count = data.len().min(CHUNK - self.chunk.len());
+        self.chunk.extend_from_slice(&data[..count]);
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Checks and reads a protected body as it arrives.
 pub struct Opener {
     chunks: Chunks,
@@ -174,7 +216,7 @@ impl Opener {
     }
 
     /// Call when the body ends. Fails if any of it is missing.
-    pub fn finish(self) -> Result<()> {
+    pub fn finish(&self) -> Result<()> {
         ensure!(
             self.finished && self.pending.is_empty(),
             "the data was cut off"
@@ -231,6 +273,26 @@ mod tests {
             }
             opener.finish().unwrap();
             assert_eq!(out, sample());
+        }
+    }
+
+    #[test]
+    fn a_body_can_be_written_piece_by_piece() {
+        for mode in MODES {
+            for size in [0, 1, CHUNK - 1, CHUNK, CHUNK + 1, 3 * CHUNK] {
+                let data: Bytes = (0..size).map(|n| n as u8).collect();
+                let mut frames = Vec::new();
+                let mut writer = SealedWriter::new(Sealer::new(&KEY, mode), |frame| {
+                    frames.push(frame);
+                    Ok(())
+                });
+                for piece in data.chunks(1000) {
+                    writer.write_all(piece).unwrap();
+                }
+                writer.finish().unwrap();
+                let expected: Vec<_> = Sealer::new(&KEY, mode).frames(data).collect();
+                assert_eq!(frames, expected);
+            }
         }
     }
 

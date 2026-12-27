@@ -2,10 +2,10 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::Db;
-use crate::protocol::Offer;
+use crate::protocol::{Offer, kind, name};
 use crate::util::now_ms;
 
-const OFFER: &str = "id, copied_at, parts";
+pub const OFFER: &str = "id, copied_at, parts, manual";
 /// Later than every other use, even if two happen at once or the clock was changed.
 const NEXT_USE: &str = "(SELECT ifnull(max(used_at), 0) + 1 FROM items)";
 
@@ -34,12 +34,14 @@ impl Db {
             .optional()?)
     }
 
-    /// The oldest received item that wasn't on the clipboard yet.
+    /// The oldest received item that wasn't on the clipboard yet. Something sent by hand goes
+    /// first.
     pub fn next_to_use(&self) -> Result<Option<Offer>> {
         offer(
             &self.lock(),
             &format!(
-                "SELECT {OFFER} FROM items WHERE used_at IS NULL ORDER BY copied_at, rowid LIMIT 1"
+                "SELECT {OFFER} FROM items WHERE used_at IS NULL
+                 ORDER BY manual DESC, copied_at, rowid LIMIT 1"
             ),
         )
     }
@@ -60,21 +62,24 @@ pub fn has_item(db: &Connection, id: &str) -> Result<bool> {
 
 /// Records the details of an item, without its content. `from_peer` is `None` for an item that
 /// was copied on this device, which is on the clipboard already.
-pub fn add_item(db: &Connection, offer: &Offer, kind: &str, from_peer: Option<i64>) -> Result<()> {
+pub fn add_item(db: &Connection, offer: &Offer, from_peer: Option<i64>) -> Result<()> {
     let own = from_peer.is_none();
     db.execute(
         &format!(
-            "INSERT INTO items (id, from_peer, own, kind, size, copied_at, parts, used_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, iif(?3, max(?6, {NEXT_USE}), NULL))"
+            "INSERT INTO items
+                 (id, from_peer, own, kind, size, copied_at, parts, used_at, name, manual)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, iif(?3, max(?6, {NEXT_USE}), NULL), ?8, ?9)"
         ),
         params![
             offer.id,
             from_peer,
             own,
-            kind,
+            kind(&offer.parts),
             offer.size() as i64,
             offer.copied_at,
             serde_json::to_string(&offer.parts)?,
+            name(&offer.parts),
+            offer.manual,
         ],
     )?;
     Ok(())
@@ -133,6 +138,7 @@ pub struct StoredOffer {
     id: String,
     copied_at: i64,
     parts: String,
+    manual: bool,
 }
 
 pub fn read_offer(row: &Row) -> rusqlite::Result<StoredOffer> {
@@ -140,6 +146,7 @@ pub fn read_offer(row: &Row) -> rusqlite::Result<StoredOffer> {
         id: row.get(0)?,
         copied_at: row.get(1)?,
         parts: row.get(2)?,
+        manual: row.get(3)?,
     })
 }
 
@@ -151,7 +158,7 @@ impl TryFrom<StoredOffer> for Offer {
             parts: serde_json::from_str(&stored.parts)?,
             id: stored.id,
             copied_at: stored.copied_at,
-            manual: false,
+            manual: stored.manual,
         })
     }
 }

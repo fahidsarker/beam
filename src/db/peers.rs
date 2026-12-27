@@ -388,7 +388,7 @@ mod tests {
                 parts: Vec::new(),
                 manual: false,
             };
-            add_item(&db.lock(), &offer, "text", Some(id)).unwrap();
+            add_item(&db.lock(), &offer, Some(id)).unwrap();
         }
         assert_eq!(db.last_received(id).unwrap().as_deref(), Some("new"));
         db.remove_peer("mac").unwrap();

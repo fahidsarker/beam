@@ -3,6 +3,7 @@
 use anyhow::{Context, Result};
 use clap::Subcommand;
 
+use super::print_json;
 use crate::config::{Config, Home};
 use crate::control;
 
@@ -20,8 +21,9 @@ pub enum Action {
     },
 }
 
-pub async fn run(home: &Home, action: Option<Action>) -> Result<()> {
+pub async fn run(home: &Home, action: Option<Action>, json: bool) -> Result<()> {
     match action.unwrap_or(Action::List) {
+        Action::List if json => print_json(&Config::load(home)?)?,
         Action::List => {
             for (setting, value) in Config::load(home)?.entries()? {
                 println!("{setting} = {value}");
