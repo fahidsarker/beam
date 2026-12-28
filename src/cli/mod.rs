@@ -24,7 +24,7 @@ use std::path::PathBuf;
 
 use anyhow::{Result, anyhow, ensure};
 use clap::error::{ContextKind, ContextValue, ErrorKind};
-use clap::{Args, CommandFactory, Parser, Subcommand};
+use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
 use serde::Serialize;
 
@@ -36,7 +36,7 @@ use crate::{daemon, service};
 
 /// Beam any files anywhere
 #[derive(Parser)]
-#[command(version, arg_required_else_help = true)]
+#[command(version, disable_version_flag = true, arg_required_else_help = true)]
 struct Cli {
     /// Keep settings and data in this folder instead of ~/.config/beam
     #[arg(long, env = "BEAM_HOME", global = true, value_name = "FOLDER")]
@@ -44,6 +44,10 @@ struct Cli {
     /// Use this settings file instead of config.toml in that folder
     #[arg(long, env = "BEAM_CONFIG", global = true, value_name = "FILE")]
     config: Option<PathBuf>,
+    /// Print version
+    // The one that clap adds only has -V, which still works.
+    #[arg(short = 'v', short_alias = 'V', long, action = ArgAction::Version)]
+    version: (),
     #[command(subcommand)]
     command: Command,
 }

@@ -59,6 +59,18 @@ fn reading_works_while_beam_is_stopped() {
 }
 
 #[test]
+fn the_version_has_a_short_and_a_long_option() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = &temp.path().join("home");
+    let version = concat!("beam ", env!("CARGO_PKG_VERSION"), "\n");
+    for option in ["-v", "-V", "--version"] {
+        assert_eq!(succeeds(home, &[option]), version, "{option}");
+    }
+    assert!(succeeds(home, &["--help"]).contains("-v, --version"));
+    assert!(!home.exists());
+}
+
+#[test]
 fn settings_can_be_changed_and_mistakes_are_explained() {
     let temp = tempfile::tempdir().unwrap();
     let home = &temp.path().join("home");

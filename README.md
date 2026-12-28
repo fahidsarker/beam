@@ -500,7 +500,7 @@ restart.
 | `uninstall` | Stops beam and deletes its data |
 
 `status`, `peers`, `receive --list`, `clip history`, `config` and `doctor` print JSON with `--json`.
-Every command has `--help`.
+Every command has `--help`. `beam -v` or `beam --version` prints the version.
 
 ## Settings
 
