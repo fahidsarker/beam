@@ -1,4 +1,4 @@
-use std::fs::File;
+use std::fs::{self, File};
 use std::io;
 use std::path::Path;
 
@@ -37,7 +37,12 @@ pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-/// Unlocks a copied file. On Linux, copies are never locked.
-pub fn unlock(_: &Path) -> io::Result<()> {
-    Ok(())
+/// Copies a file with its permissions and modified time.
+pub fn copy(from: &Path, to: &Path) -> io::Result<()> {
+    // From before the copy, so that a file that changes meanwhile never looks newer than what was
+    // copied of it.
+    let modified = fs::metadata(from)?.modified()?;
+    fs::copy(from, to)?;
+    // Works for files that may only be read too.
+    File::open(to)?.set_modified(modified)
 }

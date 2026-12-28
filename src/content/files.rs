@@ -13,7 +13,7 @@ use tempfile::TempDir;
 
 use super::archive::{Archive, IsHidden, Unpacked, label, unpack};
 use super::pipe::PipeReader;
-use super::system::{quarantine, rename_new, unlock};
+use super::system::{copy, quarantine, rename_new};
 use crate::clipboard::Formats;
 use crate::config::Size;
 use crate::protocol::{Format, Part, files};
@@ -116,12 +116,11 @@ fn unreadable(error: &std::io::Error) -> String {
 fn copy_all(paths: &[&PathBuf], folder: &Path, size: u64) -> Result<Part> {
     for path in paths {
         let name = path.file_name().context("it has no name")?;
-        let copy = (1..)
+        let place = (1..)
             .map(|number| folder.join(numbered(name, number)))
-            .find(|copy| copy.symlink_metadata().is_err())
+            .find(|place| place.symlink_metadata().is_err())
             .context("it has no name")?;
-        fs::copy(path, &copy)?;
-        unlock(&copy)?;
+        copy(path, &place)?;
     }
     let part = Archive::of(&contents(folder)?)?.part();
     if part.size != size {
@@ -385,6 +384,7 @@ fn merge(
 mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::process::Command;
+    use std::time::{Duration, UNIX_EPOCH};
 
     use super::*;
     use crate::config::{Config, Home};
@@ -427,6 +427,25 @@ mod tests {
         }
         drop(draft);
         assert!(!kept.exists());
+    }
+
+    #[test]
+    fn a_snapshot_keeps_when_files_were_modified() {
+        let (_temp, store, folder) = setup();
+        let old = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        // The second one may only be read, and so may its copy.
+        let paths = [("a.txt", 0o644), ("b.txt", 0o400)].map(|(name, mode)| {
+            let path = folder.join(name);
+            fs::write(&path, "x").unwrap();
+            File::open(&path).unwrap().set_modified(old).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            path
+        });
+        let snapshot = snapshot(&store, &paths, Size(100), |_| Ok(None)).unwrap();
+        let (draft, _) = snapshot.kept.unwrap();
+        let kept = contents(draft.path()).unwrap();
+        let times = kept.iter().map(|path| path.metadata()?.modified());
+        assert_eq!(times.collect::<Result<Vec<_>, _>>().unwrap(), [old, old]);
     }
 
     #[test]

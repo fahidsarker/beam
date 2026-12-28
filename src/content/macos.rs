@@ -1,4 +1,4 @@
-use std::fs::File;
+use std::fs::{self, File};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::path::Path;
@@ -41,9 +41,11 @@ pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-/// Unlocks a file. A locked one, which Finder allows, can't be deleted.
-pub fn unlock(path: &Path) -> io::Result<()> {
-    let path = c_path(path)?;
+/// Copies a file with its permissions and modified time, which macOS does by itself. The copy of a
+/// locked file, which Finder allows, is unlocked, because it couldn't be deleted otherwise.
+pub fn copy(from: &Path, to: &Path) -> io::Result<()> {
+    fs::copy(from, to)?;
+    let path = c_path(to)?;
     // SAFETY: the path ends in a zero byte.
     check(unsafe { libc::lchflags(path.as_ptr(), 0) })
 }
