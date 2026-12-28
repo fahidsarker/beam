@@ -152,6 +152,7 @@ beam serve on laptop
 beam fetch work-mac:images/2026/photo.jpg  # on laptop: saves it in the current folder
 beam fetch work-mac:images/2026 ./pictures # a whole folder, into another one
 beam upload ./trip.mp4 work-mac:videos/new # creates the folder "new" if it is missing
+beam upload ./trip.mp4 work-mac            # lets you choose the folder
 ```
 
 `:ro` means that peers can only read. Without it, they can also add, replace, move and delete files, so
@@ -172,6 +173,7 @@ add `:ro` unless you want that. What a peer deletes is gone for good.
 | `beam fetch work-mac:images/`, `beam fetch work-mac:images/2026/` | Lists a folder. The `/` at the end makes the difference |
 | `beam fetch work-mac:images/photo.jpg --force` | Replaces a file that is already there. A folder is merged: files with the same name are replaced, and the others stay |
 | `beam upload a.jpg ./dir work-mac:videos/2026` | Uploads files and folders into a folder. It prints where they are on the other device |
+| `beam upload a.jpg ./dir work-mac` | Shows the mounts, so that you can [choose the folder](#choose-a-folder-to-upload-into) |
 | `beam upload a.jpg work-mac:videos --force` | Replaces files that are already there, and merges folders, like `fetch` |
 
 - All of this applies at once, also to downloads and uploads that are running, and survives restarts.
@@ -180,8 +182,8 @@ add `:ro` unless you want that. What a peer deletes is gone for good.
 - If the connection breaks off, the download goes on where it was. If it can't, or if you press
   Ctrl+C, nothing is left behind.
 - An upload that breaks off has to be started again. Nothing is saved until all of it arrived.
-- The last part of `beam upload` is always a folder. `work-mac:videos/new.mp4` creates a folder with
-  that name.
+- The last part of `beam upload` is always a peer, with or without a folder.
+  `work-mac:videos/new.mp4` creates a folder with that name.
 - Uploads don't need `beam receive`, and are not in the history.
 - Links work if they stay inside the mount. In a folder that you fetch, links that lead out of that
   folder are left out.
@@ -230,6 +232,20 @@ Tab `1` is the other device, and tab `2` this one, starting in the current folde
 - A link is moved, renamed or deleted itself, and not what it leads to.
 - A folder that has beam's own files somewhere in it can't be moved or deleted.
 - If a peer is called like a command, use `beam browse <peer>`.
+
+### Choose a folder to upload into
+
+`beam upload ./trip.mp4 work-mac` opens the same view, but only with the other device. Open a folder
+with `l` or Enter, and press `p` to upload into it. The line at the bottom always says which folder that
+is: the open one, and not the one that is highlighted in it. Then the view closes, and the upload runs
+as if you had typed the folder.
+
+- `a` creates a folder. Renaming, moving and deleting are off here, and so is everything else that has
+  to do with marks, transfers and this device.
+- `q` or Ctrl+C leaves without uploading anything. The command then counts as failed, so
+  `beam upload ./trip.mp4 work-mac && rm ./trip.mp4` keeps the file.
+- To replace files that are already there, add `--force` to the command. `P` doesn't do that here.
+- Scripts have to name the folder, because this needs a terminal.
 
 ## Reach a device over the internet
 
@@ -401,7 +417,7 @@ restart.
 | `send`, `receive` | [Sends and receives](#send-and-receive) files, folders, text or the clipboard |
 | `mount`, `unmount`, `serve` | [Shares folders](#share-folders) with the peers you choose |
 | `fetch <peer>:<mount>/<path>` | Downloads a file or folder from a mount of a peer, or lists what is there |
-| `upload <path>... <peer>:<mount>/<folder>` | Uploads files and folders into a mount of a peer |
+| `upload <path>... <peer>:<mount>/<folder>` | Uploads files and folders into a mount of a peer. With only `<peer>`, you [choose the folder](#choose-a-folder-to-upload-into) |
 | `<peer>`, `browse <peer>` | [Shows the mounts of a peer](#browse-a-device) in the terminal, to move files both ways |
 | `clipboard` | [Syncs the clipboard](#sync-the-clipboard) |
 | `history` | [Shows the history](#keep-a-history) |

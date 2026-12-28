@@ -47,9 +47,19 @@ struct PeerLink {
 impl Browser {
     /// `path` is where to start on the peer, and `here` on this device.
     pub fn new(node: Arc<Node>, client: Arc<Client>, peer: Peer, path: &str, here: &Path) -> Self {
+        let view = View::new(&peer.name, path.into(), here.into());
+        Self::with(view, node, client, peer)
+    }
+
+    /// To choose the folder of the peer that this is uploaded into.
+    pub fn picking(node: Arc<Node>, client: Arc<Client>, peer: Peer, what: String) -> Self {
+        let view = View::picking(&peer.name, what);
+        Self::with(view, node, client, peer)
+    }
+
+    fn with(view: View, node: Arc<Node>, client: Arc<Client>, peer: Peer) -> Self {
         let (sender, news) = unbounded_channel();
         let (jobs, waiting) = unbounded_channel();
-        let view = View::new(&peer.name, path.into(), here.into());
         let link = Arc::new(PeerLink { node, client, peer });
         let transferring = tokio::spawn(link.clone().transfer_all(waiting, sender.clone()));
         let mut browser = Self {

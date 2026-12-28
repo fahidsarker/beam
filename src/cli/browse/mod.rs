@@ -9,24 +9,27 @@ pub(crate) mod view;
 pub(crate) mod work;
 
 use std::env::current_dir;
-use std::io::{IsTerminal, stdin, stdout};
+use std::io::{self, IsTerminal, stdin, stdout};
 use std::pin::pin;
 use std::sync::Arc;
-use std::thread;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
 use clap::Args;
-use crossterm::event::{Event, KeyEventKind, read};
-use tokio::sync::mpsc::unbounded_channel;
+use crossterm::event::{Event, KeyEventKind, poll, read};
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::time::sleep;
 
+use self::view::text;
 use self::work::Browser;
 use super::fetch::plain;
 use super::receive::interrupted;
 use super::screen::Screen;
 use crate::client::Client;
 use crate::config::Home;
+use crate::db::Peer;
 use crate::node::Node;
 
 #[derive(Args)]
@@ -38,6 +41,8 @@ pub struct Browse {
 
 /// How often to show the progress of transfers.
 const REDRAW: Duration = Duration::from_millis(250);
+/// How long it can take until no more keys are read.
+const LAST_KEY: Duration = Duration::from_millis(50);
 
 pub async fn run(home: &Home, Browse { place }: Browse) -> Result<()> {
     let (name, path) = place.split_once(':').unwrap_or((&place, ""));
@@ -55,12 +60,28 @@ pub async fn run(home: &Home, Browse { place }: Browse) -> Result<()> {
     result
 }
 
+/// Lets the user choose the folder of a peer that `what` is uploaded into. Returns nothing if they
+/// left without choosing one.
+pub async fn pick(
+    node: Arc<Node>,
+    client: Arc<Client>,
+    peer: Peer,
+    what: String,
+) -> Result<Option<String>> {
+    let mut browser = Browser::picking(node, client, peer, what);
+    let result = show(&mut browser).await;
+    let picking = browser.view.picking.take();
+    browser.close().await;
+    result?;
+    let folder = picking.and_then(|picking| picking.folder);
+    Ok(folder.map(|folder| text(&folder)))
+}
+
 /// Shows the view until the user leaves it. The terminal is as before after that.
 async fn show(browser: &mut Browser) -> Result<()> {
     let screen = Screen::open()?;
-    let (sender, mut events) = unbounded_channel();
-    // Ends with the command.
-    thread::spawn(move || while sender.send(read()).is_ok() {});
+    // Dropped before the screen, so that nothing else takes what is typed afterwards.
+    let (_keys, mut events) = Keys::read();
     let mut stop = pin!(interrupted());
     while !browser.view.is_left {
         let (width, height) = screen.size()?;
@@ -70,7 +91,9 @@ async fn show(browser: &mut Browser) -> Result<()> {
             Some(event) = events.recv() => {
                 let mut event = Some(event);
                 // Drawing can be slower than a key that is held down.
-                while let Some(next) = event {
+                while let Some(next) = event
+                    && !browser.view.is_left
+                {
                     if let Event::Key(key) = next?
                         && key.kind != KeyEventKind::Release
                     {
@@ -85,4 +108,43 @@ async fn show(browser: &mut Browser) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Reads what is typed until it is dropped.
+struct Keys {
+    is_over: Arc<AtomicBool>,
+    reading: Option<JoinHandle<()>>,
+}
+
+impl Keys {
+    fn read() -> (Self, UnboundedReceiver<io::Result<Event>>) {
+        let (sender, events) = unbounded_channel();
+        let is_over = Arc::new(AtomicBool::new(false));
+        let ends = is_over.clone();
+        let reading = thread::spawn(move || {
+            while !ends.load(Ordering::Relaxed) {
+                let event = match poll(LAST_KEY) {
+                    Ok(false) => continue,
+                    Ok(true) => read(),
+                    Err(error) => Err(error),
+                };
+                // After an error, there is nothing more to read.
+                let is_last = event.is_err();
+                if sender.send(event).is_err() || is_last {
+                    break;
+                }
+            }
+        });
+        let reading = Some(reading);
+        (Self { is_over, reading }, events)
+    }
+}
+
+impl Drop for Keys {
+    fn drop(&mut self) {
+        self.is_over.store(true, Ordering::Relaxed);
+        if let Some(reading) = self.reading.take() {
+            let _ = reading.join();
+        }
+    }
 }

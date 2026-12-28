@@ -1,16 +1,22 @@
 //! `upload`. Talks to the peer directly, without the background program.
 
+use std::fs;
+use std::io::{IsTerminal, stdin, stdout};
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::thread;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
+use tokio::sync::oneshot;
 
-use super::fetch::{explain, plain, split};
+use super::fetch::{explain, plain};
 use super::receive::describe;
 use super::screen::clean;
 use super::send::{Progress, pack, show_until_stopped};
+use super::{browse, count};
 use crate::client::{Client, Payload};
 use crate::config::Home;
 use crate::content::archive::Archive;
@@ -25,8 +31,8 @@ pub struct Upload {
     #[arg(required = true, value_name = "PATH")]
     paths: Vec<PathBuf>,
     /// The peer and the folder to save them in, like laptop:videos/2026. The folder is created if it
-    /// is missing
-    #[arg(value_name = "PEER:FOLDER")]
+    /// is missing. With only laptop, you choose the folder in the terminal
+    #[arg(value_name = "PEER[:FOLDER]")]
     to: String,
     /// Replace files that are already there, and merge folders
     #[arg(long)]
@@ -35,18 +41,29 @@ pub struct Upload {
 
 pub async fn run(home: &Home, upload: Upload) -> Result<()> {
     let Upload { paths, to, force } = upload;
-    let (name, path) = split(&to, "laptop:videos/2026")?;
+    let (name, path) = to.split_once(':').unwrap_or((&to, ""));
     let node = Arc::new(Node::open(home)?);
     let peer = node.db.peer_named(name)?;
-    let folder = plain(path)?;
-    ensure!(
-        !folder.is_empty(),
-        "name one of its mounts too, like {name}:videos. See what it has with: beam fetch {name}:"
-    );
-    let archive = tokio::task::spawn_blocking(move || pack(&paths)).await??;
-    let client = Client::new(node.clone())?;
+    let mut folder = plain(path)?;
+    let client = Arc::new(Client::new(node.clone())?);
+    let is_picked = folder.is_empty();
+    if is_picked {
+        folder = pick(&node, &client, &peer, &paths).await?;
+    }
     let progress = Progress::default();
-    let stop = show_until_stopped(&progress);
+    let mut stop = pin!(show_until_stopped(&progress));
+    // Only now, because files that change after this are refused. In a thread of its own, because the
+    // command would wait for one of tokio's, also after it was stopped.
+    let (sender, packed) = oneshot::channel();
+    thread::spawn(move || sender.send(pack(&paths)));
+    let archive = tokio::select! {
+        archive = packed => archive??,
+        // Until the view was shown, Ctrl+C ends the program by itself.
+        result = &mut stop, if is_picked => {
+            result?;
+            bail!("stopped. Nothing was uploaded");
+        }
+    };
     let uploaded = send(&client, &peer, archive, &folder, force, &progress, stop).await;
     let uploaded = uploaded.map_err(|error| explain(&node, &peer, error))?;
     println!("Uploaded {} to {name}:", uploaded.what);
@@ -54,6 +71,42 @@ pub async fn run(home: &Home, upload: Upload) -> Result<()> {
         println!("  {path}");
     }
     Ok(())
+}
+
+/// Lets the user choose the folder of the peer, after everything that can be checked before that.
+async fn pick(
+    node: &Arc<Node>,
+    client: &Arc<Client>,
+    peer: &Peer,
+    paths: &[PathBuf],
+) -> Result<String> {
+    for path in paths {
+        fs::metadata(path).with_context(|| format!("can't read {}", path.display()))?;
+    }
+    let name = &peer.name;
+    ensure!(
+        stdin().is_terminal() && stdout().is_terminal(),
+        "choosing a folder needs a terminal. Name the folder too, like {name}:videos. See what \
+         {name} has with: beam fetch {name}:"
+    );
+    let mounts = client.list_folder(peer, "").await;
+    let mounts = mounts.map_err(|error| explain(node, peer, error))?;
+    ensure!(
+        !mounts.entries.is_empty(),
+        "{name} has no mounts to upload into. Add one on it, like this:\n  beam mount \
+         videos:~/Movies"
+    );
+    let what = match paths {
+        [path] => {
+            // `.` and `..` have no name of their own.
+            let full = fs::canonicalize(path).unwrap_or_default();
+            let name = path.file_name().or(full.file_name());
+            name.unwrap_or(path.as_os_str()).to_string_lossy().into()
+        }
+        _ => count(paths.len(), "item", "items"),
+    };
+    let picked = browse::pick(node.clone(), client.clone(), peer.clone(), what).await?;
+    picked.context("no folder was chosen, so nothing was uploaded")
 }
 
 pub struct Uploaded {

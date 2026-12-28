@@ -434,10 +434,11 @@ fn a_served_peer_uploads_files_into_a_mount() {
     assert_eq!(fs::read_dir(&images).unwrap().count(), 0);
 
     for (to, expected) in [
-        ("a:", "beam fetch a:"),
+        ("a:", "needs a terminal"),
+        ("a", "beam fetch a:"),
         ("a:music", "beam fetch a:"),
         ("a:docs/../x", ".."),
-        ("docs", "laptop:videos"),
+        ("docs", "no peer named"),
         ("c:docs", "beam peers"),
     ] {
         let error = b.fails(&["upload", &doc, to]);
@@ -545,6 +546,15 @@ impl Terminal {
         self.ours.write_all(text.as_bytes()).unwrap();
     }
 
+    /// How much was typed that nothing has read yet.
+    fn waiting(&self) -> usize {
+        let mut count: libc::c_int = 0;
+        // SAFETY: the file is open, and the call only fills in the number.
+        let result = unsafe { libc::ioctl(self.theirs.as_raw_fd(), libc::FIONREAD, &mut count) };
+        assert_eq!(result, 0);
+        count as usize
+    }
+
     /// Its settings, without the note that there may be something to read again.
     fn settings(&self) -> [libc::tcflag_t; 4] {
         // SAFETY: all of it is numbers, so zeros are valid, and the call fills it in.
@@ -618,6 +628,142 @@ fn a_peer_can_be_browsed_in_a_terminal_that_is_as_before_afterwards() {
     assert!(b.succeeds(&["status"]).contains("Clipboard:"));
     let error = b.fails(&["browse", "status"]);
     assert!(error.contains("beam fetch status:"), "{error}");
+}
+
+/// Two paired devices and a folder. `b` may use the mounts of `a`, but there are none yet.
+fn served(folder: &Path) -> (Beam, Beam, PathBuf) {
+    let [mut a, mut b] = ["a", "b"].map(|name| Beam::new(folder, name, None));
+    a.succeeds(&["config", "set", "min_free_space", "0B"]);
+    a.run();
+    b.run();
+    pair(&a, &b);
+    b.stop();
+    a.succeeds(&["serve", "on", "b"]);
+    let shared = folder.join("shared");
+    fs::create_dir(&shared).unwrap();
+    (a, b, shared)
+}
+
+#[test]
+fn a_folder_to_upload_into_is_picked_in_the_terminal() {
+    let temp = tempfile::tempdir().unwrap();
+    let real = fs::canonicalize(temp.path()).unwrap();
+    let (a, b, shared) = served(&real);
+    fs::create_dir_all(shared.join("2026")).unwrap();
+    a.succeeds(&["mount", &format!("files:{}", shared.display())]);
+    let file = real.join("trip.mp4");
+    fs::write(&file, "new").unwrap();
+    let file = file.to_str().unwrap();
+    let upload = |more: &[&str]| {
+        let arguments = [&["upload", file], more].concat();
+        Terminal::run(b.command(&arguments))
+    };
+    let untouched = Terminal::run(Command::new("true")).settings();
+    let place = shared.join("2026/trip.mp4");
+
+    // Leaving uploads nothing, and is a failure.
+    for end in ["q", "\x03", "kill"] {
+        let mut terminal = upload(&["a"]);
+        terminal.shows("Upload trip.mp4 to a");
+        terminal.shows("files/");
+        terminal.types("l");
+        terminal.shows("2026/");
+        if end == "kill" {
+            let id = terminal.running.id().to_string();
+            assert!(Command::new("kill").arg(id).status().unwrap().success());
+        } else {
+            terminal.types(end);
+        }
+        terminal.shows("nothing was uploaded");
+        assert!(!terminal.running.wait().unwrap().success(), "{end}");
+        assert_eq!(terminal.settings(), untouched, "{end}");
+        assert_eq!(fs::read_dir(shared.join("2026")).unwrap().count(), 0);
+    }
+
+    // The end is the same as with a typed folder.
+    let typed = b.succeeds(&["upload", file, "a:files/2026"]);
+    fs::remove_file(&place).unwrap();
+    let pick = |mut terminal: Terminal| {
+        terminal.shows("files/");
+        terminal.types("l");
+        terminal.shows("2026/");
+        terminal.types("l");
+        terminal.shows("upload into files/2026");
+        terminal.types("p");
+        terminal.shows("\x1b[?1049l");
+        terminal
+    };
+    let mut terminal = pick(upload(&["a"]));
+    let path = format!("  {}\r\n", place.display());
+    terminal.shows(&path);
+    assert!(terminal.running.wait().unwrap().success());
+    assert_eq!(terminal.settings(), untouched);
+    let (_, after) = terminal.shown.split_once("\x1b[?1049l").unwrap();
+    assert!(after.contains(&typed.replace('\n', "\r\n")), "{after:?}");
+    assert_eq!(fs::read(&place).unwrap(), b"new");
+
+    // An existing file is only replaced with the option.
+    fs::write(&place, "old").unwrap();
+    let mut terminal = pick(upload(&["a:"]));
+    terminal.shows("files/2026/trip.mp4 already exists. Add --force");
+    assert!(!terminal.running.wait().unwrap().success());
+    assert_eq!(fs::read(&place).unwrap(), b"old");
+    let mut terminal = pick(upload(&["a", "--force"]));
+    terminal.shows(&path);
+    assert!(terminal.running.wait().unwrap().success());
+    assert_eq!(fs::read(&place).unwrap(), b"new");
+}
+
+#[test]
+fn what_is_wrong_is_said_before_a_folder_is_picked() {
+    let temp = tempfile::tempdir().unwrap();
+    let (a, b, _) = served(temp.path());
+    let file = temp.path().join("x");
+    let file = file.to_str().unwrap();
+    // The file comes before the terminal, which this command doesn't have.
+    assert!(b.fails(&["upload", file, "a"]).contains("can't read"));
+    fs::write(file, "x").unwrap();
+    let error = b.fails(&["upload", file, "a"]);
+    assert!(error.contains("needs a terminal"), "{error}");
+    let fails = |expected: &str| {
+        let mut terminal = Terminal::run(b.command(&["upload", file, "a"]));
+        terminal.shows(expected);
+        assert!(!terminal.running.wait().unwrap().success());
+        assert!(!terminal.shown.contains("\x1b[?1049h"), "it wasn't opened");
+    };
+    fails("beam mount");
+    a.succeeds(&["serve", "off"]);
+    fails("beam serve on b");
+}
+
+#[test]
+fn stopping_an_upload_into_a_picked_folder_leaves_nothing_behind() {
+    let temp = tempfile::tempdir().unwrap();
+    let (a, b, shared) = served(temp.path());
+    a.succeeds(&["mount", &format!("files:{}", shared.display())]);
+    let file = temp.path().join("large");
+    let large = fs::File::create(&file).unwrap();
+    large.set_len(5_000_000_000).unwrap();
+    let mut terminal = Terminal::run(b.command(&["upload", file.to_str().unwrap(), "a"]));
+    terminal.shows("files/");
+    terminal.types("l");
+    terminal.shows("upload into files");
+    terminal.types("p");
+    terminal.shows("\x1b[?1049l");
+    until_it_arrives(&shared);
+    // What is typed now is for whatever comes after the command.
+    terminal.types("typed\n");
+    let id = terminal.running.id().to_string();
+    let stopped = Command::new("kill").args(["-INT", &id]).status().unwrap();
+    assert!(stopped.success());
+    terminal.shows("Nothing was saved");
+    assert!(!terminal.running.wait().unwrap().success());
+    assert_eq!(terminal.waiting(), "typed\n".len());
+    let start = Instant::now();
+    while fs::read_dir(&shared).unwrap().count() > 0 {
+        assert!(start.elapsed() < Duration::from_secs(10), "it goes on");
+        sleep(Duration::from_millis(50));
+    }
 }
 
 #[test]

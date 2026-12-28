@@ -1,16 +1,20 @@
 //! Draws the view as lines of text, for a screen of any size.
 
+use std::path::Path;
+
 use unicode_width::UnicodeWidthStr;
 
 use super::folder::{Folder, Item};
-use super::view::{Clipboard, Content, Mode, Preview, Purpose, Side, State, Tab, View};
+use super::view::{Clipboard, Content, Mode, Picking, Preview, Purpose, Side, State, Tab, View};
 use crate::cli::screen::{Span, Style, clean, cut, fit, scroll, wrap};
 use crate::cli::{ago, count, readable_size};
 use crate::protocol::{Entry, EntryKind};
 
 type Line = Vec<Span>;
+/// A key, and what it does.
+type Key = (&'static str, &'static str);
 
-const KEYS: &[(&str, &str)] = &[
+const MOVING: &[Key] = &[
     (
         "h j k l, arrows",
         "Move. l and Right open a folder, h and Left leave it",
@@ -19,6 +23,8 @@ const KEYS: &[(&str, &str)] = &[
     ("Page Up/Down, Ctrl+B/F", "Move by a page"),
     ("Ctrl+U/D", "Move by half a page"),
     ("J, K", "Move the preview"),
+];
+const FILES: &[Key] = &[
     (
         "Enter",
         "Open a folder, or download a file into the folder of tab 2",
@@ -45,9 +51,19 @@ const KEYS: &[(&str, &str)] = &[
     ),
     ("Y, X", "Forget what y or x was pressed on"),
     ("d, D", "Delete for good, after a question"),
-    ("a", "Create a folder"),
+    CREATE,
     ("r", "Rename"),
     ("", ""),
+];
+const CREATE: Key = ("a", "Create a folder");
+const PICKING: &[Key] = &[
+    ("Enter", "Open a folder"),
+    ("", ""),
+    ("p", "Upload into the open folder"),
+    CREATE,
+    ("", ""),
+];
+const FINDING: &[Key] = &[
     ("/, n, N", "Find a name, then the next or previous one"),
     ("f", "Only show names with this text"),
     (".", "Show or hide names that start with a dot"),
@@ -57,9 +73,17 @@ const KEYS: &[(&str, &str)] = &[
     ),
     ("F5", "Load everything again"),
     ("", ""),
+];
+const HELP: Key = ("~, F1", "Show this help");
+const REST: &[Key] = &[
     ("w", "Show the transfers. There, x stops one"),
-    ("~, F1", "Show this help"),
+    HELP,
     ("q, Ctrl+C", "Leave"),
+];
+const PICKING_REST: &[Key] = &[
+    ("Esc", "Remove the filter"),
+    HELP,
+    ("q, Ctrl+C", "Leave without uploading anything"),
 ];
 
 impl View {
@@ -80,9 +104,10 @@ impl View {
         }
         lines.extend(match self.mode {
             Mode::Help(first) => {
-                let most = KEYS.len().saturating_sub(rows);
-                self.mode = Mode::Help(first.min(most));
-                help(first.min(most), width, rows)
+                let keys = self.keys();
+                let first = first.min(keys.len().saturating_sub(rows));
+                self.mode = Mode::Help(first);
+                help(&keys[first..], width, rows)
             }
             Mode::Transfers(selected) => self.transfer_lines(selected, width, rows),
             _ => self.columns(width, rows),
@@ -91,9 +116,25 @@ impl View {
         lines
     }
 
+    /// The keys that work here.
+    fn keys(&self) -> Vec<Key> {
+        match self.picking {
+            None => [MOVING, FILES, FINDING, REST],
+            Some(_) => [MOVING, PICKING, FINDING, PICKING_REST],
+        }
+        .concat()
+    }
+
     fn header(&self, width: usize) -> Line {
         let mut line = Row::new(width);
-        for (number, side) in [(1, Side::Peer), (2, Side::Here)] {
+        if let Some(Picking { what, .. }) = &self.picking {
+            // The other names matter too.
+            let what = cut(&clean(what), width / 3);
+            let title = format!(" Upload {what} to {} ", self.peer);
+            line.push(&title, Style::Selected);
+        }
+        let sides = [(1, Side::Peer), (2, Side::Here)];
+        for (number, side) in sides.into_iter().filter(|_| self.picking.is_none()) {
             let name = match side {
                 Side::Peer => &self.peer,
                 Side::Here => "this device",
@@ -113,16 +154,9 @@ impl View {
         if !tab.how.filter.is_empty() {
             notes.push_str(&format!("  filter: {}", clean(&tab.how.filter)));
         }
-        let mut path = clean(&tab.path.to_string_lossy());
+        let mut path = shorten(&tab.path, line.left.saturating_sub(1 + notes.width()));
         if path.is_empty() {
             path = "mounts".into();
-        }
-        // The end matters most.
-        while path.width() + 1 + notes.width() > line.left
-            && let Some((_, rest)) = path.trim_start_matches("…/").split_once('/')
-            && !rest.is_empty()
-        {
-            path = format!("…/{rest}");
         }
         line.push(&format!(" {path}"), Style::Bold);
         line.push(&notes, Style::Marked);
@@ -265,7 +299,12 @@ impl View {
                     _ => several("j, k: move   x: stop   Esc: back", Style::Dim),
                 }
             }
-            (Mode::Normal, Some((note, style))) => several(&clean(note), *style),
+            (Mode::Normal, Some((note, style))) => {
+                let mut lines: Vec<Line> = several(&clean(note), *style);
+                // Where p leads is always shown.
+                lines.extend(self.picking.is_some().then(|| self.status(width)));
+                lines
+            }
             (Mode::Normal, None) => vec![self.status(width)],
         }
     }
@@ -277,6 +316,9 @@ impl View {
                 "Sort by   a: name   m: time   s: size   e: extension   Upper case: reversed";
             line.push(keys, Style::Bold);
             return line.spans;
+        }
+        if self.picking.is_some() {
+            return self.where_to(width);
         }
         let tab = self.tab();
         let mut parts = Vec::new();
@@ -313,6 +355,34 @@ impl View {
             line.push(&format!("  {part}"), Style::Marked);
         }
         line.push("   ~: help", Style::Dim);
+        line.spans
+    }
+
+    /// Which folder would be chosen now, if any.
+    fn where_to(&self, width: usize) -> Line {
+        let mut line = Row::new(width);
+        let tab = self.tab();
+        let mut keys = "   q: cancel   ~: help";
+        match &tab.open {
+            _ if tab.path.as_os_str().is_empty() => {
+                line.push("Open a mount to upload into it", Style::Bold);
+            }
+            None if tab.problem.is_some() => {
+                line.push("Can't upload here now   F5: try again", Style::Bold);
+            }
+            None => line.push("Loading…", Style::Bold),
+            Some(open) if open.read_only => {
+                let text = "Nothing can be uploaded here, because this mount is read-only";
+                line.push(text, Style::Bold);
+            }
+            Some(_) => {
+                keys = "   a: new folder   q: cancel   ~: help";
+                let text = "p: upload into ";
+                let left = width.saturating_sub(text.width() + keys.width());
+                line.push(&format!("{text}{}", shorten(&tab.path, left)), Style::Bold);
+            }
+        }
+        line.push(keys, Style::Dim);
         line.spans
     }
 
@@ -369,6 +439,19 @@ impl Row {
     }
 }
 
+/// Leaves out the start of a path that is too long, because the end matters most. The last name always
+/// stays.
+fn shorten(path: &Path, width: usize) -> String {
+    let mut path = clean(&path.to_string_lossy());
+    while path.width() > width
+        && let Some((_, rest)) = path.trim_start_matches("…/").split_once('/')
+        && !rest.is_empty()
+    {
+        path = format!("…/{rest}");
+    }
+    path
+}
+
 /// Fills a part of the screen, so that nothing from before stays visible.
 fn filled(spans: Vec<Span>, width: usize, rows: usize) -> Vec<Line> {
     let mut spans = spans.into_iter();
@@ -379,8 +462,8 @@ fn filled(spans: Vec<Span>, width: usize, rows: usize) -> Vec<Line> {
     (0..rows).map(line).collect()
 }
 
-fn help(first: usize, width: usize, rows: usize) -> Vec<Line> {
-    let lines = KEYS.iter().skip(first).map(|(keys, what)| {
+fn help(keys: &[Key], width: usize, rows: usize) -> Vec<Line> {
+    let lines = keys.iter().map(|(keys, what)| {
         let line = format!(" {keys:<24}{what}");
         Span::new(line, Style::Plain)
     });

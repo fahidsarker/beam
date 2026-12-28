@@ -514,6 +514,196 @@ fn transfers_go_to_the_folder_of_the_other_tab() {
     assert!(view.is_left);
 }
 
+/// A view to choose a folder for `trip.mp4`, with these mounts.
+fn picking(mounts: Folder) -> View {
+    let mut view = View::picking("a", "trip.mp4".into());
+    let orders = view.take_orders();
+    answer(&mut view, &orders, "", Ok(mounts));
+    view
+}
+
+/// Opens the selected folder, with these items in it.
+fn enter(view: &mut View, key: &str, path: &str, inside: Folder) {
+    view.take_orders();
+    press(view, key);
+    assert_eq!(view.tab().path, PathBuf::from(path));
+    let orders = view.take_orders();
+    answer(view, &orders, path, Ok(inside));
+}
+
+fn picked(view: &View) -> Option<&str> {
+    let picking = view.picking.as_ref().unwrap();
+    picking.folder.as_ref().map(|path| path.to_str().unwrap())
+}
+
+fn last_line(view: &mut View) -> String {
+    screen(view, 100, 10).pop().unwrap()
+}
+
+#[test]
+fn p_picks_the_open_folder_and_not_the_highlighted_one() {
+    let mut view = picking(folder(&["docs/", "videos/"]));
+    let shown = screen(&mut view, 100, 10);
+    assert!(
+        shown[0].starts_with(" Upload trip.mp4 to a  mounts"),
+        "{shown:?}"
+    );
+    assert!(shown[9].starts_with("Open a mount to upload into it"));
+    press(&mut view, "j");
+    enter(&mut view, "l", "videos", folder(&["2026/", "x=1"]));
+    assert!(last_line(&mut view).starts_with("p: upload into videos   a: new folder   q: cancel"));
+    enter(&mut view, "\n", "videos/2026", folder(&["deep/", "y=1"]));
+    assert_eq!(selected(&view), "deep");
+    assert!(last_line(&mut view).starts_with("p: upload into videos/2026   a: new folder"));
+    // Neither key downloads or picks anything.
+    press(&mut view, "jl");
+    assert_eq!(note(&view), "");
+    press(&mut view, "\n");
+    assert!(note(&view).contains("press p"), "{}", note(&view));
+    assert!(
+        last_line(&mut view).contains("videos/2026"),
+        "also below a note"
+    );
+    assert!(!view.is_left && jobs(&mut view).is_empty());
+    press(&mut view, "kp");
+    assert!(view.is_left);
+    assert_eq!(picked(&view), Some("videos/2026"));
+
+    // An empty folder is as good as any, and so is one where everything is hidden.
+    for inside in [&[][..], &[".hidden"]] {
+        let mut view = picking(folder(&["docs/"]));
+        enter(&mut view, "l", "docs", folder(inside));
+        press(&mut view, "p");
+        assert_eq!(picked(&view), Some("docs"));
+    }
+}
+
+#[test]
+fn only_a_loaded_folder_that_can_be_changed_is_picked() {
+    let mut view = picking(folder(&["docs/"]));
+    let stays = |view: &mut View, key: &str, reason: &str| {
+        press(view, key);
+        assert!(note(view).contains(reason), "{key}: {}", note(view));
+        assert!(!view.is_left && picked(view).is_none());
+    };
+    stays(&mut view, "p", "Open a mount first");
+    stays(&mut view, "a", "Open a mount first");
+    view.take_orders();
+    press(&mut view, "l");
+    let orders = view.take_orders();
+    assert!(last_line(&mut view).starts_with("Loading"));
+    stays(&mut view, "p", "isn't loaded yet");
+    let problem = Problem {
+        text: "can't reach a".into(),
+        is_gone: false,
+    };
+    answer(&mut view, &orders, "docs", Err(problem));
+    stays(&mut view, "p", "isn't loaded yet");
+    assert!(last_line(&mut view).contains("F5: try again"));
+    view.press(KeyCode::F(5).into());
+    let orders = view.take_orders();
+    let read_only = Folder::new(vec![item("x=1")], false, true);
+    answer(&mut view, &orders, "docs", Ok(read_only));
+    press(&mut view, "j");
+    assert!(last_line(&mut view).starts_with("Nothing can be uploaded here"));
+    stays(&mut view, "p", "read-only");
+    stays(&mut view, "a", "read-only");
+    // Replacing is up to the command.
+    enter(&mut view, "hl", "docs", folder(&["x=1"]));
+    stays(&mut view, "P", "--force");
+}
+
+#[test]
+fn keys_that_are_off_while_picking_do_nothing() {
+    let mut view = View::picking("a", "trip.mp4".into());
+    let is_here = |order: &Order| matches!(order, Order::List { side, .. } if *side == Side::Here);
+    let orders = view.take_orders();
+    assert!(!orders.iter().any(is_here));
+    answer(&mut view, &orders, "", Ok(folder(&["docs/"])));
+    enter(&mut view, "l", "docs", folder(&["dir/", "x=1", "y=1"]));
+    let before = screen(&mut view, 100, 10);
+    view.take_orders();
+    for pressed in [
+        "y", "x", "Y", "X", "d", "D", "r", "w", "1", "2", "\t", " ", "v", "^a", "^r",
+    ] {
+        press(&mut view, pressed);
+        assert_eq!(screen(&mut view, 100, 10), before, "{pressed}");
+        assert!(matches!(view.mode, Mode::Normal), "{pressed}");
+        assert!(view.take_orders().is_empty(), "{pressed}");
+        assert!(view.active == Side::Peer && marked(&view).is_empty());
+    }
+    view.press(KeyCode::BackTab.into());
+    assert_eq!(view.active, Side::Peer);
+    // These still work.
+    press(&mut view, "fy\n");
+    assert_eq!(names(&view), ["y"]);
+    press(&mut view, "\x1b/x\n");
+    assert_eq!(selected(&view), "x");
+    press(&mut view, ",A");
+    assert_eq!(names(&view), ["dir", "y", "x"]);
+    press(&mut view, "~");
+    let help = screen(&mut view, 100, 40).join("\n");
+    assert!(help.contains("Upload into the open folder"), "{help}");
+    for other in ["Paste", "Mark", "Rename", "Delete", "transfers", "download"] {
+        assert!(!help.contains(other), "{other}: {help}");
+    }
+    press(&mut view, "\x1b");
+    view.press(KeyCode::F(5).into());
+    let orders = view.take_orders();
+    assert!(!orders.is_empty() && !orders.iter().any(is_here));
+}
+
+#[test]
+fn a_folder_that_was_created_while_picking_can_be_picked() {
+    let mut view = picking(folder(&["docs/"]));
+    enter(&mut view, "l", "docs", folder(&["a/", "z=1"]));
+    press(&mut view, "anew\n");
+    let created = changes(&mut view);
+    assert!(matches!(&created[..], [FileRequest::CreateFolder { path }] if path == "docs/new"));
+    // Leaving could stop that, so it asks first.
+    press(&mut view, "q");
+    assert!(last_line(&mut view).contains("Stop it and leave?"));
+    press(&mut view, "n");
+    assert!(!view.is_left);
+    view.hear(News::Changed(Ok("Created new".into())));
+    let orders = view.take_orders();
+    answer(&mut view, &orders, "docs", Ok(folder(&["a/", "new/", "z"])));
+    assert_eq!((selected(&view), note(&view)), ("new", "Created new"));
+    assert!(last_line(&mut view).starts_with("p: upload into docs   "));
+    enter(&mut view, "l", "docs/new", folder(&[]));
+    press(&mut view, "p");
+    assert_eq!(picked(&view), Some("docs/new"));
+}
+
+#[test]
+fn leaving_picks_nothing() {
+    for pressed in ["q", "^c", "~^c", "aname^c", "fx^c"] {
+        let mut view = picking(folder(&["docs/"]));
+        enter(&mut view, "l", "docs", folder(&["x=1"]));
+        press(&mut view, pressed);
+        assert!(view.is_left && picked(&view).is_none(), "{pressed}");
+    }
+}
+
+#[test]
+fn the_end_of_a_long_path_stays_visible_while_picking() {
+    let mut view = picking(folder(&["docs/"]));
+    enter(&mut view, "l", "docs", folder(&["a long name/"]));
+    enter(&mut view, "l", "docs/a long name", folder(&["2026/"]));
+    enter(&mut view, "l", "docs/a long name/2026", folder(&[]));
+    for (width, expected) in [
+        (100, "p: upload into docs/a long name/2026   a: new folder"),
+        (
+            70,
+            "p: upload into …/2026   a: new folder   q: cancel   ~: help",
+        ),
+        (30, "p: upload into …/2026   a: ne…"),
+    ] {
+        let shown = screen(&mut view, width, 10).pop().unwrap();
+        assert!(shown.starts_with(expected), "{width}: {shown}");
+    }
+}
+
 #[test]
 fn ctrl_c_leaves_from_everywhere() {
     for pressed in ["", "d", "aname", "~", "w", "f", ",", "g"] {
@@ -571,6 +761,35 @@ fn states() -> Vec<View> {
     let mut view = open(&items);
     view.note = Some((format!("{wide} {nasty} {family}"), Style::Problem));
     views.push(view);
+    for what in ["trip.mp4", nasty, &wide, &family] {
+        views.push(View::picking("a", what.into()));
+        for keys in [
+            "",
+            "p",
+            "P",
+            "G\n",
+            "~",
+            "~jjjjjjjjjj",
+            "a",
+            "f漢",
+            ",",
+            "l",
+        ] {
+            let mut view = View::picking("a", what.into());
+            let orders = view.take_orders();
+            answer(
+                &mut view,
+                &orders,
+                "",
+                Ok(folder(&["dir/", &format!("{wide}/")])),
+            );
+            let path = if keys == "p" { "dir" } else { &wide };
+            let first = if keys == "p" { "l" } else { "Gl" };
+            enter(&mut view, first, path, folder(&items));
+            press(&mut view, keys);
+            views.push(view);
+        }
+    }
     views
 }
 

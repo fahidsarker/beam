@@ -20,6 +20,7 @@ const ONLY_COPY: &str = "Files of this device can only be copied from here, with
 const NO_MOUNT: &str =
     "Open a mount first. Mounts can only be changed on the device that shares them";
 const READ_ONLY: &str = "This mount is read-only, so nothing in it can be changed from here";
+const NOT_LOADED: &str = "This folder isn't loaded yet. If that doesn't change, try F5";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
@@ -364,11 +365,39 @@ pub struct View {
     last_ticket: u64,
     orders: Vec<Order>,
     pub is_left: bool,
+    /// Only if a folder is chosen here to upload into.
+    pub picking: Option<Picking>,
+}
+
+/// An upload that still needs a folder.
+pub struct Picking {
+    /// Like `photo.jpg` or `3 items`.
+    pub what: String,
+    /// The folder, once it is chosen.
+    pub folder: Option<PathBuf>,
 }
 
 impl View {
     pub fn new(peer: &str, path: PathBuf, here: PathBuf) -> Self {
-        let mut view = Self {
+        let mut view = Self::empty(peer, path, here);
+        for side in [Side::Peer, Side::Here] {
+            view.load(side);
+            view.load_parent(side);
+        }
+        view
+    }
+
+    /// A view of the mounts of a peer, to choose the folder that this is uploaded into. Nothing of
+    /// this device is shown.
+    pub fn picking(peer: &str, what: String) -> Self {
+        let mut view = Self::empty(peer, PathBuf::new(), PathBuf::new());
+        view.picking = Some(Picking { what, folder: None });
+        view.load(Side::Peer);
+        view
+    }
+
+    fn empty(peer: &str, path: PathBuf, here: PathBuf) -> Self {
+        Self {
             peer: peer.into(),
             tabs: [Tab::new(Side::Peer, path), Tab::new(Side::Here, here)],
             active: Side::Peer,
@@ -390,12 +419,8 @@ impl View {
             last_ticket: 0,
             orders: Vec::new(),
             is_left: false,
-        };
-        for side in [Side::Peer, Side::Here] {
-            view.load(side);
-            view.load_parent(side);
+            picking: None,
         }
-        view
     }
 
     pub fn take_orders(&mut self) -> Vec<Order> {
@@ -701,13 +726,14 @@ impl View {
     fn press_control(&mut self, c: char) {
         self.first_key = None;
         let page = self.rows.max(2) - 1;
+        let can_mark = self.picking.is_none();
         let tab = self.tab_mut();
         match c {
             'u' => tab.select(|place| place.saturating_sub(page.div_ceil(2))),
             'd' => tab.select(|place| place + page.div_ceil(2)),
             'b' => tab.select(|place| place.saturating_sub(page)),
             'f' => tab.select(|place| place + page),
-            'a' | 'r' => {
+            'a' | 'r' if can_mark => {
                 tab.range = None;
                 let Some(open) = &tab.open else {
                     return;
@@ -728,6 +754,24 @@ impl View {
             (Some(','), KeyCode::Char(c)) => return self.sort(c),
             // Not a second key after all.
             _ => {}
+        }
+        if self.picking.is_some() {
+            match code {
+                KeyCode::Char('p') => return self.pick(),
+                KeyCode::Char('P') => {
+                    return self.tell(
+                        "To replace files that are already there, leave with q and add --force to \
+                         the command",
+                    );
+                }
+                // There is nothing to mark, copy, change or switch to.
+                KeyCode::Char(
+                    'y' | 'Y' | 'x' | 'X' | 'd' | 'D' | 'r' | 'w' | '1' | '2' | ' ' | 'v',
+                )
+                | KeyCode::Tab
+                | KeyCode::BackTab => return,
+                _ => {}
+            }
         }
         let page = self.rows.max(2) - 1;
         let tab = self.tab_mut();
@@ -818,6 +862,21 @@ impl View {
         }
     }
 
+    /// Chooses the open folder to upload into.
+    fn pick(&mut self) {
+        let tab = self.tab();
+        // Only then is it known whether it is read-only.
+        let not_loaded = tab.open.is_none().then_some(NOT_LOADED);
+        if let Some(reason) = tab.fixed().or(not_loaded) {
+            return self.warn(reason);
+        }
+        let folder = tab.path.clone();
+        if let Some(picking) = &mut self.picking {
+            picking.folder = Some(folder);
+            self.is_left = true;
+        }
+    }
+
     fn other(&self) -> Side {
         match self.active {
             Side::Peer => Side::Here,
@@ -875,6 +934,8 @@ impl View {
             });
         } else if item.is_folder() {
             self.go(side, path);
+        } else if download && self.picking.is_some() {
+            self.tell("This is a file. To upload into the folder that is open, press p");
         } else if download && side == Side::Peer {
             self.download(vec![path], false);
         } else if download {
