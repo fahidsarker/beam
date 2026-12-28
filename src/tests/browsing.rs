@@ -146,7 +146,7 @@ async fn files_are_downloaded_uploaded_moved_and_deleted_with_keys() {
 }
 
 #[tokio::test]
-async fn a_folder_to_upload_into_is_picked_and_created_with_keys() {
+async fn a_folder_to_send_into_is_picked_and_created_with_keys() {
     let (setup, own) = writable().await;
     fs::create_dir(setup.shared.join("trip")).unwrap();
     let (node, client) = (setup.b.node().clone(), setup.b.client().clone());
@@ -160,13 +160,13 @@ async fn a_folder_to_upload_into_is_picked_and_created_with_keys() {
     view.press("l");
     view.select("trip").await;
     view.press("\n");
-    view.shows("p: upload into files/trip ").await;
+    view.shows("p: send into files/trip ").await;
     view.shows("Nothing here").await;
     view.press("anew\n");
     view.shows("Created new").await;
     view.select("new").await;
     view.press("l");
-    view.shows("p: upload into files/trip/new ").await;
+    view.shows("p: send into files/trip/new ").await;
     view.press("p");
     assert!(view.browser.view.is_left);
     let picking = view.browser.view.picking.as_ref().unwrap();

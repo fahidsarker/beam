@@ -15,7 +15,7 @@ use tokio::time::{sleep, timeout};
 use super::memory::{LARGE, measure};
 use super::{QUIET, TestDevice, describe, eventually};
 use crate::cli::receive::{receive_all, start};
-use crate::cli::send::deliver;
+use crate::cli::send::inbox::deliver;
 use crate::client::{CallError, Link};
 use crate::clipboard::{Content, Formats};
 use crate::content::files::contents;

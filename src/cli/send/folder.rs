@@ -1,4 +1,4 @@
-//! `upload`. Talks to the peer directly, without the background program.
+//! Sends into a folder in a mount of a peer.
 
 use std::fs;
 use std::io::{IsTerminal, stdin, stdout};
@@ -8,42 +8,29 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread;
 
-use anyhow::{Context, Result, bail, ensure};
-use clap::Args;
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::sync::oneshot;
 
-use super::fetch::{explain, plain};
-use super::receive::describe;
-use super::screen::clean;
-use super::send::{Progress, pack, show_until_stopped};
-use super::{browse, count};
-use crate::client::{Client, Payload};
-use crate::config::Home;
+use super::{Progress, pack, show_until_stopped};
+use crate::cli::fetch::{self, plain};
+use crate::cli::receive::describe;
+use crate::cli::screen::clean;
+use crate::cli::{browse, count};
+use crate::client::{CallError, Client, Payload};
 use crate::content::archive::Archive;
 use crate::db::Peer;
 use crate::node::Node;
-use crate::protocol::{MAX_UPLOADS, Part, UploadItem, UploadOffer};
+use crate::protocol::{FileProblem, MAX_UPLOADS, Part, UploadItem, UploadOffer};
 use crate::util::random;
 
-#[derive(Args)]
-pub struct Upload {
-    /// The files and folders to upload
-    #[arg(required = true, value_name = "PATH")]
+/// With an empty `path`, the user chooses the folder in the terminal.
+pub async fn run(
+    node: Arc<Node>,
+    peer: Peer,
+    path: &str,
     paths: Vec<PathBuf>,
-    /// The peer and the folder to save them in, like laptop:videos/2026. The folder is created if it
-    /// is missing. With only laptop, you choose the folder in the terminal
-    #[arg(value_name = "PEER[:FOLDER]")]
-    to: String,
-    /// Replace files that are already there, and merge folders
-    #[arg(long)]
     force: bool,
-}
-
-pub async fn run(home: &Home, upload: Upload) -> Result<()> {
-    let Upload { paths, to, force } = upload;
-    let (name, path) = to.split_once(':').unwrap_or((&to, ""));
-    let node = Arc::new(Node::open(home)?);
-    let peer = node.db.peer_named(name)?;
+) -> Result<()> {
     let mut folder = plain(path)?;
     let client = Arc::new(Client::new(node.clone())?);
     let is_picked = folder.is_empty();
@@ -61,13 +48,13 @@ pub async fn run(home: &Home, upload: Upload) -> Result<()> {
         // Until the view was shown, Ctrl+C ends the program by itself.
         result = &mut stop, if is_picked => {
             result?;
-            bail!("stopped. Nothing was uploaded");
+            bail!("stopped. Nothing was sent");
         }
     };
-    let uploaded = send(&client, &peer, archive, &folder, force, &progress, stop).await;
-    let uploaded = uploaded.map_err(|error| explain(&node, &peer, error))?;
-    println!("Uploaded {} to {name}:", uploaded.what);
-    for path in uploaded.paths {
+    let sent = send(&client, &peer, archive, &folder, force, &progress, stop).await;
+    let sent = sent.map_err(|error| explain(&node, &peer, error))?;
+    println!("Sent {} to {}:", sent.what, peer.name);
+    for path in sent.paths {
         println!("  {path}");
     }
     Ok(())
@@ -86,15 +73,16 @@ async fn pick(
     let name = &peer.name;
     ensure!(
         stdin().is_terminal() && stdout().is_terminal(),
-        "choosing a folder needs a terminal. Name the folder too, like {name}:videos. See what \
-         {name} has with: beam fetch {name}:"
+        "choosing a folder needs a terminal. Name the folder too, like --to {name}:videos. See \
+         what {name} has with: beam fetch {name}:"
     );
     let mounts = client.list_folder(peer, "").await;
     let mounts = mounts.map_err(|error| explain(node, peer, error))?;
     ensure!(
         !mounts.entries.is_empty(),
-        "{name} has no mounts to upload into. Add one on it, like this:\n  beam mount \
-         videos:~/Movies"
+        "{name} has no mounts to send into. Add one on it, like this:\n  beam mount \
+         videos:~/Movies\n{}",
+        or_inbox(name)
     );
     let what = match paths {
         [path] => {
@@ -106,7 +94,26 @@ async fn pick(
         _ => count(paths.len(), "item", "items"),
     };
     let picked = browse::pick(node.clone(), client.clone(), peer.clone(), what).await?;
-    picked.context("no folder was chosen, so nothing was uploaded")
+    picked.context("no folder was chosen, so nothing was sent")
+}
+
+/// Says what to do if the peer didn't take it.
+fn explain(node: &Node, peer: &Peer, error: impl Into<anyhow::Error>) -> anyhow::Error {
+    let error = error.into();
+    let is_not_served = matches!(
+        error.downcast_ref(),
+        Some(CallError::Files(FileProblem::NotServed))
+    );
+    let error = fetch::explain(node, peer, error);
+    if is_not_served {
+        return anyhow!("{error}\n{}", or_inbox(&peer.name));
+    }
+    error
+}
+
+/// What works without any mount.
+fn or_inbox(name: &str) -> String {
+    format!("Or use --to {name} --inbox, which works while {name} runs `beam receive <folder>`")
 }
 
 pub struct Uploaded {
@@ -130,15 +137,15 @@ pub async fn send(
         let text = name.to_str().map(str::to_owned);
         let name = text.with_context(|| {
             let name = name.display();
-            format!("{name} can't be uploaded by itself, because its name is not valid text")
+            format!("{name} can't be sent by itself, because its name is not valid text")
         })?;
         Ok(UploadItem { name, is_folder })
     });
     let items: Vec<_> = items.collect::<Result<_>>()?;
     ensure!(
         items.len() <= MAX_UPLOADS,
-        "only {MAX_UPLOADS} files and folders can be uploaded at once. Upload the folder around \
-         them instead"
+        "only {MAX_UPLOADS} files and folders can be sent at once. Send the folder around them \
+         instead"
     );
     let offer = UploadOffer {
         id: hex::encode(random::<16>()),

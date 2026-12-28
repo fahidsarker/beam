@@ -16,7 +16,6 @@ pub(crate) mod send;
 pub(crate) mod serve;
 mod setup;
 mod uninstall;
-pub(crate) mod upload;
 
 use std::env::args_os;
 use std::ffi::OsString;
@@ -99,9 +98,9 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Send files, folders, text or the clipboard to a peer
+    /// Send files into a mount of a peer, or files, text or the clipboard to its `beam receive`
     Send(send::Send),
-    /// Accept what your peers send with `beam send`, until Ctrl+C or always
+    /// Accept what peers send with `beam send --inbox`, and text and the clipboard, until Ctrl+C or always
     Receive(receive::Receive),
     /// Share a folder under a name, or list the shared ones. `beam serve` chooses who may use them
     Mount {
@@ -122,8 +121,6 @@ enum Command {
     },
     /// Download a file or folder from a mount of a peer, or list what is there
     Fetch(fetch::Fetch),
-    /// Upload files and folders into a mount of a peer
-    Upload(upload::Upload),
     /// Look around in the mounts of a peer, and move files both ways. `beam <peer>` does the same
     Browse(browse::Browse),
     /// Sync what you copy with your peers. Shows whether that is on
@@ -220,7 +217,6 @@ pub fn run() -> Result<()> {
             Command::Unmount { names } => mount::remove(&home, &names, chosen).await,
             Command::Serve { action } => serve::run(&home, action).await,
             Command::Fetch(fetch) => fetch::run(&home, fetch).await,
-            Command::Upload(upload) => upload::run(&home, upload).await,
             Command::Browse(browse) => browse::run(&home, browse).await,
             Command::Clipboard { action } => clipboard::run(&home, action).await,
             Command::History(history) => history::run(&home, history).await,
@@ -274,8 +270,14 @@ fn similar(word: &str) -> Option<String> {
     let commands = clap::Command::new("beam").subcommands(known.cloned());
     let error = commands.try_get_matches_from(["beam", word]).err()?;
     match error.get(ContextKind::SuggestedSubcommand)? {
-        // The best one is the last.
-        ContextValue::Strings(similar) => similar.last().cloned(),
+        // The best one is the last. With another first letter, it is rarely what was meant.
+        ContextValue::Strings(similar) => {
+            let first = word.chars().next()?.to_ascii_lowercase();
+            let mut best_first = similar.iter().rev();
+            best_first
+                .find(|command| command.starts_with(first))
+                .cloned()
+        }
         _ => None,
     }
 }
@@ -290,7 +292,6 @@ impl Command {
             Self::Status { .. }
             | Self::Serve { .. }
             | Self::Fetch(_)
-            | Self::Upload(_)
             | Self::Browse(_)
             | Self::Pair { .. }
             | Self::Peers { .. }
@@ -375,10 +376,46 @@ mod tests {
     }
 
     #[test]
+    fn what_to_send_and_where_to_can_be_combined() {
+        let send = |arguments: &str| {
+            let arguments = arguments.split(' ');
+            Cli::try_parse_from(["beam", "send"].into_iter().chain(arguments)).is_ok()
+        };
+        for arguments in [
+            "x --to a",
+            "x y --to a:b --force",
+            "--to a x --inbox",
+            "--to a",
+            "--to a --inbox",
+            "--to a --text hi",
+            "--to a --text hi --inbox",
+            "--to a -- --text",
+        ] {
+            assert!(send(arguments), "{arguments}");
+        }
+        for arguments in [
+            "x",
+            "--text hi",
+            "a x --inbox",
+            "x --to",
+            "x --to a --to b",
+            "x --to a --inbox --force",
+            "x --to a --text hi",
+            "--to a --text hi --force",
+        ] {
+            assert!(!send(arguments), "{arguments}");
+        }
+    }
+
+    #[test]
     fn a_typo_gets_a_suggestion() {
         assert_eq!(similar("fetc").as_deref(), Some("fetch"));
         assert_eq!(similar("brows").as_deref(), Some("browse"));
-        assert_eq!(similar("xyz"), None);
+        assert_eq!(similar("Statsu").as_deref(), Some("status"));
+        // `clipboard` has many of the same letters.
+        for word in ["xyz", "upload", ""] {
+            assert_eq!(similar(word), None, "{word}");
+        }
     }
 
     #[test]

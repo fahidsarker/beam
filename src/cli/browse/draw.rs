@@ -59,7 +59,7 @@ const CREATE: Key = ("a", "Create a folder");
 const PICKING: &[Key] = &[
     ("Enter", "Open a folder"),
     ("", ""),
-    ("p", "Upload into the open folder"),
+    ("p", "Send into the open folder"),
     CREATE,
     ("", ""),
 ];
@@ -83,7 +83,7 @@ const REST: &[Key] = &[
 const PICKING_REST: &[Key] = &[
     ("Esc", "Remove the filter"),
     HELP,
-    ("q, Ctrl+C", "Leave without uploading anything"),
+    ("q, Ctrl+C", "Leave without sending anything"),
 ];
 
 impl View {
@@ -130,7 +130,7 @@ impl View {
         if let Some(Picking { what, .. }) = &self.picking {
             // The other names matter too.
             let what = cut(&clean(what), width / 3);
-            let title = format!(" Upload {what} to {} ", self.peer);
+            let title = format!(" Send {what} to {} ", self.peer);
             line.push(&title, Style::Selected);
         }
         let sides = [(1, Side::Peer), (2, Side::Here)];
@@ -365,19 +365,19 @@ impl View {
         let mut keys = "   q: cancel   ~: help";
         match &tab.open {
             _ if tab.path.as_os_str().is_empty() => {
-                line.push("Open a mount to upload into it", Style::Bold);
+                line.push("Open a mount to send into it", Style::Bold);
             }
             None if tab.problem.is_some() => {
-                line.push("Can't upload here now   F5: try again", Style::Bold);
+                line.push("Can't send here now   F5: try again", Style::Bold);
             }
             None => line.push("Loading…", Style::Bold),
             Some(open) if open.read_only => {
-                let text = "Nothing can be uploaded here, because this mount is read-only";
+                let text = "Nothing can be sent here, because this mount is read-only";
                 line.push(text, Style::Bold);
             }
             Some(_) => {
                 keys = "   a: new folder   q: cancel   ~: help";
-                let text = "p: upload into ";
+                let text = "p: send into ";
                 let left = width.saturating_sub(text.width() + keys.width());
                 line.push(&format!("{text}{}", shorten(&tab.path, left)), Style::Bold);
             }

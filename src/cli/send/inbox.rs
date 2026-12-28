@@ -1,48 +1,37 @@
-//! `send`. Talks to the peer directly, without the background program.
+//! Sends to a peer that is receiving, with `beam receive` or all the time.
 
-use std::io::{IsTerminal, Write, stderr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use bytes::Bytes;
-use clap::Args;
 
-use super::receive::{describe, interrupted};
+use super::{Progress, pack, show};
+use crate::cli::receive::describe;
 use crate::client::{CallError, Client, Payload};
 use crate::clipboard::{Clipboard, Content, Found, SystemClipboard};
-use crate::config::{Home, Size};
-use crate::content::archive::Archive;
+use crate::config::Size;
+use crate::db::Peer;
 use crate::db::items::Origin;
 use crate::node::Node;
 use crate::protocol::{Answer, NOT_RECEIVING, Offer, Part, Refusal};
 use crate::store::Keep;
 use crate::util::now_ms;
 
-#[derive(Args)]
-pub struct Send {
-    /// The peer's name. It has to run `beam receive`, or always accept items from this device
-    peer: String,
-    /// The files and folders to send. Without any, sends what is on the clipboard
+/// Without files or text, sends what is on the clipboard.
+pub async fn run(
+    node: Arc<Node>,
+    peer: Peer,
     paths: Vec<PathBuf>,
-    /// Send this text instead
-    #[arg(long, conflicts_with = "paths")]
     text: Option<String>,
-}
-
-pub async fn run(home: &Home, send: Send) -> Result<()> {
-    let node = Arc::new(Node::open(home)?);
-    // Before looking for files, because a missing name makes the first path the peer.
-    node.db.peer_named(&send.peer)?;
-    let content = match send.text {
+) -> Result<()> {
+    let content = match text {
         Some(text) => Content::text(&text),
-        None if send.paths.is_empty() => on_clipboard(&SystemClipboard::default())?,
-        None => Content::Files(send.paths),
+        None if paths.is_empty() => on_clipboard(&SystemClipboard::default())?,
+        None => Content::Files(paths),
     };
-    let sent = deliver(node, &send.peer, content, true).await?;
-    println!("Sent {} to {}.", describe(&sent), send.peer);
+    let sent = deliver(node, &peer.name, content, true).await?;
+    println!("Sent {} to {}.", describe(&sent), peer.name);
     Ok(())
 }
 
@@ -181,66 +170,6 @@ fn prepare(content: Content) -> Result<Prepared> {
                 paths: paths.collect::<Result<_, _>>()?,
             })
         }
-    }
-}
-
-/// Lists what to send, and says what can't be sent.
-pub fn pack(paths: &[PathBuf]) -> Result<Archive> {
-    let archive = Archive::of(paths)?;
-    for path in &archive.left_out {
-        eprintln!(
-            "Left out {}: it is not a file, folder or link",
-            path.display()
-        );
-    }
-    ensure!(!archive.is_empty(), "there is nothing to send");
-    Ok(archive)
-}
-
-/// How much was sent or received, in bytes.
-#[derive(Default)]
-pub struct Progress {
-    pub done: Arc<AtomicU64>,
-    /// 0 until it is known.
-    pub total: AtomicU64,
-}
-
-impl Progress {
-    /// Like `45% of 1.2GB`.
-    pub fn text(&self) -> Option<String> {
-        let total = self.total.load(Ordering::Relaxed);
-        let percent = (self.done.load(Ordering::Relaxed) * 100).checked_div(total)?;
-        Some(format!("{percent}% of {}", super::readable_size(total)))
-    }
-}
-
-/// Shows the progress on the terminal until it is dropped.
-async fn show(progress: &Progress) {
-    let mut line = None;
-    loop {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        if let Some(text) = progress.text().filter(|_| stderr().is_terminal()) {
-            line.get_or_insert(Line);
-            eprint!("\r\x1b[K{text}");
-            let _ = stderr().flush();
-        }
-    }
-}
-
-/// Shows the progress on the terminal until the user stops the command.
-pub async fn show_until_stopped(progress: &Progress) -> Result<()> {
-    tokio::select! {
-        () = show(progress) => unreachable!("progress is shown until the end"),
-        result = interrupted() => result,
-    }
-}
-
-/// The line on the terminal that shows the progress. Dropping it empties the line.
-struct Line;
-
-impl Drop for Line {
-    fn drop(&mut self) {
-        eprint!("\r\x1b[K");
     }
 }
 

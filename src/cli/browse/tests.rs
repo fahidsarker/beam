@@ -545,16 +545,16 @@ fn p_picks_the_open_folder_and_not_the_highlighted_one() {
     let mut view = picking(folder(&["docs/", "videos/"]));
     let shown = screen(&mut view, 100, 10);
     assert!(
-        shown[0].starts_with(" Upload trip.mp4 to a  mounts"),
+        shown[0].starts_with(" Send trip.mp4 to a  mounts"),
         "{shown:?}"
     );
-    assert!(shown[9].starts_with("Open a mount to upload into it"));
+    assert!(shown[9].starts_with("Open a mount to send into it"));
     press(&mut view, "j");
     enter(&mut view, "l", "videos", folder(&["2026/", "x=1"]));
-    assert!(last_line(&mut view).starts_with("p: upload into videos   a: new folder   q: cancel"));
+    assert!(last_line(&mut view).starts_with("p: send into videos   a: new folder   q: cancel"));
     enter(&mut view, "\n", "videos/2026", folder(&["deep/", "y=1"]));
     assert_eq!(selected(&view), "deep");
-    assert!(last_line(&mut view).starts_with("p: upload into videos/2026   a: new folder"));
+    assert!(last_line(&mut view).starts_with("p: send into videos/2026   a: new folder"));
     // Neither key downloads or picks anything.
     press(&mut view, "jl");
     assert_eq!(note(&view), "");
@@ -605,7 +605,7 @@ fn only_a_loaded_folder_that_can_be_changed_is_picked() {
     let read_only = Folder::new(vec![item("x=1")], false, true);
     answer(&mut view, &orders, "docs", Ok(read_only));
     press(&mut view, "j");
-    assert!(last_line(&mut view).starts_with("Nothing can be uploaded here"));
+    assert!(last_line(&mut view).starts_with("Nothing can be sent here"));
     stays(&mut view, "p", "read-only");
     stays(&mut view, "a", "read-only");
     // Replacing is up to the command.
@@ -643,7 +643,7 @@ fn keys_that_are_off_while_picking_do_nothing() {
     assert_eq!(names(&view), ["dir", "y", "x"]);
     press(&mut view, "~");
     let help = screen(&mut view, 100, 40).join("\n");
-    assert!(help.contains("Upload into the open folder"), "{help}");
+    assert!(help.contains("Send into the open folder"), "{help}");
     for other in ["Paste", "Mark", "Rename", "Delete", "transfers", "download"] {
         assert!(!help.contains(other), "{other}: {help}");
     }
@@ -669,7 +669,7 @@ fn a_folder_that_was_created_while_picking_can_be_picked() {
     let orders = view.take_orders();
     answer(&mut view, &orders, "docs", Ok(folder(&["a/", "new/", "z"])));
     assert_eq!((selected(&view), note(&view)), ("new", "Created new"));
-    assert!(last_line(&mut view).starts_with("p: upload into docs   "));
+    assert!(last_line(&mut view).starts_with("p: send into docs   "));
     enter(&mut view, "l", "docs/new", folder(&[]));
     press(&mut view, "p");
     assert_eq!(picked(&view), Some("docs/new"));
@@ -692,12 +692,12 @@ fn the_end_of_a_long_path_stays_visible_while_picking() {
     enter(&mut view, "l", "docs/a long name", folder(&["2026/"]));
     enter(&mut view, "l", "docs/a long name/2026", folder(&[]));
     for (width, expected) in [
-        (100, "p: upload into docs/a long name/2026   a: new folder"),
+        (100, "p: send into docs/a long name/2026   a: new folder"),
         (
-            70,
-            "p: upload into …/2026   a: new folder   q: cancel   ~: help",
+            68,
+            "p: send into …/2026   a: new folder   q: cancel   ~: help",
         ),
-        (30, "p: upload into …/2026   a: ne…"),
+        (28, "p: send into …/2026   a: ne…"),
     ] {
         let shown = screen(&mut view, width, 10).pop().unwrap();
         assert!(shown.starts_with(expected), "{width}: {shown}");

@@ -76,7 +76,7 @@ pub async fn run(home: &Home, receive: Receive) -> Result<()> {
         None => println!("Receiving to the clipboard"),
     }
     let own_name = Config::load(home)?.name;
-    println!("On the other device, run: beam send {own_name} <files or folders>");
+    println!("On the other device, run: beam send <files or folders> --to {own_name} --inbox");
     println!("Press Ctrl+C to stop.\n");
     tokio::select! {
         result = receive_all(&mut connection, folder.as_deref(), receive.once) => result,

@@ -935,7 +935,7 @@ impl View {
         } else if item.is_folder() {
             self.go(side, path);
         } else if download && self.picking.is_some() {
-            self.tell("This is a file. To upload into the folder that is open, press p");
+            self.tell("This is a file. To send into the folder that is open, press p");
         } else if download && side == Side::Peer {
             self.download(vec![path], false);
         } else if download {

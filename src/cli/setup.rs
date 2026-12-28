@@ -108,7 +108,7 @@ pub async fn run(
         println!("\nDone. To send something, run this on the device that gets it:");
         println!("  beam receive <folder>");
         println!("and this on the other one:");
-        println!("  beam send <its name> <files or folders>");
+        println!("  beam send <files or folders> --to <its name> --inbox");
     } else {
         println!("Pair one later with: beam pair");
     }

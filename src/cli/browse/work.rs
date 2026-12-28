@@ -15,7 +15,7 @@ use tokio::time::sleep;
 
 use super::folder::{Folder, Item};
 use super::view::{Content, Job, News, Order, Problem, Side, View, Work, text};
-use crate::cli::{count, fetch, upload};
+use crate::cli::{count, fetch, send};
 use crate::client::{CallError, Client};
 use crate::content::archive::Archive;
 use crate::content::files::ADD_FORCE;
@@ -282,7 +282,8 @@ impl PeerLink {
                     number => format!(", without {number} that can't be uploaded"),
                 };
                 let to = text(to);
-                let sent = upload::send(client, &peer, archive, &to, force, &job.progress, stop);
+                let sent =
+                    send::folder::send(client, &peer, archive, &to, force, &job.progress, stop);
                 Ok(format!("Uploaded {}{left_out}", sent.await?.what))
             }
         }

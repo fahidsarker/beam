@@ -201,14 +201,14 @@ fn two_beams_on_one_computer_send_to_each_other() {
     fs::write(&file, vec![7; 300_000]).unwrap();
     let file = file.to_str().unwrap();
     assert!(
-        a.fails(&["send", "b", file])
+        a.fails(&["send", file, "--to", "b", "--inbox"])
             .contains("--auto-approve-from a")
     );
     let answer = b.succeeds(&["receive", inbox_text, "--auto-approve-from=a"]);
     assert!(answer.contains("Always receiving from a"), "{answer}");
     assert!(answer.contains("It can."), "{answer}");
     assert!(
-        a.succeeds(&["send", "b", file])
+        a.succeeds(&["send", file, "--to", "b", "--inbox"])
             .contains("Sent quarterly-report.pdf")
     );
     let received = inbox.join("quarterly-report.pdf");
@@ -218,7 +218,7 @@ fn two_beams_on_one_computer_send_to_each_other() {
     b.stop();
     b.succeeds(&["history", "on"]);
     b.run();
-    a.succeeds(&["send", "b", "--text", "some secret words"]);
+    a.succeeds(&["send", "--text", "some secret words", "--to", "b"]);
     assert_eq!(
         fs::read(inbox.join("text.txt")).unwrap(),
         b"some secret words"
@@ -237,7 +237,10 @@ fn two_beams_on_one_computer_send_to_each_other() {
 
     let answer = b.succeeds(&["receive", "--stop-from", "a"]);
     assert!(answer.contains("only accepted while"), "{answer}");
-    assert!(a.fails(&["send", "b", file]).contains("isn't receiving"));
+    assert!(
+        a.fails(&["send", file, "--to", "b", "--inbox"])
+            .contains("isn't receiving")
+    );
 
     // Neither names nor content end up in a log.
     for beam in [&a, &b] {
@@ -411,24 +414,24 @@ fn a_served_peer_uploads_files_into_a_mount() {
     ];
     a.succeeds(&["mount", &mounts[0], &mounts[1], &mounts[2]]);
 
-    let error = b.fails(&["upload", &image, "a:images/path/to"]);
+    let error = b.fails(&["send", &image, "--to", "a:images/path/to"]);
     assert!(error.contains("read-only"), "{error}");
-    let answer = b.succeeds(&["upload", &video, "a:videos/path/to/"]);
+    let answer = b.succeeds(&["send", &video, "--to", "a:videos/path/to/"]);
     let place = videos.join("path/to/secret-video.mp4");
     let shown = format!("(20B) to a:\n  {}\n", place.display());
     assert!(answer.contains(&shown), "{answer}");
     assert_eq!(fs::read(&place).unwrap(), b"new secret-video.mp4");
-    let error = b.fails(&["upload", &doc, "a:docs/work"]);
+    let error = b.fails(&["send", &doc, "--to", "a:docs/work"]);
     assert!(
         error.contains("docs/work/doc.pdf already exists. Add --force"),
         "{error}"
     );
     assert_eq!(fs::read(docs.join("work/doc.pdf")).unwrap(), b"old");
-    b.succeeds(&["upload", &doc, "a:docs/work", "--force"]);
+    b.succeeds(&["send", &doc, "--to", "a:docs/work", "--force"]);
     assert_eq!(fs::read(docs.join("work/doc.pdf")).unwrap(), b"new doc.pdf");
     // Several at once, and folders.
     let own = own.to_str().unwrap();
-    let answer = b.succeeds(&["upload", own, &image, "a:docs"]);
+    let answer = b.succeeds(&["send", own, &image, "--to", "a:docs"]);
     assert!(answer.contains(docs.join("image2.jpg").to_str().unwrap()));
     assert_eq!(fs::read_dir(docs.join("own")).unwrap().count(), 3);
     assert_eq!(fs::read_dir(&images).unwrap().count(), 0);
@@ -441,7 +444,7 @@ fn a_served_peer_uploads_files_into_a_mount() {
         ("docs", "no peer named"),
         ("c:docs", "beam peers"),
     ] {
-        let error = b.fails(&["upload", &doc, to]);
+        let error = b.fails(&["send", &doc, "--to", to]);
         assert!(error.contains(expected), "{to}: {error}");
     }
     let log = a.log();
@@ -450,8 +453,63 @@ fn a_served_peer_uploads_files_into_a_mount() {
         assert!(!log.contains(hidden), "{log}");
     }
     a.succeeds(&["serve", "off"]);
-    let error = b.fails(&["upload", &image, "a:docs/new"]);
+    let error = b.fails(&["send", &image, "--to", "a:docs/new"]);
     assert!(error.contains("beam serve on b"), "{error}");
+    assert!(error.contains("--to a --inbox"), "{error}");
+}
+
+#[test]
+fn only_the_inbox_or_the_folder_gets_what_is_sent() {
+    let temp = tempfile::tempdir().unwrap();
+    let real = fs::canonicalize(temp.path()).unwrap();
+    let (a, b, shared) = served(&real);
+    a.succeeds(&["mount", &format!("files:{}", shared.display())]);
+    let inbox = real.join("inbox");
+    fs::create_dir(&inbox).unwrap();
+    let file = real.join("photo.jpg");
+    fs::write(&file, "x").unwrap();
+    let file = file.to_str().unwrap();
+    let names = |folder: &Path| {
+        let entries = fs::read_dir(folder).unwrap();
+        let mut names: Vec<_> = entries.map(|entry| entry.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+    // Every one is run while `beam receive` is open, and stops it if it gets there.
+    let receive = || {
+        let command = ["receive", inbox.to_str().unwrap(), "--once"];
+        let mut command = a.command(&command);
+        let mut receiving = command.stdout(Stdio::piped()).spawn().unwrap();
+        let mut shown = BufReader::new(receiving.stdout.take().unwrap());
+        let mut line = String::new();
+        while !line.contains("Ctrl+C") {
+            line.clear();
+            assert!(shown.read_line(&mut line).unwrap() > 0, "it isn't open");
+            if let Some((_, command)) = line.split_once("run: beam ") {
+                assert_eq!(command.trim(), "send <files or folders> --to a --inbox");
+            }
+        }
+        (receiving, shown)
+    };
+    let (mut receiving, _shown) = receive();
+    let answer = b.succeeds(&["send", file, "--to", "a:files"]);
+    let place = shared.join("photo.jpg");
+    assert!(answer.contains(place.to_str().unwrap()), "{answer}");
+    assert_eq!(names(&shared), ["photo.jpg"]);
+    assert!(names(&inbox).is_empty());
+    fs::remove_file(place).unwrap();
+
+    let answer = b.succeeds(&["send", file, "--to", "a", "--inbox"]);
+    assert_eq!(answer, "Sent photo.jpg (1B) to a.\n");
+    assert!(receiving.wait().unwrap().success());
+    assert_eq!(names(&inbox), ["photo.jpg"]);
+
+    // Text needs no option.
+    let (mut receiving, _shown) = receive();
+    b.succeeds(&["send", "--to", "a", "--text", "hello"]);
+    assert!(receiving.wait().unwrap().success());
+    assert_eq!(fs::read(inbox.join("text.txt")).unwrap(), b"hello");
+    assert!(names(&shared).is_empty());
 }
 
 #[test]
@@ -473,7 +531,7 @@ fn stopping_an_upload_leaves_nothing_behind() {
     a.succeeds(&["serve", "on", "b"]);
     // First the command is stopped, then the device that it uploads to.
     for stop_the_command in [true, false] {
-        let mut uploading = b.command(&["upload", file.to_str().unwrap(), "a:files/new"]);
+        let mut uploading = b.command(&["send", file.to_str().unwrap(), "--to", "a:files/new"]);
         let mut uploading = uploading.stderr(Stdio::null()).spawn().unwrap();
         until_it_arrives(&shared);
         let (signal, id) = match &a.running {
@@ -645,7 +703,7 @@ fn served(folder: &Path) -> (Beam, Beam, PathBuf) {
 }
 
 #[test]
-fn a_folder_to_upload_into_is_picked_in_the_terminal() {
+fn a_folder_to_send_into_is_picked_in_the_terminal() {
     let temp = tempfile::tempdir().unwrap();
     let real = fs::canonicalize(temp.path()).unwrap();
     let (a, b, shared) = served(&real);
@@ -654,17 +712,17 @@ fn a_folder_to_upload_into_is_picked_in_the_terminal() {
     let file = real.join("trip.mp4");
     fs::write(&file, "new").unwrap();
     let file = file.to_str().unwrap();
-    let upload = |more: &[&str]| {
-        let arguments = [&["upload", file], more].concat();
+    let send = |more: &[&str]| {
+        let arguments = [&["send", file, "--to"], more].concat();
         Terminal::run(b.command(&arguments))
     };
     let untouched = Terminal::run(Command::new("true")).settings();
     let place = shared.join("2026/trip.mp4");
 
-    // Leaving uploads nothing, and is a failure.
+    // Leaving sends nothing, and is a failure.
     for end in ["q", "\x03", "kill"] {
-        let mut terminal = upload(&["a"]);
-        terminal.shows("Upload trip.mp4 to a");
+        let mut terminal = send(&["a"]);
+        terminal.shows("Send trip.mp4 to a");
         terminal.shows("files/");
         terminal.types("l");
         terminal.shows("2026/");
@@ -674,26 +732,26 @@ fn a_folder_to_upload_into_is_picked_in_the_terminal() {
         } else {
             terminal.types(end);
         }
-        terminal.shows("nothing was uploaded");
+        terminal.shows("nothing was sent");
         assert!(!terminal.running.wait().unwrap().success(), "{end}");
         assert_eq!(terminal.settings(), untouched, "{end}");
         assert_eq!(fs::read_dir(shared.join("2026")).unwrap().count(), 0);
     }
 
     // The end is the same as with a typed folder.
-    let typed = b.succeeds(&["upload", file, "a:files/2026"]);
+    let typed = b.succeeds(&["send", file, "--to", "a:files/2026"]);
     fs::remove_file(&place).unwrap();
     let pick = |mut terminal: Terminal| {
         terminal.shows("files/");
         terminal.types("l");
         terminal.shows("2026/");
         terminal.types("l");
-        terminal.shows("upload into files/2026");
+        terminal.shows("send into files/2026");
         terminal.types("p");
         terminal.shows("\x1b[?1049l");
         terminal
     };
-    let mut terminal = pick(upload(&["a"]));
+    let mut terminal = pick(send(&["a"]));
     let path = format!("  {}\r\n", place.display());
     terminal.shows(&path);
     assert!(terminal.running.wait().unwrap().success());
@@ -704,11 +762,11 @@ fn a_folder_to_upload_into_is_picked_in_the_terminal() {
 
     // An existing file is only replaced with the option.
     fs::write(&place, "old").unwrap();
-    let mut terminal = pick(upload(&["a:"]));
+    let mut terminal = pick(send(&["a:"]));
     terminal.shows("files/2026/trip.mp4 already exists. Add --force");
     assert!(!terminal.running.wait().unwrap().success());
     assert_eq!(fs::read(&place).unwrap(), b"old");
-    let mut terminal = pick(upload(&["a", "--force"]));
+    let mut terminal = pick(send(&["a", "--force"]));
     terminal.shows(&path);
     assert!(terminal.running.wait().unwrap().success());
     assert_eq!(fs::read(&place).unwrap(), b"new");
@@ -721,13 +779,15 @@ fn what_is_wrong_is_said_before_a_folder_is_picked() {
     let file = temp.path().join("x");
     let file = file.to_str().unwrap();
     // The file comes before the terminal, which this command doesn't have.
-    assert!(b.fails(&["upload", file, "a"]).contains("can't read"));
+    assert!(b.fails(&["send", file, "--to", "a"]).contains("can't read"));
     fs::write(file, "x").unwrap();
-    let error = b.fails(&["upload", file, "a"]);
+    let error = b.fails(&["send", file, "--to", "a"]);
     assert!(error.contains("needs a terminal"), "{error}");
     let fails = |expected: &str| {
-        let mut terminal = Terminal::run(b.command(&["upload", file, "a"]));
+        let mut terminal = Terminal::run(b.command(&["send", file, "--to", "a"]));
         terminal.shows(expected);
+        // What works without a mount.
+        terminal.shows("--to a --inbox");
         assert!(!terminal.running.wait().unwrap().success());
         assert!(!terminal.shown.contains("\x1b[?1049h"), "it wasn't opened");
     };
@@ -744,10 +804,10 @@ fn stopping_an_upload_into_a_picked_folder_leaves_nothing_behind() {
     let file = temp.path().join("large");
     let large = fs::File::create(&file).unwrap();
     large.set_len(5_000_000_000).unwrap();
-    let mut terminal = Terminal::run(b.command(&["upload", file.to_str().unwrap(), "a"]));
+    let mut terminal = Terminal::run(b.command(&["send", file.to_str().unwrap(), "--to", "a"]));
     terminal.shows("files/");
     terminal.types("l");
-    terminal.shows("upload into files");
+    terminal.shows("send into files");
     terminal.types("p");
     terminal.shows("\x1b[?1049l");
     until_it_arrives(&shared);
@@ -861,13 +921,13 @@ mod linux {
             &["clipboard", "on"][..],
             &["receive", "--clipboard"],
             &["receive", "--clipboard", "--auto-approve-from=a"],
-            &["send", "a"],
+            &["send", "--to", "a"],
         ] {
             assert!(b.fails(command).contains(reason), "{command:?}");
         }
         let inbox = temp.path().join("inbox");
         b.succeeds(&["receive", inbox.to_str().unwrap(), "--auto-approve-from=a"]);
-        a.succeeds(&["send", "b", "--text", "hello"]);
+        a.succeeds(&["send", "--text", "hello", "--to", "b"]);
         assert_eq!(fs::read(inbox.join("text.txt")).unwrap(), b"hello");
 
         let port = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -962,6 +1022,13 @@ mod linux {
         b.run();
         pair(&a, &b);
         screens[0].copy("copied before");
+        // By hand, it only needs to be received.
+        let inbox = temp.path().join("inbox");
+        b.succeeds(&["receive", inbox.to_str().unwrap(), "--auto-approve-from=a"]);
+        let answer = a.succeeds(&["send", "--to", "b"]);
+        assert!(answer.contains("to b."), "{answer}");
+        assert_eq!(fs::read(inbox.join("text.txt")).unwrap(), b"copied before");
+        b.succeeds(&["receive", "--stop-from", "a"]);
         for beam in [&a, &b] {
             beam.succeeds(&["clipboard", "on"]);
         }

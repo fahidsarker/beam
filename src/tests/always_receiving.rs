@@ -10,6 +10,7 @@ use super::requests::Forged;
 use super::transfers::{into_folder, large, to_clipboard, write};
 use super::{QUIET, TestDevice, eventually};
 use crate::cli::receive::approve;
+use crate::cli::send::inbox::deliver;
 use crate::client::Link;
 use crate::clipboard::Content;
 use crate::content::files::contents;
@@ -161,7 +162,7 @@ async fn an_open_receive_goes_first_unless_it_is_busy() {
     let file = large(temp.path(), 500_000_000_000);
     let send = || {
         let (node, content) = (a.node().clone(), Content::Files(vec![file.clone()]));
-        tokio::spawn(async move { crate::cli::send::deliver(node, "b", content, false).await })
+        tokio::spawn(async move { deliver(node, "b", content, false).await })
     };
     let first = send();
     eventually("using the open one", || names(&open).len() == 2).await;

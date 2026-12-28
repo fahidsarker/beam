@@ -1,4 +1,4 @@
-//! `beam upload`.
+//! Sending into a folder of a peer.
 
 use std::fs::{self, Permissions};
 use std::future::pending;
@@ -16,7 +16,7 @@ use super::serving::{Setup, names, pattern, problem, setup};
 use super::transfers::{large, write};
 use super::{TestDevice, describe, eventually};
 use crate::cli::send::Progress;
-use crate::cli::{fetch, mount, upload};
+use crate::cli::{fetch, mount, send};
 use crate::client::CallError;
 use crate::config::Config;
 use crate::content::archive::Archive;
@@ -29,13 +29,13 @@ use crate::serving::Serving;
 use crate::util::random;
 
 impl TestDevice {
-    /// Runs `beam upload <paths> a:<folder>`.
+    /// Runs `beam send <paths> --to a:<folder>`.
     async fn upload(&self, paths: &[&Path], folder: &str, force: bool) -> Result<Vec<String>> {
         let paths: Vec<PathBuf> = paths.iter().map(|path| path.into()).collect();
         let archive = Archive::of(&paths)?;
         let (client, peer) = (self.client(), self.peer("a"));
         let (progress, stop) = (Progress::default(), pending());
-        let uploaded = upload::send(client, &peer, archive, folder, force, &progress, stop);
+        let uploaded = send::folder::send(client, &peer, archive, folder, force, &progress, stop);
         Ok(uploaded.await?.paths)
     }
 

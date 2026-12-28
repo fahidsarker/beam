@@ -220,8 +220,47 @@ fn sending_and_receiving_explain_what_is_missing() {
     }
     assert!(succeeds(home, &["receive", "--list"]).contains("--auto-approve-from"));
     assert!(fails(home, &["receive", "--stop-from", "nobody"]).contains("beam peers"));
-    assert!(fails(home, &["send", "nobody", "file"]).contains("beam peers"));
-    assert!(fails(home, &["send", "x", "file", "--text", "y"]).contains("cannot be used"));
+    for (arguments, expected) in [
+        (&["send", "photo.jpg"][..], "--to <PEER[:FOLDER]>"),
+        (&["send", "photo.jpg", "--to", "nobody"], "beam peers"),
+        (&["send", "photo.jpg", "--to", "nobody:x"], "beam peers"),
+        (
+            &["send", "photo.jpg", "--to=nobody", "--inbox"],
+            "beam peers",
+        ),
+        (&["send", "--to", "nobody"], "beam peers"),
+        (&["send", "--text", "y", "--to", "nobody"], "beam peers"),
+        (&["send", "file", "--to=x", "--text", "y"], "cannot be used"),
+        (
+            &["send", "file", "--to=x", "--inbox", "--force"],
+            "cannot be used",
+        ),
+        // Only files can go into a folder.
+        (
+            &["send", "file", "--to", "x:docs", "--inbox"],
+            "only --to x, or leave out --inbox",
+        ),
+        (
+            &["send", "file", "--to", "x:", "--inbox"],
+            "only --to x, or leave out --inbox",
+        ),
+        (&["send", "--to", "x:docs"], "the clipboard goes to `beam"),
+        (&["send", "--to", "x:"], "only --to x, or name the files"),
+        (
+            &["send", "--text", "y", "--to", "x:docs"],
+            "text goes to `beam receive`",
+        ),
+        (&["send", "--to", "x", "--force"], "Name the files"),
+    ] {
+        let error = fails(home, arguments);
+        assert!(error.contains(expected), "{arguments:?}: {error}");
+    }
+    // It is part of `send` now, and nothing else is meant.
+    let error = fails(home, &["upload", "photo.jpg", "x:docs"]);
+    assert!(
+        error.contains("no command or peer called \"upload\"") && !error.contains("Did you mean"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -285,9 +324,6 @@ fn folders_can_be_shared_while_beam_is_stopped() {
         (&["serve", "off", "nobody"], "beam peers"),
         (&["fetch", "photo.jpg"], "laptop:images/photo.jpg"),
         (&["fetch", "nobody:images"], "beam peers"),
-        (&["upload", "photo.jpg"], "PEER[:FOLDER]"),
-        (&["upload", "photo.jpg", "images"], "no peer named"),
-        (&["upload", "photo.jpg", "nobody:images"], "beam peers"),
         (&["browse", "nobody"], "beam peers"),
         (&["nobody"], "no command or peer called \"nobody\""),
         (&["nobody:images/2026"], "beam peers"),
@@ -316,7 +352,8 @@ fn completions_know_the_commands() {
     let temp = tempfile::tempdir().unwrap();
     let home = &temp.path().join("home");
     for shell in ["zsh", "bash", "fish"] {
-        assert!(succeeds(home, &["completions", shell]).contains("receive"));
+        let script = succeeds(home, &["completions", shell]);
+        assert!(script.contains("receive") && !script.contains("upload"));
     }
     // Asking for them must not set anything up, and neither must a typo.
     assert!(fails(home, &["fetc"]).contains("beam fetch"));
