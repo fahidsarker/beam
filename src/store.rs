@@ -500,6 +500,7 @@ mod tests {
                 max_item_size: 100,
                 typed_address: None,
                 addresses: &[],
+                taken: &[],
             };
             db.save_peer(&peer).unwrap();
         }

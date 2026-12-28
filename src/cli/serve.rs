@@ -3,7 +3,7 @@
 use anyhow::{Result, bail, ensure};
 use clap::Subcommand;
 
-use super::mount::describe;
+use super::mount::{by_folder, describe, example};
 use crate::client::ENCRYPTION_OFF;
 use crate::config::{Config, Home};
 use crate::control;
@@ -11,7 +11,7 @@ use crate::db::Db;
 
 #[derive(Subcommand)]
 pub enum Action {
-    /// Let these peers use your mounts, until you turn it off
+    /// Let these peers use the mounts that are for them, until you turn it off
     On {
         /// The names of the peers
         #[arg(value_name = "PEER")]
@@ -31,15 +31,11 @@ pub async fn run(home: &Home, action: Option<Action>) -> Result<()> {
     match action {
         None => {
             println!("Serving: {}", state(&config, &db.served()?));
-            show_mounts(&config);
+            show_mounts(&config, &db.served()?);
         }
         Some(Action::On { peers }) => {
             if peers.is_empty() {
-                let known: Vec<_> = db.peers()?.into_iter().map(|peer| peer.name).collect();
-                ensure!(
-                    !known.is_empty(),
-                    "you have no peers yet. Pair a device with: beam pair"
-                );
+                let known = known_peers(&db)?;
                 bail!(
                     "say which peers may use your mounts, like: beam serve on {}\nYour peers: {}",
                     known[0],
@@ -49,7 +45,7 @@ pub async fn run(home: &Home, action: Option<Action>) -> Result<()> {
             ensure!(config.encryption, ENCRYPTION_OFF);
             db.serve_to(&peers)?;
             println!("Serving: {}", state(&config, &db.served()?));
-            show_mounts(&config);
+            show_mounts(&config, &db.served()?);
             if control::status(home).await?.is_none() {
                 println!("beam isn't running. Start it with: beam start");
             }
@@ -67,12 +63,34 @@ pub async fn run(home: &Home, action: Option<Action>) -> Result<()> {
     Ok(())
 }
 
-fn show_mounts(config: &Config) {
-    if config.mounts.is_empty() {
-        println!("There are no mounts yet. Share a folder with: beam mount <name>:<folder>");
+/// The names of all peers. Without any, it says how to get one.
+pub fn known_peers(db: &Db) -> Result<Vec<String>> {
+    let known: Vec<_> = db.peers()?.into_iter().map(|peer| peer.name).collect();
+    ensure!(
+        !known.is_empty(),
+        "you have no peers yet. Pair a device with: beam pair"
+    );
+    Ok(known)
+}
+
+fn show_mounts(config: &Config, served: &[String]) {
+    for (mount, peers) in by_folder(&config.mounts) {
+        println!("  {}", describe(mount, &peers));
     }
-    for mount in &config.mounts {
-        println!("  {}", describe(mount));
+    let has_mounts = |peer: &&String| config.mounts.iter().any(|mount| mount.peer == **peer);
+    let without: Vec<_> = served.iter().filter(|peer| !has_mounts(peer)).collect();
+    let without: Vec<_> = without.into_iter().map(String::as_str).collect();
+    if !without.is_empty() {
+        println!(
+            "There are no mounts for {} yet. Share a folder with: {}",
+            without.join(", "),
+            example(&without.join(" "))
+        );
+    } else if config.mounts.is_empty() {
+        println!(
+            "There are no mounts yet. Share a folder with: {}",
+            example("<peer>")
+        );
     }
 }
 

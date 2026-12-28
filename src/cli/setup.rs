@@ -103,7 +103,7 @@ pub async fn run(
         if questions.yes("Does it already show a pairing code?", false)? {
             questions.join(home).await?;
         } else {
-            pair::host(home, None).await?;
+            pair::host(home, None, true).await?;
         }
         println!("\nDone. To send something, run this on the device that gets it:");
         println!("  beam receive <folder>");
@@ -165,7 +165,7 @@ impl<R: FnMut() -> io::Result<String>> Questions<R> {
         loop {
             let address = self.ask("Address shown there")?;
             let code = self.ask("Code shown there")?;
-            match pair::join(home, &address, &code, None).await {
+            match pair::join(home, &address, &code, None, true).await {
                 Ok(()) => return Ok(()),
                 Err(error) => println!("{error:#}\n"),
             }

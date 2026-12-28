@@ -8,6 +8,7 @@ use std::sync::atomic::Ordering;
 use anyhow::{Context, Result, anyhow, ensure};
 use clap::Args;
 
+use super::mount::example;
 use super::receive::describe;
 use super::screen::clean;
 use super::send::{Progress, show_until_stopped};
@@ -52,6 +53,13 @@ pub async fn run(home: &Home, fetch: Fetch) -> Result<()> {
         );
         let listed = client.list_folder(&peer, &plain).await;
         let listed = listed.map_err(|error| explain(&node, &peer, error))?;
+        if plain.is_empty() && listed.entries.is_empty() {
+            println!(
+                "{name} has no mounts for this device. Share a folder on it with:\n  {}",
+                example(&node.config.name)
+            );
+            return Ok(());
+        }
         return print_folder(&from, plain.is_empty(), listed);
     }
     let folder = std::path::absolute(folder.unwrap_or(".".into()))?;
@@ -196,7 +204,9 @@ pub fn explain(node: &Node, peer: &Peer, error: impl Into<anyhow::Error>) -> any
             node.config.name
         ),
         CallError::Files(FileProblem::NoMount) => {
-            anyhow!("{name} has no such mount. See what it has with: beam fetch {name}:")
+            anyhow!(
+                "{name} has no such mount for this device. See what it has with: beam fetch {name}:"
+            )
         }
         CallError::Files(problem @ FileProblem::Exists(_)) => {
             anyhow!("{name}: {}. {ADD_FORCE}", clean(&problem.to_string()))

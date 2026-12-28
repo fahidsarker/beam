@@ -102,19 +102,23 @@ enum Command {
     Send(send::Send),
     /// Accept what peers send with `beam send --inbox`, and text and the clipboard, until Ctrl+C or always
     Receive(receive::Receive),
-    /// Share a folder under a name, or list the shared ones. `beam serve` chooses who may use them
+    /// Share folders with peers, each under a name, or list the shared ones
     Mount {
         /// Like images:/path/to/folder. Add :ro to let peers only read it
         #[arg(value_name = "NAME:FOLDER")]
         mounts: Vec<String>,
+        #[command(flatten)]
+        to: mount::To,
     },
-    /// Stop sharing folders. The folders themselves stay as they are
+    /// Stop sharing folders with peers. The folders themselves stay as they are
     Unmount {
         /// The names of the mounts
         #[arg(required = true, value_name = "NAME")]
         names: Vec<String>,
+        #[command(flatten)]
+        from: mount::From,
     },
-    /// Choose the peers that may use your mounts. Shows who may do that now
+    /// Choose the peers that may use their mounts. Shows who may do that now
     Serve {
         #[command(subcommand)]
         action: Option<serve::Action>,
@@ -205,14 +209,14 @@ pub fn run() -> Result<()> {
                 address,
                 code,
             } => match address.zip(code) {
-                Some((address, code)) => pair::join(&home, &address, &code, name).await,
-                None => pair::host(&home, name).await,
+                Some((address, code)) => pair::join(&home, &address, &code, name, chosen).await,
+                None => pair::host(&home, name, chosen).await,
             },
-            Command::Peers { action, json } => peers::run(&home, action, json).await,
+            Command::Peers { action, json } => peers::run(&home, action, json, chosen).await,
             Command::Send(send) => send::run(&home, send).await,
             Command::Receive(receive) => receive::run(&home, receive).await,
-            Command::Mount { mounts } => mount::add(&home, &mounts, chosen).await,
-            Command::Unmount { names } => mount::remove(&home, &names, chosen).await,
+            Command::Mount { mounts, to } => mount::add(&home, &mounts, to, chosen).await,
+            Command::Unmount { names, from } => mount::remove(&home, &names, from, chosen).await,
             Command::Serve { action } => serve::run(&home, action).await,
             Command::Fetch(fetch) => fetch::run(&home, fetch).await,
             Command::Browse(browse) => browse::run(&home, browse).await,
@@ -285,13 +289,16 @@ impl Command {
     fn uses_settings(&self) -> bool {
         match self {
             Self::Config { action, .. } => !matches!(action, Some(config::Action::Set { .. })),
-            Self::Mount { mounts } => mounts.is_empty(),
+            Self::Mount { mounts, .. } => mounts.is_empty(),
+            Self::Pair { name, .. } => name.is_none(),
+            Self::Peers { action, .. } => !matches!(
+                action,
+                Some(peers::Action::Rename { .. } | peers::Action::Remove { .. })
+            ),
             Self::Status { .. }
             | Self::Serve { .. }
             | Self::Fetch(_)
             | Self::Browse(_)
-            | Self::Pair { .. }
-            | Self::Peers { .. }
             | Self::Send(_)
             | Self::Receive(_) => true,
             _ => false,

@@ -129,7 +129,7 @@ async fn examine(home: &Home) -> Result<Vec<Finding>> {
             findings.extend(permissions(clipboard));
         }
         findings.extend(checked.approved.into_iter().map(approved_folder));
-        findings.extend(checked.mounts.into_iter().map(mounted_folder));
+        findings.extend(mounted_folders(&checked.mounts));
         let contacted: Vec<Contacted> = ask(home, &Ask::Sync { peer: None }).await?;
         findings.extend(contacted.into_iter().map(connection));
     }
@@ -140,6 +140,7 @@ async fn examine(home: &Home) -> Result<Vec<Finding>> {
         let fix = "Run: beam pair";
         findings.push(Finding::bad("Peers", "no device is paired yet", fix));
     }
+    findings.extend(mounts_for_nobody(home, &config.mounts, &peers));
     for peer in &peers {
         if let Some(warning) = clock_warning(peer) {
             findings.push(Finding::bad("Clock", warning, format!("{SET_CLOCK}.")));
@@ -205,25 +206,65 @@ fn approved_folder((folder, access): (PathBuf, Access)) -> Finding {
     }
 }
 
-fn mounted_folder((mount, access): (Mount, Access)) -> Finding {
-    let check = format!("Mount {} in {}", mount.name, mount.folder.display());
+/// Each folder is there once, also if several peers have it.
+fn mounted_folders(checked: &[(Mount, Access)]) -> Vec<Finding> {
+    let folders = mount::by_folder(checked.iter().map(|(mount, _)| mount));
+    let findings = folders.into_iter().filter_map(|(mount, peers)| {
+        let (_, access) = checked.iter().find(|(checked, _)| checked == mount)?;
+        Some(mounted_folder(mount, &peers, *access))
+    });
+    findings.collect()
+}
+
+fn mounted_folder(mount: &Mount, peers: &[String], access: Access) -> Finding {
+    let check = format!("Mount {}", mount::describe(mount, peers));
     match access {
         Access::Allowed => Finding::good(&check, "works"),
         Access::Missing => Finding::bad(
             &check,
             "the folder is gone, so peers can't use it",
             format!(
-                "Connect the disk it is on, or run: beam unmount {}",
-                mount.name
+                "Connect the disk it is on, or run: beam unmount {} --from {}",
+                mount.name,
+                peers.join(" ")
             ),
         ),
         Access::Denied => Finding::bad(
             &check,
             "beam may not use it",
-            format!("{}.", mount::how_to_allow(&mount)),
+            format!("{}.", mount::how_to_allow(mount, peers)),
         ),
         Access::Waiting => Finding::bad(&check, words::FOLDER_WAITING, words::ANSWER_FOLDER),
     }
+}
+
+/// Mounts for names that no peer has, like after a typo in the settings file.
+fn mounts_for_nobody(home: &Home, mounts: &[Mount], peers: &[Peer]) -> Vec<Finding> {
+    let mut unknown: Vec<(&str, Vec<&str>)> = Vec::new();
+    for mount in mounts {
+        if peers.iter().any(|peer| peer.name == mount.peer) {
+            continue;
+        }
+        match unknown.iter_mut().find(|(peer, _)| *peer == mount.peer) {
+            Some((_, names)) => names.push(&mount.name),
+            None => unknown.push((&mount.peer, vec![&mount.name])),
+        }
+    }
+    let findings = unknown.into_iter().map(|(peer, names)| {
+        Finding::bad(
+            &format!("Mounts for {peer}"),
+            format!(
+                "you have no peer with this name, so nobody can use {}",
+                names.join(", ")
+            ),
+            format!(
+                "Correct the name in {} and run `beam restart`, or run: beam unmount {} --from {peer}",
+                home.config().display(),
+                names.join(" ")
+            ),
+        )
+    });
+    findings.collect()
 }
 
 fn permissions(checked: ClipboardChecked) -> Vec<Finding> {

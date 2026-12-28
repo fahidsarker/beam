@@ -76,8 +76,9 @@ async fn pick(
     let mounts = mounts.map_err(|error| explain(node, peer, error))?;
     ensure!(
         !mounts.entries.is_empty(),
-        "{name} has no mounts to send into. Add one on it, like this:\n  beam mount \
-         videos:~/Movies\n{}",
+        "{name} has no mounts for this device to send into. Add one on it, like this:\n  beam mount \
+         videos:~/Movies --to {}\n{}",
+        node.config.name,
         or_inbox(name)
     );
     let picked = browse::pick(node.clone(), client.clone(), peer.clone(), title(paths)).await?;

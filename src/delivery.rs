@@ -424,6 +424,7 @@ mod tests {
                 max_item_size: 100,
                 typed_address: None,
                 addresses: &[],
+                taken: &[],
             };
             node.db.save_peer(&peer).unwrap();
             node.store.set_clipboard(true).unwrap();

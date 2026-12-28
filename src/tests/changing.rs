@@ -214,6 +214,42 @@ async fn read_only_mounts_and_mounts_themselves_cannot_be_changed() {
 }
 
 #[tokio::test]
+async fn nothing_in_the_mounts_of_another_peer_can_be_changed() {
+    let (setup, _) = writable().await;
+    let (a, b, shared) = (&setup.a, &setup.b, &setup.shared);
+    let c = TestDevice::start_plain("c", &[]).await;
+    a.pair_with(&c).await;
+    a.serve_to("c");
+    let other = setup.temp.path().join("other");
+    fs::create_dir(&other).unwrap();
+    write(shared, "a.txt", "x");
+    write(&other, "a.txt", "x");
+    a.mount_for("c", "files", &other, "").await;
+    a.mount_for("c", "secret", &other, "").await;
+    let before = (describe(shared), describe(&other));
+    for name in ["secret", "gone"] {
+        let path = |rest: &str| format!("{name}/{rest}");
+        for change in [
+            deleting(&path("a.txt")),
+            creating(&path("new")),
+            moving(&path("a.txt"), &path("b.txt")),
+            moving(&path("a.txt"), "files/b.txt"),
+            moving("files/a.txt", &path("b.txt")),
+        ] {
+            let shown = format!("{change:?}");
+            let refused = problem(b.change(change).await);
+            assert_eq!(refused, FileProblem::NoMount, "{shown}");
+        }
+    }
+    assert_eq!((describe(shared), describe(&other)), before);
+    // The same name means the own folder.
+    b.change(deleting("files/a.txt")).await.unwrap();
+    c.change(creating("files/new")).await.unwrap();
+    assert!(names(shared).is_empty());
+    assert_eq!(names(&other), ["a.txt", "new"]);
+}
+
+#[tokio::test]
 async fn nothing_outside_of_a_mount_can_be_changed() {
     let (setup, _) = writable().await;
     let (b, shared) = (&setup.b, &setup.shared);
@@ -260,7 +296,7 @@ async fn nothing_outside_of_a_mount_can_be_changed() {
 fn share_around(setup: &Setup, home: &Path, config: &Path) -> Serving {
     let home = crate::config::Home::open(Some(home.into())).unwrap();
     let home = home.with_config(config).unwrap();
-    let mount = format!("files:{}", setup.shared.display());
+    let mount = format!("b/files:{}", setup.shared.display());
     Config::add_mounts(&home, &[mount.parse().unwrap()]).unwrap();
     // Its peers and key don't matter here, only its place.
     Serving::new(&home, setup.a.node().clone())
@@ -286,7 +322,10 @@ async fn beams_own_files_and_the_folders_around_them_stay() {
     write(&home, "device.key", "secret");
     fs::remove_file(shared.join("dots/beam.toml")).ok();
     symlink("../links/second.toml", shared.join("dots/beam.toml")).unwrap();
-    let mount = format!("name = \"a\"\nmounts = [\"files:{}\"]\n", shared.display());
+    let mount = format!(
+        "name = \"a\"\nmounts = [\"b/files:{}\"]\n",
+        shared.display()
+    );
     write(&shared.join("real/deep"), "beam.toml", mount);
     serving.reload().unwrap();
 

@@ -163,11 +163,11 @@ beam receive --stop-from laptop        # ends it
 
 ## Share folders
 
-Give a folder a name, and choose the peers that may use it. They can then get files from it, and put
-files into it, whenever they like, while you do something else:
+Give a folder a name, and say which peers it is for. They can then get files from it, and put files
+into it, whenever they like, while you do something else:
 
 ```sh
-beam mount images:~/Pictures:ro videos:~/Movies    # on the device with the files
+beam mount images:~/Pictures:ro videos:~/Movies --to laptop    # on the device with the files
 beam serve on laptop
 
 beam fetch work-mac:images/2026/photo.jpg      # on laptop: saves it in the current folder
@@ -180,14 +180,20 @@ beam send ./trip.mp4                           # lets you choose the peer, then 
 `:ro` means that peers can only read. Without it, they can also add, replace, move and delete files, so
 add `:ro` unless you want that. What a peer deletes is gone for good.
 
+Each peer only sees its own mounts, and can't find out about the others. Two peers can even have
+different folders under the same name. `beam serve` is a separate switch: it decides whether a peer has
+access at all, and you can turn it on before or after you mount something.
+
 | On the device with the files | |
 |---|---|
-| `beam mount` | Lists the mounts |
-| `beam mount images:/other/folder` | Changes a mount. Several can be named at once |
-| `beam unmount images` | Stops sharing a folder. The folder stays as it is |
-| `beam serve` | Shows who may use the mounts |
-| `beam serve on laptop phone` | Lets more peers use them. Each one can use every mount |
-| `beam serve off laptop`, `beam serve off` | Ends that for one peer, or for all |
+| `beam mount` | Lists the mounts, and who each one is for |
+| `beam mount images:~/Public --to phone tablet` | Shares a folder with several peers. If one already has a mount with this name, it is replaced. Several folders can be named at once |
+| `beam mount music:~/Music:ro --all-peers` | Shares it with every peer that is paired now. Devices that you pair later get nothing |
+| `beam unmount images --from laptop` | Stops sharing a folder with a peer. The folder stays as it is |
+| `beam unmount images --all-peers` | Stops sharing it with everyone |
+| `beam serve` | Shows who may use their mounts |
+| `beam serve on laptop phone` | Lets more peers use the mounts that are for them |
+| `beam serve off laptop`, `beam serve off` | Ends that for one peer, or for all. Their mounts are kept for later |
 
 | On the other device | |
 |---|---|
@@ -201,6 +207,7 @@ add `:ro` unless you want that. What a peer deletes is gone for good.
 
 - All of this applies at once, also to downloads and uploads that are running, and survives restarts.
   Only changes that you make in the settings file yourself need a `beam restart`.
+- `beam peers rename` keeps the mounts of a peer, and `beam peers remove` deletes them.
 - Without `--force`, nothing is ever replaced.
 - If the connection breaks off, the download goes on where it was. If it can't, or if you press
   Ctrl+C, nothing is left behind.
@@ -216,6 +223,19 @@ add `:ro` unless you want that. What a peer deletes is gone for good.
 **Think before you share your whole home folder.** It holds keys and passwords in hidden files, and
 with write access a peer could run programs on this device, for example through `~/.zshrc`. beam warns
 you about it.
+
+**If beam doesn't start after an update** and says that a mount "doesn't say which peer it is for", your
+settings are from before each mount was for one peer. In `~/.config/beam/config.toml`, put the name of
+the peer in front, with one entry for each peer that should have the folder:
+
+```toml
+mounts = ["images:/Users/me/Pictures:ro"]           # before
+
+mounts = [                                          # now
+    "laptop/images:/Users/me/Pictures:ro",
+    "phone/images:/Users/me/Pictures:ro",
+]
+```
 
 ## Browse a device
 
@@ -433,14 +453,16 @@ restart.
 | `pair`, `pair <name>` | Shows a code to pair with another device, and names that device |
 | `pair <name> <address> <code>` | Pairs with the device that shows the code |
 | `peers` | Lists your paired devices |
-| `peers rename <name> <new-name>` | Changes what a peer is called on this device |
+| `peers rename <name> <new-name>` | Changes what a peer is called on this device. Its mounts stay |
 | `peers add-mirror <name> <address>...` | Adds more addresses where a peer can be [reached](#reach-a-device-over-the-internet), without a code |
 | `peers addresses <name> <address>...` | Sets where to reach a peer, in order. `--auto` goes back to what it announces |
-| `peers remove <name>` | Unpairs a device |
+| `peers remove <name>` | Unpairs a device, and removes its mounts |
 | `send <path>... --to <peer>:<mount>/<folder>` | Sends files and folders [into a mount of a peer](#share-folders). With only `<peer>`, you [choose the folder](#choose-a-folder-to-send-into), and without `--to` also the peer |
 | `send <path>... --to <peer> --inbox` | [Sends](#send-and-receive) files and folders to `beam receive` on a peer. Text and the clipboard go there without `--inbox` |
 | `receive` | [Receives](#send-and-receive) files, folders, text and the clipboard |
-| `mount`, `unmount`, `serve` | [Shares folders](#share-folders) with the peers you choose |
+| `mount <name>:<folder>... --to <peer>...` | [Shares folders](#share-folders) with the peers you name, or with `--all-peers`. Without anything, it lists the mounts |
+| `unmount <name>... --from <peer>...` | Stops that, for the peers you name or with `--all-peers` |
+| `serve on`, `serve off` | Chooses the peers that may use their mounts |
 | `fetch <peer>:<mount>/<path>` | Downloads a file or folder from a mount of a peer, or lists what is there |
 | `<peer>`, `browse <peer>` | [Shows the mounts of a peer](#browse-a-device) in the terminal, to move files both ways |
 | `clip` | [Syncs the clipboard](#sync-the-clipboard) |
@@ -470,7 +492,7 @@ beam config set max_item_size 50MB
 | `addresses` | empty | Where others can reach this device. Found automatically if empty |
 | `public_urls` | empty | URLs of your [tunnel or proxy](#reach-a-device-over-the-internet), tried after the addresses |
 | `encryption` | `true` | Whether others have to encrypt what they send here. Needed to [share folders](#share-folders) |
-| `mounts` | empty | The shared folders, like `"images:/Users/me/Pictures:ro"`. Change them with `beam mount` |
+| `mounts` | empty | The shared folders, one entry for each peer, like `"laptop/images:/Users/me/Pictures:ro"`. Change them with `beam mount` |
 | `max_item_size` | `100MB` | The largest item to sync, or to receive on the clipboard. Several files count together |
 | `max_concurrent_peers` | `5` | How many devices to send to at the same time |
 | `retry_delays_seconds` | `2, 5, 15, 30, 60` | When to try again after failing to send a copy |
@@ -513,12 +535,13 @@ beam --home ~/.config/beam-2 status
 - Devices have to be paired once, with a code. After that, each one recognizes the other by its key.
 - Only paired devices can send, and only while `beam receive` is open, after you named them with
   `--auto-approve-from`, or if both devices sync the clipboard. Sending into a mount is separate: it
-  only needs `beam serve on`, and a mount without `:ro`.
+  only needs `beam serve on`, and a mount for that device without `:ro`.
 - Every request is signed, and items are encrypted with AES-256-GCM. Changed, repeated and incomplete
   data is rejected. If you turn `encryption` off, items sent to this device over plain addresses are
   not encrypted, but still signed.
-- Only the peers that you name with `beam serve on` can use your mounts, and nothing outside of them.
-  beam's own folder and its settings file can't be reached, even through a mount around them.
+- Only the peers that you name with `beam serve on` have access, each one only to the mounts that are
+  for it, and to nothing outside of them. The mounts of others look like ones that don't exist. beam's
+  own folder and its settings file can't be reached, even through a mount around them.
 - Requests about mounts are always encrypted, including the names of files and folders. Others on the
   network can still see which devices talk to each other, when, and how much.
 - beam keeps no record of what peers do in your mounts. The log only says that they did something.

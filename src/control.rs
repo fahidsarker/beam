@@ -397,9 +397,16 @@ async fn check(parts: &Parts) -> Result<Checked> {
             approved.push((folder, access));
         }
     }
-    let mut mounts = Vec::new();
+    let mut mounts: Vec<(Mount, Access)> = Vec::new();
     for mount in parts.serving.mounts() {
-        let access = health.can_use(&mount, ACCESS_ANSWER).await;
+        // Several peers can have the same folder, which is only tried once.
+        let same = |(known, _): &&(Mount, Access)| {
+            (&known.folder, known.writable) == (&mount.folder, mount.writable)
+        };
+        let access = match mounts.iter().find(same) {
+            Some((_, access)) => *access,
+            None => health.can_use(&mount, ACCESS_ANSWER).await,
+        };
         mounts.push((mount, access));
     }
     Ok(Checked {

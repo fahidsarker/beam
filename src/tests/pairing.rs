@@ -122,6 +122,23 @@ async fn a_device_cannot_pair_with_itself() {
 }
 
 #[tokio::test]
+async fn a_new_device_does_not_get_the_mounts_of_one_that_is_gone() {
+    let hub = TestDevice::start("hub", &[]).await;
+    let first = TestDevice::start("mac", &[]).await;
+    let second = TestDevice::start("mac", &[]).await;
+    hub.pair_with(&first).await;
+    let folder = tempfile::tempdir().unwrap();
+    hub.mount_for("mac", "files", folder.path(), "").await;
+    // Its own mounts don't keep a device from its name.
+    let (_, at_hub) = first.pair_with(&hub).await;
+    assert_eq!((at_hub.name.as_str(), at_hub.name_taken), ("mac", false));
+    // Without `beam peers remove`, which removes the mounts too.
+    hub.node().db.remove_peer("mac").unwrap();
+    let (_, at_hub) = second.pair_with(&hub).await;
+    assert_eq!((at_hub.name.as_str(), at_hub.name_taken), ("mac-2", true));
+}
+
+#[tokio::test]
 async fn a_taken_name_is_reported_on_both_sides() {
     let hub = TestDevice::start("hub", &[]).await;
     let first = TestDevice::start("mac", &[]).await;

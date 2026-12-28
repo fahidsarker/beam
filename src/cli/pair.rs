@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
 
+use super::config::refuse_other_file;
+use super::peers::rename;
 use crate::client::Client;
 use crate::config::{Config, Home, check_name};
 use crate::control::{Ask, Code, Connection, status};
@@ -12,10 +14,11 @@ use crate::db::{Db, Saved};
 use crate::net;
 use crate::node::Node;
 
-/// Shows a code and waits for the other device to use it.
-pub async fn host(home: &Home, name: Option<String>) -> Result<()> {
+/// Shows a code and waits for the other device to use it. `chosen` is set if the user named the
+/// settings file.
+pub async fn host(home: &Home, name: Option<String>, chosen: bool) -> Result<()> {
     let db = Db::open(home)?;
-    name.as_deref().map_or(Ok(()), check_name)?;
+    check(home, name.as_deref(), chosen).await?;
     let mut connection = Connection::open(home)
         .await?
         .context("beam isn't running. Start it with `beam start`, then try again")?;
@@ -37,31 +40,53 @@ pub async fn host(home: &Home, name: Option<String>) -> Result<()> {
     println!("\nWaiting for the other device...");
     let result: Result<Saved, String> = connection.receive().await?;
     let saved = result.map_err(|reason| anyhow!("{reason}. Try again with: beam pair"))?;
-    finish(&db, saved, name)
+    finish(home, &db, saved, name, chosen).await
 }
 
 /// Uses a code shown on the other device.
-pub async fn join(home: &Home, address: &str, code: &str, name: Option<String>) -> Result<()> {
+pub async fn join(
+    home: &Home,
+    address: &str,
+    code: &str,
+    name: Option<String>,
+    chosen: bool,
+) -> Result<()> {
     let node = Arc::new(Node::open(home)?);
-    // Finds a problem before the code is spent.
-    name.as_deref().map_or(Ok(()), check_name)?;
+    check(home, name.as_deref(), chosen).await?;
     let address = net::normalize(address, node.config.port)?;
     let saved = Client::new(node.clone())?.pair(&address, code).await?;
-    finish(&node.db, saved, name)?;
+    finish(home, &node.db, saved, name, chosen).await?;
     if status(home).await?.is_none() {
         println!("beam isn't running here yet. Start it with: beam start");
     }
     Ok(())
 }
 
-fn finish(db: &Db, saved: Saved, name: Option<String>) -> Result<()> {
+/// Finds problems with a name before a code is spent, or before it is used.
+async fn check(home: &Home, name: Option<&str>, chosen: bool) -> Result<()> {
+    let Some(name) = name else {
+        return Ok(());
+    };
+    check_name(name)?;
+    // A device that was paired before keeps its mounts under the new name, so they may change.
+    refuse_other_file(home, chosen).await
+}
+
+async fn finish(
+    home: &Home,
+    db: &Db,
+    saved: Saved,
+    name: Option<String>,
+    chosen: bool,
+) -> Result<()> {
     let mut current = saved.name;
     let mut problem = saved
         .name_taken
-        .then(|| "You already have a peer with this device's name".to_owned());
+        .then(|| "You already have a peer with this device's name, or mounts for one".to_owned());
     if let Some(name) = name {
-        // Only fails if another peer has the name. Pairing the same one again is fine.
-        problem = match db.rename_peer(&current, &name) {
+        // Only fails if another peer has the name, or left mounts there. Pairing the same one again is
+        // fine.
+        problem = match rename(home, db, &current, &name).await {
             Ok(()) => {
                 current = name;
                 None
@@ -72,7 +97,7 @@ fn finish(db: &Db, saved: Saved, name: Option<String>) -> Result<()> {
     if let Some(problem) = problem {
         println!("{problem}.");
         if stdin().is_terminal() {
-            current = ask_name(db, current)?;
+            current = ask_name(home, db, current, chosen).await?;
         } else {
             println!("Rename it with: beam peers rename {current} <name>");
         }
@@ -82,7 +107,7 @@ fn finish(db: &Db, saved: Saved, name: Option<String>) -> Result<()> {
 }
 
 /// Asks until the name can be used. Pressing Enter keeps the current one.
-fn ask_name(db: &Db, current: String) -> Result<String> {
+async fn ask_name(home: &Home, db: &Db, current: String, chosen: bool) -> Result<String> {
     loop {
         print!("Name for the new one [{current}]: ");
         stdout().flush()?;
@@ -92,7 +117,11 @@ fn ask_name(db: &Db, current: String) -> Result<String> {
         if name.is_empty() {
             return Ok(current);
         }
-        match db.rename_peer(&current, name) {
+        let renamed = async {
+            check(home, Some(name), chosen).await?;
+            rename(home, db, &current, name).await
+        };
+        match renamed.await {
             Ok(()) => return Ok(name.to_owned()),
             Err(error) => println!("{error:#}"),
         }
@@ -106,7 +135,14 @@ mod tests {
 
     async fn use_code(joiner: &TestDevice, host: &TestDevice, name: &str) -> Result<()> {
         let (_connection, code) = host.show_code().await;
-        join(&joiner.home, &host.address(), &code, Some(name.into())).await
+        join(
+            &joiner.home,
+            &host.address(),
+            &code,
+            Some(name.into()),
+            false,
+        )
+        .await
     }
 
     #[tokio::test]

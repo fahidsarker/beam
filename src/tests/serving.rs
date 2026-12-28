@@ -18,7 +18,7 @@ use super::{TestDevice, describe};
 use crate::cli::send::Progress;
 use crate::cli::{fetch, mount};
 use crate::client::{CallError, Folder};
-use crate::config::Config;
+use crate::config::{Config, Mount};
 use crate::content::files::contents;
 use crate::content::pipe::pipe;
 use crate::control::{Ask, Checked};
@@ -27,10 +27,32 @@ use crate::health::Access;
 use crate::protocol::*;
 
 impl TestDevice {
-    /// Runs `beam mount`.
+    /// Runs `beam mount` for `b`.
     pub async fn mount(&self, name: &str, folder: &Path, options: &str) {
+        self.mount_for("b", name, folder, options).await;
+    }
+
+    pub async fn mount_for(&self, peer: &str, name: &str, folder: &Path, options: &str) {
         let text = format!("{name}:{}{options}", folder.display());
-        mount::add(&self.home, &[text], false).await.unwrap();
+        self.try_mount(peer, &text).await.unwrap();
+    }
+
+    pub async fn try_mount(&self, peer: &str, mount: &str) -> Result<()> {
+        let to = mount::To {
+            to: Some(vec![peer.into()]),
+            all_peers: false,
+        };
+        mount::add(&self.home, &[mount.into()], to, false).await
+    }
+
+    /// Runs `beam unmount`.
+    pub async fn unmount(&self, peer: &str, names: &[&str]) -> Result<()> {
+        let names: Vec<_> = names.iter().map(|name| name.to_string()).collect();
+        let from = mount::From {
+            from: Some(vec![peer.into()]),
+            all_peers: false,
+        };
+        mount::remove(&self.home, &names, from, false).await
     }
 
     pub fn serve_to(&self, peer: &str) {
@@ -330,14 +352,15 @@ async fn beams_own_files_cannot_be_reached_through_a_mount_around_them() {
     // Neither by hand in the settings nor with the command.
     for folder in [home.clone(), home.join("content")] {
         let mount = format!("own:{}", folder.display());
-        let error = mount::add(&a.home, std::slice::from_ref(&mount), false).await;
+        let error = a.try_mount("b", &mount).await;
         assert!(
             error
                 .unwrap_err()
                 .to_string()
                 .contains("belongs to beam itself")
         );
-        Config::add_mounts(&a.home, &[mount.parse().unwrap()]).unwrap();
+        let mount = Mount::parse("b", &mount).unwrap();
+        Config::add_mounts(&a.home, &[mount]).unwrap();
         a.ask::<Result<(), String>>(&Ask::Reload).await.unwrap();
         assert_eq!(b.problem("own").await, FileProblem::NotFound);
         let mounts = b.list("").await.unwrap().entries;
@@ -359,7 +382,7 @@ async fn a_settings_file_in_a_mount_is_hidden() {
     let file = write(&setup.shared, "beam.toml", "name = \"a\"\n");
     write(&setup.shared, "x", "x");
     let home = setup.a.home.clone().with_config(&file).unwrap();
-    let mount = format!("files:{}", setup.shared.display());
+    let mount = format!("b/files:{}", setup.shared.display());
     Config::add_mounts(&home, &[mount.parse().unwrap()]).unwrap();
     let serving = Serving::new(&home, Arc::new(Node::open(&home).unwrap()));
     let peer = setup.a.peer("b");
@@ -418,9 +441,12 @@ async fn only_served_peers_have_access_and_others_learn_nothing() {
     is_refused(b).await;
     a.serve_to("b");
     read().await.unwrap();
-    mount::remove(&a.home, &["files".into()], false)
-        .await
-        .unwrap();
+    a.unmount("b", &["files"]).await.unwrap();
+    assert_eq!(problem(read().await), FileProblem::NoMount);
+    assert_eq!(b.problem("files").await, FileProblem::NoMount);
+
+    // The mount of another peer doesn't help, not even with the same name.
+    a.mount_for("c", "files", &setup.shared, "").await;
     assert_eq!(problem(read().await), FileProblem::NoMount);
     assert_eq!(b.problem("files").await, FileProblem::NoMount);
 
@@ -698,8 +724,8 @@ async fn the_background_program_checks_every_mount() {
     // Reading is enough if peers can't change anything.
     a.mount("locked", &locked, ":ro").await;
     let writable = format!("locked:{}", locked.display());
-    let error = mount::add(&a.home, &[writable], false).await.unwrap_err();
-    assert!(error.to_string().contains(":ro\""), "{error}");
+    let error = a.try_mount("b", &writable).await.unwrap_err();
+    assert!(error.to_string().contains(":ro\" --to b"), "{error}");
     let usb = temp.join("usb");
     fs::create_dir(&usb).unwrap();
     a.mount("usb", &usb, "").await;
@@ -719,11 +745,83 @@ async fn the_background_program_checks_every_mount() {
         ]
     );
 
-    let error = mount::add(&a.home, &["x:/no/such/folder".into()], false).await;
+    let error = a.try_mount("b", "x:/no/such/folder").await;
     assert!(error.unwrap_err().to_string().contains("has to exist"));
-    let error = mount::remove(&a.home, &["usb".into(), "x".into()], false).await;
+    let error = a.unmount("b", &["usb", "x"]).await;
     assert!(error.unwrap_err().to_string().contains("beam mount"));
     assert_eq!(Config::load(&a.home).unwrap().mounts.len(), 3);
+}
+
+#[tokio::test]
+async fn each_peer_only_has_its_own_mounts() {
+    let setup = setup().await;
+    let (a, b, shared) = (&setup.a, &setup.b, &setup.shared);
+    let c = TestDevice::start_plain("c", &[]).await;
+    a.pair_with(&c).await;
+    let other = setup.temp.path().join("other");
+    fs::create_dir(&other).unwrap();
+    write(shared, "b.txt", "for b");
+    write(&other, "c.txt", "for c");
+    a.mount_for("c", "files", &other, "").await;
+    a.mount_for("c", "secret", &other, ":ro").await;
+    // A mount alone gives no access.
+    for path in ["", "files", "secret", "gone"] {
+        assert_eq!(c.problem(path).await, FileProblem::NotServed);
+    }
+    a.serve_to("c");
+
+    assert_eq!(b.names("").await, ["files"]);
+    assert_eq!(c.names("").await, ["files", "secret"]);
+    assert_eq!(b.names("files").await, ["b.txt"]);
+    assert_eq!(c.names("files").await, ["c.txt"]);
+    for (device, name, content) in [(b, "b.txt", "for b"), (&c, "c.txt", "for c")] {
+        let output = setup.output.join(name);
+        fs::create_dir_all(&output).unwrap();
+        let path = format!("files/{name}");
+        device.fetch(&path, &output, false).await.unwrap();
+        assert_eq!(fs::read_to_string(output.join(name)).unwrap(), content);
+    }
+    assert_eq!(b.problem("files/c.txt").await, FileProblem::NotFound);
+    // It looks exactly like a name that doesn't exist, for every kind of request.
+    let at = b.peer("a");
+    for path in ["secret", "secret/c.txt", "gone", "gone/c.txt"] {
+        assert_eq!(b.problem(path).await, FileProblem::NoMount, "{path}");
+        let counted = b.client().count_files(&at, path).await;
+        assert_eq!(problem(counted), FileProblem::NoMount, "{path}");
+        let start = b.client().read_start(&at, path).await;
+        assert_eq!(problem(start), FileProblem::NoMount, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn unmounting_ends_only_the_downloads_of_that_peer() {
+    let setup = setup().await;
+    let (a, b) = (&setup.a, &setup.b);
+    let c = TestDevice::start_plain("c", &[]).await;
+    a.pair_with(&c).await;
+    a.serve_to("c");
+    write(&setup.shared, "a.txt", "x");
+    a.mount_for("c", "files", &setup.shared, ":ro").await;
+    let mut open = Vec::new();
+    for device in [b, &c] {
+        let peer = device.peer("a");
+        let opened = device.client().open_file(&peer, "files/a.txt").await;
+        open.push((device, opened.unwrap()));
+    }
+    let read = async |n: usize| {
+        let (device, opened) = &open[n];
+        let (writer, _reader) = pipe();
+        let received = AtomicU64::new(0);
+        device.client().download(opened, writer, &received).await
+    };
+    a.unmount("b", &["files"]).await.unwrap();
+    assert_eq!(problem(read(0).await), FileProblem::NoMount);
+    read(1).await.unwrap();
+    // Back again, and now the other one.
+    a.mount("files", &setup.shared, ":ro").await;
+    a.unmount("c", &["files"]).await.unwrap();
+    read(0).await.unwrap();
+    assert_eq!(problem(read(1).await), FileProblem::NoMount);
 }
 
 /// Names that are not valid text exist on Linux only.

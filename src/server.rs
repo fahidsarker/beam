@@ -568,7 +568,8 @@ impl Server {
         let finish = || {
             let details: Details = serde_json::from_slice(&details)?;
             let own = serde_json::to_vec(&self.node.details()?)?;
-            Ok((self.node.add_peer(&details, None)?, own))
+            let mounts = self.serving.mounts();
+            Ok((self.node.add_peer(&details, None, &mounts)?, own))
         };
         let (saved, own) = finish().map_err(|error: anyhow::Error| format!("{error:#}"))?;
         tracing::info!("paired with {}", saved.name);

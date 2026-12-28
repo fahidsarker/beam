@@ -530,7 +530,8 @@ impl Client {
             .open_from_host(&hex::decode(finished.details)?)
             .context("the other device did not prove that it knows the code")?;
         let details: Details = serde_json::from_slice(&details)?;
-        self.node.add_peer(&details, Some(address))
+        let mounts = &self.node.config.mounts;
+        self.node.add_peer(&details, Some(address), mounts)
     }
 
     /// Adds addresses that lead to a paired device too. It proves with its key that it is the one

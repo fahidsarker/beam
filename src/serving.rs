@@ -1,4 +1,5 @@
-//! Mounts: folders that the peers chosen with `beam serve` may use.
+//! Mounts: folders that peers may use. Each one is for one peer, which also needs access from
+//! `beam serve`.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -165,14 +166,25 @@ impl Serving {
         }
     }
 
-    /// Splits a path into the mount, its real folder, and the path in it, which can't lead upwards.
-    fn locate<'a>(&self, path: &'a str) -> Result<(Mount, PathBuf, Option<&'a str>), FileProblem> {
+    fn mounts_of(&self, peer: &Peer) -> Vec<Mount> {
+        let mut mounts = self.mounts();
+        mounts.retain(|mount| mount.peer == peer.name);
+        mounts
+    }
+
+    /// Splits a path into the peer's mount, its real folder, and the path in it, which can't lead
+    /// upwards. The mount of another peer is like one that doesn't exist.
+    fn locate<'a>(
+        &self,
+        peer: &Peer,
+        path: &'a str,
+    ) -> Result<(Mount, PathBuf, Option<&'a str>), FileProblem> {
         let (name, inside) = match path.split_once('/') {
             Some((name, inside)) => (name, Some(inside)),
             None => (path, None),
         };
-        let mounts = self.mounts();
-        let mount = mounts.into_iter().find(|mount| mount.name == name);
+        let mut mounts = self.mounts_of(peer).into_iter();
+        let mount = mounts.find(|mount| mount.name == name);
         let mount = mount.ok_or(FileProblem::NoMount)?;
         if !inside.is_none_or(|inside| inside.split('/').all(is_plain)) {
             return Err(FileProblem::Outside);
@@ -181,8 +193,8 @@ impl Serving {
         Ok((mount, root, inside))
     }
 
-    fn find(&self, own: &Own, path: &str) -> Result<Place, FileProblem> {
-        let (mount, root, inside) = self.locate(path)?;
+    fn find(&self, own: &Own, peer: &Peer, path: &str) -> Result<Place, FileProblem> {
+        let (mount, root, inside) = self.locate(peer, path)?;
         // The last part, which can be the name of the mount.
         let name = path.rsplit('/').next().unwrap_or(path);
         let path =
@@ -202,7 +214,7 @@ impl Serving {
         })
     }
 
-    /// Lists a folder, or the mounts. The entries are JSON, one per line.
+    /// Lists a folder, or the peer's mounts. The entries are JSON, one per line.
     pub fn list(&self, peer: &Peer, path: &str) -> Result<(Listing, Vec<u8>), FileProblem> {
         self.check_access(peer)?;
         let _reading = self.reading();
@@ -215,7 +227,7 @@ impl Serving {
             lines.len()
         };
         if path.is_empty() {
-            for mount in self.mounts() {
+            for mount in self.mounts_of(peer) {
                 add(&describe_mount(&own, mount));
             }
             let listing = Listing {
@@ -224,7 +236,7 @@ impl Serving {
             };
             return Ok((listing, lines));
         }
-        let place = self.find(&own, path)?;
+        let place = self.find(&own, peer, path)?;
         let mut listing = Listing {
             cut: false,
             read_only: !place.mount.writable,
@@ -271,7 +283,7 @@ impl Serving {
         self.check_access(peer)?;
         let _reading = self.reading();
         let own = Own::of(&self.home);
-        let place = self.find(&own, path)?;
+        let place = self.find(&own, peer, path)?;
         Ok(count(&own, &place.path, Instant::now() + COUNTING))
     }
 
@@ -279,7 +291,7 @@ impl Serving {
     pub fn start(&self, peer: &Peer, path: &str) -> Result<Option<String>, FileProblem> {
         self.check_access(peer)?;
         let _reading = self.reading();
-        let place = self.find(&Own::of(&self.home), path)?;
+        let place = self.find(&Own::of(&self.home), peer, path)?;
         if !place.path.is_file() {
             return Err(FileProblem::Unsupported);
         }
@@ -290,8 +302,8 @@ impl Serving {
 
     /// Finds something to change. If it is a link, that means the link itself. It doesn't have to
     /// exist, but the folder around it does.
-    fn find_to_change(&self, own: &Own, path: &str) -> Result<Place, FileProblem> {
-        let (mount, root, inside) = self.locate(path)?;
+    fn find_to_change(&self, own: &Own, peer: &Peer, path: &str) -> Result<Place, FileProblem> {
+        let (mount, root, inside) = self.locate(peer, path)?;
         writable(&mount)?;
         let Some(inside) = inside else {
             let reason = "a mount can only be changed on the device that shares it";
@@ -315,8 +327,13 @@ impl Serving {
 
     /// Finds something to move or delete. Neither works with beam's own files, or a folder that they
     /// are in.
-    fn find_to_remove(&self, own: &Own, path: &str) -> Result<(Place, Metadata), FileProblem> {
-        let place = self.find_to_change(own, path)?;
+    fn find_to_remove(
+        &self,
+        own: &Own,
+        peer: &Peer,
+        path: &str,
+    ) -> Result<(Place, Metadata), FileProblem> {
+        let place = self.find_to_change(own, peer, path)?;
         let details = fs::symlink_metadata(&place.path).map_err(|_| FileProblem::NotFound)?;
         if own.is(&details) {
             return Err(FileProblem::NotFound);
@@ -339,8 +356,8 @@ impl Serving {
         let _changing = self.changing();
         self.check_access(peer)?;
         let own = Own::of(&self.home);
-        let (old, details) = self.find_to_remove(&own, from)?;
-        let new = self.find_to_change(&own, to)?;
+        let (old, details) = self.find_to_remove(&own, peer, from)?;
+        let new = self.find_to_change(&own, peer, to)?;
         if old.mount.name != new.mount.name {
             let reason = "nothing can be moved from one mount to another";
             return Err(FileProblem::NotChanged(reason.into()));
@@ -369,7 +386,7 @@ impl Serving {
     pub fn create_folder(&self, peer: &Peer, path: &str) -> Result<(), FileProblem> {
         let _changing = self.changing();
         self.check_access(peer)?;
-        let place = self.find_to_change(&Own::of(&self.home), path)?;
+        let place = self.find_to_change(&Own::of(&self.home), peer, path)?;
         match fs::create_dir(&place.path) {
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                 Err(FileProblem::Exists(path.into()))
@@ -382,7 +399,7 @@ impl Serving {
     pub fn delete(&self, peer: &Peer, path: &str) -> Result<(), FileProblem> {
         let _changing = self.changing();
         self.check_access(peer)?;
-        let (place, details) = self.find_to_remove(&Own::of(&self.home), path)?;
+        let (place, details) = self.find_to_remove(&Own::of(&self.home), peer, path)?;
         if details.is_dir() {
             let problem = format!("can't delete all of {path}. Some of it may be gone");
             not_changed(fs::remove_dir_all(&place.path), &place, problem)
@@ -401,7 +418,7 @@ impl Serving {
         self.check_access(peer)?;
         let _reading = self.reading();
         let own = Own::of(&self.home);
-        let place = self.find(&own, path)?;
+        let place = self.find(&own, peer, path)?;
         let is_hidden = |path: &Path, details: &Metadata| own.hides(path, details);
         let name = place.name.clone().into();
         let archive = Archive::for_peer(&place.path, name, &is_hidden)
@@ -451,7 +468,7 @@ impl Serving {
         let download = download
             .filter(|download| download.peer == peer.id)
             .ok_or(FileProblem::Interrupted)?;
-        self.current(&download.mount)?;
+        self.current(peer, &download.mount)?;
         if let Some(problem) = download.problem.get() {
             return Err(problem.clone());
         }
@@ -465,9 +482,9 @@ impl Serving {
         })
     }
 
-    /// The settings of a mount now, if it is still the same folder.
-    fn current(&self, mount: &Mount) -> Result<Mount, FileProblem> {
-        let is_same = |now: &&Mount| (&now.name, &now.folder) == (&mount.name, &mount.folder);
+    /// The settings of a peer's mount now, if it is still the same folder.
+    fn current(&self, peer: &Peer, mount: &Mount) -> Result<Mount, FileProblem> {
+        let is_same = |now: &&Mount| now.is(&peer.name, &mount.name) && now.folder == mount.folder;
         let mounts = self.locked_mounts();
         let now = mounts.iter().find(is_same).cloned();
         now.ok_or(FileProblem::NoMount)
@@ -481,7 +498,7 @@ impl Serving {
     ) -> Result<(Upload, Target), FileProblem> {
         self.check_access(peer)?;
         let _reading = self.reading();
-        let target = self.find_target(&Own::of(&self.home), &offer)?;
+        let target = self.find_target(&Own::of(&self.home), peer, &offer)?;
         let upload = Upload {
             peer: peer.clone(),
             mount: target.mount.clone(),
@@ -493,7 +510,7 @@ impl Serving {
     /// Checked for every piece of an upload, so that `beam serve off` and `beam unmount` end it.
     pub fn check_upload(&self, upload: &Upload) -> Result<(), FileProblem> {
         self.check_access(&upload.peer)?;
-        writable(&self.current(&upload.mount)?)
+        writable(&self.current(&upload.peer, &upload.mount)?)
     }
 
     /// Saves an upload while it arrives. Until all of it is there, it stays in a temporary folder.
@@ -501,7 +518,7 @@ impl Serving {
     pub fn save(&self, upload: &Upload, stream: PipeReader) -> Result<(), FileProblem> {
         let find = |own: &Own| {
             self.check_upload(upload)?;
-            self.find_target(own, &upload.offer)
+            self.find_target(own, &upload.peer, &upload.offer)
         };
         // Outlives the temporary folder.
         let _in_use;
@@ -529,8 +546,13 @@ impl Serving {
     }
 
     /// Finds the folder for an upload, and makes sure that the names are free there.
-    fn find_target(&self, own: &Own, offer: &UploadOffer) -> Result<Target, FileProblem> {
-        let (mount, root, inside) = self.locate(&offer.folder)?;
+    fn find_target(
+        &self,
+        own: &Own,
+        peer: &Peer,
+        offer: &UploadOffer,
+    ) -> Result<Target, FileProblem> {
+        let (mount, root, inside) = self.locate(peer, &offer.folder)?;
         writable(&mount)?;
         let names = offer.items.iter().map(|item| &*item.name);
         if offer.items.len() > MAX_UPLOADS || !names.clone().all(is_plain) {

@@ -5,6 +5,7 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
+use clap::Args;
 use serde_json::json;
 
 use super::config::{refuse_other_file, unused};
@@ -15,37 +16,104 @@ use crate::db::Db;
 use crate::health::Access;
 use crate::words;
 
+#[derive(Args)]
+pub struct To {
+    /// The peers that get the folders. This comes after the folders
+    #[arg(long, value_name = "PEER", num_args = 0..)]
+    pub to: Option<Vec<String>>,
+    /// Share with every peer that is paired now. Devices that you pair later get nothing
+    #[arg(long)]
+    pub all_peers: bool,
+}
+
+#[derive(Args)]
+pub struct From {
+    /// The peers that can't use them any more. This comes after the names
+    #[arg(long, value_name = "PEER", num_args = 0..)]
+    pub from: Option<Vec<String>>,
+    /// Stop sharing them with every peer
+    #[arg(long)]
+    pub all_peers: bool,
+}
+
 /// `chosen` is set if the user named the settings file.
-pub async fn add(home: &Home, mounts: &[String], chosen: bool) -> Result<()> {
+pub async fn add(home: &Home, mounts: &[String], to: To, chosen: bool) -> Result<()> {
+    if to.to.iter().flatten().any(|peer| peer.contains(':')) {
+        bail!("name the folders before --to, like: beam mount images:/path/to/folder --to laptop");
+    }
     if mounts.is_empty() {
+        ensure!(
+            to.to.is_none() && !to.all_peers,
+            "name a folder to share too, like: beam mount images:/path/to/folder --to laptop"
+        );
         return list(home);
     }
     refuse_other_file(home, chosen).await?;
-    let mut new: Vec<Mount> = Vec::new();
+    let db = Db::open(home)?;
+    let known = serve::known_peers(&db)?;
+    let peers = match chosen_peers("--to", to.to, to.all_peers)? {
+        Chosen::All => known,
+        Chosen::Named(peers) => {
+            for peer in &peers {
+                db.peer_named(peer)?;
+            }
+            peers
+        }
+        Chosen::Nobody => bail!(
+            "say which peers may use it, like: {}\nOr use --all-peers for all that are paired now. \
+             Your peers: {}",
+            example(&known[0]),
+            known.join(", ")
+        ),
+    };
+    let mut folders: Vec<Mount> = Vec::new();
     for text in mounts {
-        let mount = find_folder(home, text.parse()?)?;
+        let mount = find_folder(home, Mount::parse(&peers[0], text)?)?;
         ensure!(
-            new.iter().all(|other| other.name != mount.name),
+            folders.iter().all(|other| other.name != mount.name),
             "{} is there twice",
             mount.name
         );
-        new.push(mount);
+        folders.push(mount);
     }
+    let for_peer = |mount: &Mount, peer: &String| Mount {
+        peer: peer.clone(),
+        ..mount.clone()
+    };
+    let new = folders.iter();
+    let new = new.flat_map(|mount| peers.iter().map(|peer| for_peer(mount, peer)));
+    let new: Vec<_> = new.collect();
     let before = Config::load(home)?.mounts;
     Config::add_mounts(home, &new)?;
     let config = Config::load(home)?;
-    for mount in &new {
-        println!("Mounted {}", describe(mount));
-        let old = before.iter().find(|old| old.name == mount.name);
-        if let Some(old) = old.filter(|old| *old != mount) {
-            println!("Before, it was {}", describe(old));
+    for mount in &folders {
+        println!("Mounted {}", describe(mount, &peers));
+        let is_replaced = |old: &&Mount| {
+            old.name == mount.name
+                && peers.contains(&old.peer)
+                && **old != for_peer(mount, &old.peer)
+        };
+        for (old, peers) in by_folder(before.iter().filter(is_replaced)) {
+            println!("Before, it was {}", describe(old, &peers));
         }
-        for warning in warnings(mount, &config.mounts)? {
+        let theirs = config.mounts.iter();
+        let theirs = theirs.filter(|other| peers.contains(&other.peer));
+        for warning in warnings(mount, theirs)? {
             println!("Warning: {warning}");
         }
     }
-    let served = Db::open(home)?.served()?;
-    println!("Serving: {}", serve::state(&config, &served));
+    let served = db.served()?;
+    let mut unserved = peers.clone();
+    unserved.retain(|peer| !served.contains(peer));
+    if unserved.is_empty() || !config.encryption {
+        println!("Serving: {}", serve::state(&config, &served));
+    } else {
+        println!(
+            "{} can't use your mounts yet. To allow that, run: beam serve on {}",
+            unserved.join(", "),
+            unserved.join(" ")
+        );
+    }
     if let Some(note) = unused(home).await? {
         println!("{note}");
         return Ok(());
@@ -55,51 +123,147 @@ pub async fn add(home: &Home, mounts: &[String], chosen: bool) -> Result<()> {
         return Ok(());
     }
     println!("{}", words::TRYING_MOUNT);
-    for mount in new {
-        try_out(home, mount).await?;
+    for mount in &folders {
+        try_out(home, mount, &peers).await?;
     }
     Ok(())
 }
 
-pub async fn remove(home: &Home, names: &[String], chosen: bool) -> Result<()> {
+pub async fn remove(home: &Home, names: &[String], from: From, chosen: bool) -> Result<()> {
     refuse_other_file(home, chosen).await?;
     let mounts = Config::load(home)?.mounts;
+    let holders = |name: &String| {
+        let holders = mounts.iter().filter(|mount| mount.name == *name);
+        holders.map(|mount| mount.peer.clone()).collect::<Vec<_>>()
+    };
     for name in names {
         ensure!(
-            mounts.iter().any(|mount| mount.name == *name),
+            !holders(name).is_empty(),
             "there is no mount called {name}. See: beam mount"
         );
     }
-    Config::remove_mounts(home, names)?;
-    println!("Peers can't use {} any more.", names.join(", "));
-    match unused(home).await? {
-        Some(note) => println!("{note}"),
-        None => drop(reload(home).await?),
+    let peers = match chosen_peers("--from", from.from, from.all_peers)? {
+        Chosen::All => None,
+        Chosen::Named(peers) => Some(peers),
+        Chosen::Nobody => {
+            let holders = unique(names.iter().flat_map(holders));
+            bail!(
+                "say which peers should lose it, like: beam unmount {} --from {}\nOr use \
+                 --all-peers. It is shared with: {}",
+                names.join(" "),
+                holders[0],
+                holders.join(", ")
+            )
+        }
+    };
+    let db = Db::open(home)?;
+    for peer in peers.iter().flatten() {
+        // It can also be one that is only left in the settings.
+        if mounts.iter().all(|mount| mount.peer != *peer) {
+            db.peer_named(peer)?;
+        }
+        for name in names {
+            ensure!(
+                mounts.iter().any(|mount| mount.is(peer, name)),
+                "{peer} has no mount called {name}. Nothing was changed. See: beam mount"
+            );
+        }
     }
-    Ok(())
+    Config::remove_mounts(home, |mount| {
+        let is_from = peers
+            .as_ref()
+            .is_none_or(|peers| peers.contains(&mount.peer));
+        is_from && names.contains(&mount.name)
+    })?;
+    for name in unique(names.iter().cloned()) {
+        let peers = peers.clone().unwrap_or_else(|| holders(&name));
+        println!("{} can't use {name} any more.", peers.join(", "));
+    }
+    apply(home).await
+}
+
+/// Who was named with `--to` or `--from`, each one once.
+enum Chosen {
+    Named(Vec<String>),
+    All,
+    Nobody,
+}
+
+fn chosen_peers(option: &str, named: Option<Vec<String>>, all: bool) -> Result<Chosen> {
+    let named = unique(named.into_iter().flatten());
+    ensure!(
+        named.is_empty() || !all,
+        "name the peers after {option}, or use --all-peers, but not both"
+    );
+    Ok(match (named.is_empty(), all) {
+        (_, true) => Chosen::All,
+        (true, false) => Chosen::Nobody,
+        (false, false) => Chosen::Named(named),
+    })
+}
+
+fn unique(names: impl Iterator<Item = String>) -> Vec<String> {
+    let mut unique = Vec::new();
+    for name in names {
+        if !unique.contains(&name) {
+            unique.push(name);
+        }
+    }
+    unique
 }
 
 fn list(home: &Home) -> Result<()> {
     let config = Config::load(home)?;
     if config.mounts.is_empty() {
-        println!("Nothing is shared yet. Share a folder with: beam mount <name>:<folder>");
+        println!(
+            "Nothing is shared yet. Share a folder with: {}",
+            example("<peer>")
+        );
     }
-    for mount in &config.mounts {
-        println!("{}", describe(mount));
+    for (mount, peers) in by_folder(&config.mounts) {
+        println!("{}", describe(mount, &peers));
     }
     let served = Db::open(home)?.served()?;
     println!("\nServing: {}", serve::state(&config, &served));
     Ok(())
 }
 
-/// Like `images: /Users/me/Pictures (read-only)`.
-pub fn describe(mount: &Mount) -> String {
+/// The command that shares a folder with these peers.
+pub fn example(peers: &str) -> String {
+    format!("beam mount <name>:<folder> --to {peers}")
+}
+
+/// Puts mounts together that only differ in their peer. Returns each one with its peers, by name.
+pub fn by_folder<'a>(mounts: impl IntoIterator<Item = &'a Mount>) -> Vec<(&'a Mount, Vec<String>)> {
+    let mut folders: Vec<(&Mount, Vec<String>)> = Vec::new();
+    for mount in mounts {
+        let is_same = |known: &Mount| {
+            (&known.name, &known.folder, known.writable)
+                == (&mount.name, &mount.folder, mount.writable)
+        };
+        match folders.iter_mut().find(|(known, _)| is_same(known)) {
+            Some((_, peers)) => peers.push(mount.peer.clone()),
+            None => folders.push((mount, vec![mount.peer.clone()])),
+        }
+    }
+    folders.iter_mut().for_each(|(_, peers)| peers.sort());
+    folders
+}
+
+/// Like `images: /Users/me/Pictures (read-only), for laptop, phone`.
+pub fn describe(mount: &Mount, peers: &[String]) -> String {
     let access = if mount.writable { "" } else { " (read-only)" };
-    format!("{}: {}{access}", mount.name, mount.folder.display())
+    let folder = mount.folder.display();
+    format!("{}: {folder}{access}, for {}", mount.name, peers.join(", "))
 }
 
 pub fn as_json(mount: &Mount) -> serde_json::Value {
-    json!({ "name": mount.name, "folder": mount.folder, "read_only": !mount.writable })
+    json!({
+        "peer": mount.peer,
+        "name": mount.name,
+        "folder": mount.folder,
+        "read_only": !mount.writable,
+    })
 }
 
 /// Turns the folder that the user typed into its whole path.
@@ -119,7 +283,8 @@ fn find_folder(home: &Home, mount: Mount) -> Result<Mount> {
     Ok(Mount { folder, ..mount })
 }
 
-fn warnings(mount: &Mount, all: &[Mount]) -> Result<Vec<String>> {
+/// `theirs` are all mounts of the peers that this one is for.
+fn warnings<'a>(mount: &Mount, theirs: impl Iterator<Item = &'a Mount>) -> Result<Vec<String>> {
     let mut warnings = Vec::new();
     // Some computers have none, or a wrong one.
     let user = user_folder().and_then(|user| Ok(fs::canonicalize(user)?));
@@ -136,23 +301,37 @@ fn warnings(mount: &Mount, all: &[Mount]) -> Result<Vec<String>> {
         warnings.push(warning);
     }
     let is_around = |a: &Path, b: &Path| b.starts_with(a);
-    for other in all.iter().filter(|other| other.name != mount.name) {
-        let overlap =
-            is_around(&mount.folder, &other.folder) || is_around(&other.folder, &mount.folder);
-        if overlap && mount.writable != other.writable {
-            let (open, closed) = if mount.writable {
-                (mount, other)
-            } else {
-                (other, mount)
-            };
-            warnings.push(format!(
-                "{} and {} have files in common. Peers can change those through {}, although {} \
-                 is read-only",
-                mount.name, other.name, open.name, closed.name
-            ));
-        }
+    let overlaps = |other: &&Mount| {
+        let is_other = other.name != mount.name && other.writable != mount.writable;
+        is_other
+            && (is_around(&mount.folder, &other.folder) || is_around(&other.folder, &mount.folder))
+    };
+    for (other, peers) in by_folder(theirs.filter(overlaps)) {
+        let (open, closed) = if mount.writable {
+            (mount, other)
+        } else {
+            (other, mount)
+        };
+        warnings.push(format!(
+            "{} and {} have files in common. {} can change those through {}, although {} is \
+             read-only",
+            mount.name,
+            other.name,
+            peers.join(", "),
+            open.name,
+            closed.name
+        ));
     }
     Ok(warnings)
+}
+
+/// Makes the running beam use mounts that were removed or renamed, or says why it doesn't.
+pub async fn apply(home: &Home) -> Result<()> {
+    match unused(home).await? {
+        Some(note) => println!("{note}"),
+        None => drop(reload(home).await?),
+    }
+    Ok(())
 }
 
 /// Makes the background program use the changed mounts. Returns whether it is running.
@@ -170,7 +349,7 @@ async fn reload(home: &Home) -> Result<bool> {
 
 /// Finds out whether the background program can use the folder. It may need other permissions than
 /// this command.
-async fn try_out(home: &Home, mount: Mount) -> Result<()> {
+async fn try_out(home: &Home, mount: &Mount, peers: &[String]) -> Result<()> {
     let Some(mut connection) = Connection::open(home).await? else {
         return Ok(());
     };
@@ -183,20 +362,21 @@ async fn try_out(home: &Home, mount: Mount) -> Result<()> {
         Access::Denied => bail!(
             "beam may not use {}, so peers can't do that yet either. {}",
             mount.folder.display(),
-            how_to_allow(&mount)
+            how_to_allow(mount, peers)
         ),
     }
     Ok(())
 }
 
-pub fn how_to_allow(mount: &Mount) -> String {
+pub fn how_to_allow(mount: &Mount, peers: &[String]) -> String {
     let Mount { name, folder, .. } = mount;
     let allow = words::ALLOW_FOLDER;
     if !mount.writable {
         return allow.into();
     }
     format!(
-        "{allow}. If peers only need to read it, run: beam mount \"{name}:{}:ro\"",
-        folder.display()
+        "{allow}. If peers only need to read it, run: beam mount \"{name}:{}:ro\" --to {}",
+        folder.display(),
+        peers.join(" ")
     )
 }

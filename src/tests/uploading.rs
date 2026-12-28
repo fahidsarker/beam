@@ -16,7 +16,7 @@ use super::serving::{Setup, names, pattern, problem, setup};
 use super::transfers::{large, write};
 use super::{TestDevice, describe, eventually};
 use crate::cli::send::Progress;
-use crate::cli::{fetch, mount, send};
+use crate::cli::{fetch, send};
 use crate::client::CallError;
 use crate::config::Config;
 use crate::content::archive::Archive;
@@ -195,7 +195,6 @@ async fn an_upload_that_may_not_go_on_leaves_nothing_behind() {
     let (setup, own) = writable().await;
     let (a, shared) = (&setup.a, &setup.shared);
     let file = write(&own, "a.txt", [7; 5000]);
-    let text = |options: &str| format!("files:{}{options}", shared.display());
     let elsewhere = setup.temp.path().join("elsewhere");
     fs::create_dir(&elsewhere).unwrap();
     // What happens after the first piece, or after the offer.
@@ -213,11 +212,9 @@ async fn an_upload_that_may_not_go_on_leaves_nothing_behind() {
             }
             match change {
                 "serve off" => drop(a.node().db.stop_serving(&[]).unwrap()),
-                "unmount" => mount::remove(&a.home, &["files".into()], false)
-                    .await
-                    .unwrap(),
+                "unmount" => a.unmount("b", &["files"]).await.unwrap(),
                 "another folder" => a.mount("files", &elsewhere, "").await,
-                _ => mount::add(&a.home, &[text(":ro")], false).await.unwrap(),
+                _ => a.mount("files", shared, ":ro").await,
             }
             let result = slow.half(start.into()).await;
             assert_eq!(result, Err(Refusal::Files(expected)), "{change}");
@@ -247,6 +244,51 @@ async fn an_upload_that_may_not_go_on_leaves_nothing_behind() {
     arriving(shared, "a.txt").await;
     eventually("cleaning up", || names(shared).is_empty()).await;
     assert_eq!(slow.half(1).await, Err(Refusal::Interrupted));
+}
+
+#[tokio::test]
+async fn uploads_stay_in_the_own_mounts_and_end_with_them() {
+    let (setup, own) = writable().await;
+    let (a, b, shared) = (&setup.a, &setup.b, &setup.shared);
+    let c = TestDevice::start_plain("c", &[]).await;
+    a.pair_with(&c).await;
+    a.serve_to("c");
+    let other = setup.temp.path().join("other");
+    fs::create_dir(&other).unwrap();
+    a.mount_for("c", "files", &other, "").await;
+    a.mount_for("c", "secret", &other, "").await;
+    let file = write(&own, "a.txt", [7; 5000]);
+    b.upload(&[&file], "files", false).await.unwrap();
+    assert_eq!(
+        (names(shared), names(&other).len()),
+        (vec!["a.txt".into()], 0)
+    );
+    c.upload(&[&file], "files/new", false).await.unwrap();
+    assert_eq!(names(&other), ["new"]);
+    for folder in ["secret", "gone"] {
+        let problem = b.upload_problem(&file, folder, false).await;
+        assert_eq!(problem, FileProblem::NoMount, "{folder}");
+    }
+
+    let start = async || {
+        let slow = Slow::new(&setup, &file, "files/slow");
+        slow.is_accepted().await;
+        slow.half(0).await.unwrap();
+        slow
+    };
+    // Only that of `b` counts, also if `c` has the same folder under this name.
+    let slow = start().await;
+    a.mount_for("c", "files", shared, "").await;
+    a.unmount("c", &["files"]).await.unwrap();
+    slow.half(1).await.unwrap();
+    assert_eq!(names(&shared.join("slow")), ["a.txt"]);
+    fs::remove_dir_all(shared.join("slow")).unwrap();
+    a.mount_for("c", "files", shared, "").await;
+    let slow = start().await;
+    a.unmount("b", &["files"]).await.unwrap();
+    let refused = Err(Refusal::Files(FileProblem::NoMount));
+    assert_eq!(slow.half(1).await, refused);
+    eventually("cleaning up", || names(shared) == ["a.txt"]).await;
 }
 
 #[tokio::test]
@@ -502,7 +544,7 @@ async fn a_settings_file_is_not_replaced_even_if_it_changed_meanwhile() {
         }
         let home = setup.a.home.clone().with_config(&file).unwrap();
         let add_mount = |name: &str| {
-            let mount = format!("{name}:{}", shared.display());
+            let mount = format!("b/{name}:{}", shared.display());
             Config::add_mounts(&home, &[mount.parse().unwrap()]).unwrap();
         };
         add_mount("files");

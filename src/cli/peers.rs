@@ -1,14 +1,16 @@
-//! `peers`. Works directly on the database, which the background program reads for every item.
+//! `peers`. Works directly on the database, which the background program reads for every item, and on
+//! the settings, which have the mounts of each peer.
 
 use std::sync::Arc;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
 use serde_json::json;
 
-use super::{ago, print_json};
+use super::config::{other_file, refuse_other_file};
+use super::{ago, mount, print_json};
 use crate::client::Client;
-use crate::config::{Config, Home, Size};
+use crate::config::{Config, Home, Mount, Size};
 use crate::db::{Db, Peer};
 use crate::net;
 use crate::node::Node;
@@ -40,7 +42,8 @@ pub enum Action {
     },
 }
 
-pub async fn run(home: &Home, action: Option<Action>, json: bool) -> Result<()> {
+/// `chosen` is set if the user named the settings file.
+pub async fn run(home: &Home, action: Option<Action>, json: bool, chosen: bool) -> Result<()> {
     let db = Db::open(home)?;
     match action.unwrap_or(Action::List) {
         Action::List if json => {
@@ -50,13 +53,15 @@ pub async fn run(home: &Home, action: Option<Action>, json: bool) -> Result<()> 
         }
         Action::List => list(&db)?,
         Action::Rename { name, new_name } => {
-            db.rename_peer(&name, &new_name)?;
+            refuse_other_file(home, chosen).await?;
+            rename(home, &db, &name, &new_name).await?;
             println!("{name} is now called {new_name} on this device.");
         }
         Action::Remove { name } => {
             db.remove_peer(&name)?;
             println!("Removed {name}. To stop it from trying to reach this device, remove this");
             println!("device there too.");
+            forget_mounts(home, &name, chosen).await?;
         }
         Action::AddMirror { name, addresses } => {
             let node = Arc::new(Node::open(home)?);
@@ -83,6 +88,86 @@ pub async fn run(home: &Home, action: Option<Action>, json: bool) -> Result<()> 
             println!("{name} will be tried at: {}", addresses.join(", "));
         }
     }
+    Ok(())
+}
+
+/// Renames a peer, and its mounts with it.
+pub async fn rename(home: &Home, db: &Db, name: &str, new_name: &str) -> Result<()> {
+    if db.peer_named(new_name).is_err() {
+        // Before the peer has the name, and could use them.
+        Config::check_no_mounts_left(home, new_name)?;
+    }
+    db.rename_peer(name, new_name)?;
+    if let Err(error) = Config::rename_mounts(home, name, new_name) {
+        db.rename_peer(new_name, name)
+            .with_context(|| format!("{name} is called {new_name} now, but its mounts are not"))?;
+        return Err(error);
+    }
+    // The name is changed either way.
+    if Config::load(home)?
+        .mounts
+        .iter()
+        .any(|mount| mount.peer == new_name)
+        && let Err(error) = mount::apply(home).await
+    {
+        println!("Warning: {error:#}");
+    }
+    Ok(())
+}
+
+/// Removes the mounts of a peer that was just unpaired, so that no later device with this name gets
+/// them.
+async fn forget_mounts(home: &Home, name: &str, chosen: bool) -> Result<()> {
+    let is_theirs = |mount: &Mount| mount.peer == name;
+    let used = other_file(home)
+        .await
+        .with_context(|| format!("{name} is unpaired, but it may still have mounts"))?;
+    // The running beam may use another file. Neither is changed then, unless it was named.
+    let mut unchanged = Vec::new();
+    let mut problems = Vec::new();
+    let may_be_left = |home: &Home, error| {
+        let file = home.config().display();
+        format!("There may still be mounts for it in {file}: {error:#}")
+    };
+    if used.is_none() || chosen {
+        let forgotten = async {
+            if Config::load(home)?.mounts.iter().any(is_theirs) {
+                Config::remove_mounts(home, is_theirs)?;
+                mount::apply(home).await?;
+            }
+            anyhow::Ok(())
+        };
+        problems.extend(forgotten.await.err().map(|error| may_be_left(home, error)));
+    } else {
+        unchanged.push(home.clone());
+    }
+    if let Some(used) = used {
+        unchanged.push(home.clone().with_config(&used)?);
+    }
+    for home in &unchanged {
+        let mounts = match Config::load(home) {
+            Ok(config) => config.mounts,
+            Err(error) => {
+                problems.push(may_be_left(home, error));
+                continue;
+            }
+        };
+        let left = mounts.iter().filter(|mount| is_theirs(mount));
+        let left: Vec<_> = left.map(|mount| &*mount.name).collect();
+        if !left.is_empty() {
+            let file = home.config().display();
+            problems.push(format!(
+                "There are still mounts for it in {file}. Remove them with: beam --config {file} \
+                 unmount {} --from {name}",
+                left.join(" ")
+            ));
+        }
+    }
+    ensure!(
+        problems.is_empty(),
+        "{name} is unpaired, but not everything is removed.\n{}",
+        problems.join("\n")
+    );
     Ok(())
 }
 

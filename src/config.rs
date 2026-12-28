@@ -160,10 +160,12 @@ impl From<Size> for String {
     }
 }
 
-/// A folder that peers may use, under a name. Written like `images:/Users/me/Pictures:ro`.
+/// A folder that one peer may use, under a name. Written like `laptop/images:/Users/me/Pictures:ro`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Mount {
+    /// What the peer is called here.
+    pub peer: String,
     pub name: String,
     pub folder: PathBuf,
     /// Whether peers may change what is in it.
@@ -174,10 +176,10 @@ const READ_ONLY: &str = ":ro";
 /// The default. Only needed for a folder whose own name ends in `:ro` or `:rw`.
 const WRITABLE: &str = ":rw";
 
-impl FromStr for Mount {
-    type Err = anyhow::Error;
-
-    fn from_str(text: &str) -> Result<Self> {
+impl Mount {
+    /// Reads what comes after the peer, like `images:/Users/me/Pictures:ro`.
+    pub fn parse(peer: &str, text: &str) -> Result<Self> {
+        check_name(peer)?;
         let example = || {
             format!(
                 "\"{text}\" is not a mount. Write it like images:/path/to/folder, or with :ro at the end"
@@ -198,10 +200,30 @@ impl FromStr for Mount {
             _ => folder.into(),
         };
         Ok(Self {
+            peer: peer.into(),
             name: name.into(),
             folder,
             writable,
         })
+    }
+
+    pub fn is(&self, peer: &str, name: &str) -> bool {
+        (&*self.peer, &*self.name) == (peer, name)
+    }
+}
+
+impl FromStr for Mount {
+    type Err = anyhow::Error;
+
+    fn from_str(text: &str) -> Result<Self> {
+        let names = text.split(':').next().unwrap_or_default();
+        let Some((peer, _)) = names.split_once('/') else {
+            bail!(
+                "\"{text}\" doesn't say which peer it is for. Put the peer's name in front, like \
+                 laptop/images:/path/to/folder:ro, with one entry for each peer"
+            );
+        };
+        Self::parse(peer, &text[peer.len() + 1..])
     }
 }
 
@@ -223,7 +245,7 @@ impl From<Mount> for String {
         } else {
             ""
         };
-        format!("{}:{folder}{ending}", mount.name)
+        format!("{}/{}:{folder}{ending}", mount.peer, mount.name)
     }
 }
 
@@ -318,14 +340,15 @@ impl Config {
                 "\"{url}\" is not a URL. Write it like https://beam.example.com"
             );
         }
-        for (n, Mount { name, folder, .. }) in self.mounts.iter().enumerate() {
+        for (n, mount) in self.mounts.iter().enumerate() {
+            let Mount { peer, name, .. } = mount;
             ensure!(
-                self.mounts[..n].iter().all(|other| other.name != *name),
-                "there are two mounts called {name}"
+                !self.mounts[..n].iter().any(|other| other.is(peer, name)),
+                "there are two mounts called {name} for {peer}"
             );
             ensure!(
-                folder.is_absolute(),
-                "the folder of the mount {name} needs its whole path, like /path/to/folder"
+                mount.folder.is_absolute(),
+                "the folder of the mount {peer}/{name} needs its whole path, like /path/to/folder"
             );
         }
         ensure!(self.max_item_size.0 > 0, "max_item_size can't be 0");
@@ -383,7 +406,8 @@ impl Config {
     pub fn set(home: &Home, key: &str, value: &str) -> Result<()> {
         ensure!(
             key != MOUNTS,
-            "mounts are changed with `beam mount <name>:<folder>` and `beam unmount <name>`"
+            "mounts are changed with `beam mount <name>:<folder> --to <peer>` and `beam unmount \
+             <name> --from <peer>`"
         );
         let current = toml_edit::ser::to_document(&Self::load(home)?)?;
         let Some(old) = current.get(key).and_then(Item::as_value) else {
@@ -422,12 +446,13 @@ impl Config {
         write(home, key, &document)
     }
 
-    /// Adds mounts, or replaces those with the same name.
-    pub fn add_mounts(home: &Home, mounts: &[Mount]) -> Result<()> {
-        Self::change_mounts(home, |names, list| {
-            for mount in mounts {
+    /// Adds mounts, or replaces those with the same peer and name.
+    pub fn add_mounts(home: &Home, added: &[Mount]) -> Result<()> {
+        Self::change_mounts(home, |mounts, list| {
+            for mount in added {
                 let text = String::from(mount.clone());
-                match names.iter().position(|name| *name == mount.name) {
+                let is_same = |old: &Mount| old.is(&mount.peer, &mount.name);
+                match mounts.iter().position(is_same) {
                     Some(n) => drop(list.replace(n, text)),
                     None => append(list, text),
                 }
@@ -435,28 +460,56 @@ impl Config {
         })
     }
 
-    pub fn remove_mounts(home: &Home, removed: &[String]) -> Result<()> {
-        Self::change_mounts(home, |names, list| {
-            for (n, _) in names
-                .iter()
-                .enumerate()
-                .rev()
-                .filter(|(_, name)| removed.contains(name))
-            {
+    pub fn remove_mounts(home: &Home, is_removed: impl Fn(&Mount) -> bool) -> Result<()> {
+        Self::change_mounts(home, |mounts, list| {
+            for n in (0..mounts.len()).rev().filter(|n| is_removed(&mounts[*n])) {
                 remove(list, n);
             }
         })
     }
 
-    /// `change` gets the names of the mounts, and the list in the file, which has the same order.
-    fn change_mounts(home: &Home, change: impl FnOnce(&[String], &mut Array)) -> Result<()> {
+    /// Fails if there are mounts for this name. They are left from another device then, because no peer
+    /// has the name, and whoever gets it would get them too.
+    pub fn check_no_mounts_left(home: &Home, name: &str) -> Result<()> {
         let mounts = Self::load(home)?.mounts;
-        let names: Vec<_> = mounts.into_iter().map(|mount| mount.name).collect();
+        let left = mounts.iter().filter(|mount| mount.peer == name);
+        let left: Vec<_> = left.map(|mount| &*mount.name).collect();
+        ensure!(
+            left.is_empty(),
+            "there are still mounts for another device called {name}. Remove them first with: beam \
+             unmount {} --from {name}",
+            left.join(" ")
+        );
+        Ok(())
+    }
+
+    /// Gives the mounts of a peer to its new name.
+    pub fn rename_mounts(home: &Home, peer: &str, new: &str) -> Result<()> {
+        Self::change_mounts(home, |mounts, list| {
+            for (n, _) in mounts.iter().enumerate().filter(|(_, m)| m.peer == peer) {
+                // The rest stays as the user wrote it.
+                let text = list.get(n).and_then(Value::as_str);
+                let rest = text.and_then(|text| text.strip_prefix(peer));
+                let renamed = format!("{new}{}", rest.unwrap_or_default());
+                list.replace(n, renamed);
+            }
+        })
+    }
+
+    /// `change` gets the mounts, and the list in the file, which has the same order. The file is only
+    /// written if that changes something.
+    fn change_mounts(home: &Home, change: impl FnOnce(&[Mount], &mut Array)) -> Result<()> {
+        let mounts = Self::load(home)?.mounts;
         let mut document: DocumentMut = read(home)?.parse()?;
         let list = document
             .entry(MOUNTS)
             .or_insert(Item::Value(Array::new().into()));
-        change(&names, list.as_array_mut().context("mounts is not a list")?);
+        let list = list.as_array_mut().context("mounts is not a list")?;
+        let before = list.to_string();
+        change(&mounts, list);
+        if list.to_string() == before {
+            return Ok(());
+        }
         write(home, MOUNTS, &document)
     }
 }
@@ -606,8 +659,9 @@ public_urls = []
 # Ask other devices to encrypt what they send here.
 encryption = {encryption}
 
-# Folders that peers can use, like "images:/path/to/folder:ro". Without :ro, they can also change
-# what is in them. `beam mount` changes this list, and `beam serve` chooses the peers.
+# Folders that peers can use, like "laptop/images:/path/to/folder:ro", with one entry for each peer.
+# Without :ro, the peer can also change what is in the folder. `beam mount` changes this list, and
+# `beam serve` chooses the peers that have access.
 mounts = []
 
 # The largest item to sync, or to receive on the clipboard. Files sent into a folder have no limit.
@@ -752,22 +806,26 @@ mod tests {
             ("images:/a:ro:rw", "/a:ro", true),
             ("images:/a:rw:rw", "/a:rw", true),
         ] {
-            let mount: Mount = text.parse().unwrap();
-            assert_eq!(mount.name, "images");
+            let mount = Mount::parse("laptop", text).unwrap();
+            assert!(mount.is("laptop", "images"));
             assert_eq!(
                 (mount.folder.to_str(), mount.writable),
                 (Some(folder), writable)
             );
-            assert_eq!(String::from(mount), text);
+            // In the settings, the peer is in front.
+            let entry = format!("laptop/{text}");
+            assert_eq!(entry.parse::<Mount>().unwrap(), mount);
+            assert_eq!(String::from(mount), entry);
         }
-        assert_eq!("a:/x:rw".parse::<Mount>().unwrap(), "a:/x".parse().unwrap());
+        let parse = |text| Mount::parse("b", text);
+        assert_eq!(parse("a:/x:rw").unwrap(), parse("a:/x").unwrap());
         let user = user_folder().unwrap();
         for (text, folder) in [
             ("a:~", user.clone()),
             ("a:~/x:ro", user.join("x")),
             ("a:~x", "~x".into()),
         ] {
-            assert_eq!(text.parse::<Mount>().unwrap().folder, folder);
+            assert_eq!(parse(text).unwrap().folder, folder);
         }
         for bad in [
             "",
@@ -778,66 +836,108 @@ mod tests {
             "My Files:/a",
             "a/b:/c",
         ] {
+            assert!(parse(bad).is_err(), "{bad}");
+            assert!(format!("b/{bad}").parse::<Mount>().is_err(), "{bad}");
+        }
+        for bad in ["images:/a", "/images:/a", "My Mac/images:/a", "b/a"] {
             assert!(bad.parse::<Mount>().is_err(), "{bad}");
         }
+    }
+
+    /// Runs `change` with these settings, and returns the changed ones.
+    fn changed(home: &Home, before: &str, change: impl FnOnce(&Home) -> Result<()>) -> String {
+        util::write_private(home.config(), before.as_bytes()).unwrap();
+        change(home).unwrap();
+        fs::read_to_string(home.config()).unwrap()
     }
 
     #[test]
     fn changing_mounts_keeps_comments_and_layout() {
         let (_temp, home) = home();
-        let change = |before: &str, add: &[&str], removed: &[&str]| {
-            util::write_private(home.config(), before.as_bytes()).unwrap();
-            let add: Vec<Mount> = add.iter().map(|text| text.parse().unwrap()).collect();
-            Config::add_mounts(&home, &add).unwrap();
-            let removed: Vec<_> = removed.iter().map(|name| name.to_string()).collect();
-            Config::remove_mounts(&home, &removed).unwrap();
-            fs::read_to_string(home.config()).unwrap()
+        let add = |before: &str, added: &[&str]| {
+            let added: Vec<Mount> = added.iter().map(|text| text.parse().unwrap()).collect();
+            changed(&home, before, |home| Config::add_mounts(home, &added))
+        };
+        let remove = |before: &str, removed: &[&str]| {
+            let is_removed = |mount: &Mount| removed.contains(&&*mount.name);
+            changed(&home, before, |home| {
+                Config::remove_mounts(home, is_removed)
+            })
         };
         let old = "port = 7000 # mine\n";
         assert_eq!(
-            change(old, &["a:/x"], &[]),
-            format!("{old}mounts = [\"a:/x\"]\n")
+            add(old, &["p/a:/x"]),
+            format!("{old}mounts = [\"p/a:/x\"]\n")
         );
-        let line = "mounts = [\"a:/x\", \"b:/y\"] # two\nport = 7000\n";
-        let changed = change(line, &["a:/z:ro", "c:/c"], &[]);
-        assert!(changed.starts_with("mounts = [\"a:/z:ro\", \"b:/y\", \"c:/c\"] # two\nport"));
-        assert!(change(line, &[], &["a"]).starts_with("mounts = [\"b:/y\"] # two\n"));
-        assert!(change(line, &[], &["b"]).starts_with("mounts = [\"a:/x\"] # two\n"));
-        assert!(change(line, &[], &["a", "b"]).starts_with("mounts = [] # two\n"));
+        assert_eq!(remove(old, &["a"]), old);
+        let line = "mounts = [\"p/a:/x\", \"p/b:/y\"] # two\nport = 7000\n";
+        let replaced = add(line, &["p/a:/z:ro", "p/c:/c"]);
+        assert!(
+            replaced.starts_with("mounts = [\"p/a:/z:ro\", \"p/b:/y\", \"p/c:/c\"] # two\nport")
+        );
+        // Another peer has its own one with that name.
+        let added = add(line, &["q/a:/z"]);
+        assert!(added.starts_with("mounts = [\"p/a:/x\", \"p/b:/y\", \"q/a:/z\"] # two\n"));
+        assert!(remove(line, &["a"]).starts_with("mounts = [\"p/b:/y\"] # two\n"));
+        assert!(remove(line, &["b"]).starts_with("mounts = [\"p/a:/x\"] # two\n"));
+        assert!(remove(line, &["a", "b"]).starts_with("mounts = [] # two\n"));
 
         for comma in [",", ""] {
             let lines = format!(
-                "mounts = [\n  # photos\n  \"a:/x\", # of a\n  # films\n  \"b:/y\"{comma} # of b\n]\n"
+                "mounts = [\n  # photos\n  \"p/a:/x\", # of a\n  # films\n  \"p/b:/y\"{comma} # of b\n]\n"
             );
             assert_eq!(
-                change(&lines, &["c:/c"], &[]),
-                "mounts = [\n  # photos\n  \"a:/x\", # of a\n  # films\n  \"b:/y\", # of b\n  \"c:/c\",\n]\n"
+                add(&lines, &["p/c:/c"]),
+                "mounts = [\n  # photos\n  \"p/a:/x\", # of a\n  # films\n  \"p/b:/y\", # of b\n  \"p/c:/c\",\n]\n"
             );
-            let first = change(&lines, &[], &["b"]);
-            let expected = format!("mounts = [\n  # photos\n  \"a:/x\"{comma} # of a\n]\n");
-            assert_eq!(first, expected);
-            let second = change(&lines, &[], &["a"]);
-            let expected = format!("mounts = [\n  # films\n  \"b:/y\"{comma} # of b\n]\n");
-            assert_eq!(second, expected);
+            let expected = format!("mounts = [\n  # photos\n  \"p/a:/x\"{comma} # of a\n]\n");
+            assert_eq!(remove(&lines, &["b"]), expected);
+            let expected = format!("mounts = [\n  # films\n  \"p/b:/y\"{comma} # of b\n]\n");
+            assert_eq!(remove(&lines, &["a"]), expected);
         }
+    }
+
+    #[test]
+    fn renaming_a_peer_keeps_its_mounts() {
+        let (_temp, home) = home();
+        let rename = |before: &str, peer: &str, new: &str| {
+            changed(&home, before, |home| Config::rename_mounts(home, peer, new))
+        };
+        let before = "mounts = [\n  \"p/a:~/x:ro\", # of p\n  \"pp/a:/y\",\n  \"p/b:/p/z\",\n]\n";
+        assert_eq!(
+            rename(before, "p", "q"),
+            "mounts = [\n  \"q/a:~/x:ro\", # of p\n  \"pp/a:/y\",\n  \"q/b:/p/z\",\n]\n"
+        );
+        assert_eq!(rename(before, "nobody", "q"), before);
+        assert_eq!(rename("port = 7000\n", "p", "q"), "port = 7000\n");
+        assert_eq!(rename(before, "p", "p"), before);
+        Config::check_no_mounts_left(&home, "q").unwrap();
+        let error = Config::check_no_mounts_left(&home, "p").unwrap_err();
+        let hint = "beam unmount a b --from p";
+        assert!(error.to_string().contains(hint), "{error}");
     }
 
     #[test]
     fn mounts_with_mistakes_are_refused() {
         let (_temp, home) = home();
         for (list, problem) in [
-            (r#"["a:/x", "a:/y"]"#, "two mounts called a"),
-            (r#"["a:x"]"#, "whole path"),
-            (r#"["A:/x"]"#, "can't be used as a name"),
-            (r#"["/x"]"#, "is not a mount"),
+            (r#"["b/a:/x", "b/a:/y"]"#, "two mounts called a for b"),
+            (r#"["b/a:x"]"#, "whole path"),
+            (r#"["b/A:/x"]"#, "can't be used as a name"),
+            (r#"["B/a:/x"]"#, "can't be used as a name"),
+            (r#"["b/x"]"#, "is not a mount"),
+            // How they were written before each one was for one peer.
+            (r#"["a:/x/y:ro"]"#, "\"a:/x/y:ro\" doesn't say which peer"),
+            (r#"["a:/x"]"#, "like laptop/images:/path/to/folder:ro"),
         ] {
             fs::write(home.config(), format!("mounts = {list}\n")).unwrap();
             let error = format!("{:#}", Config::load(&home).unwrap_err());
             assert!(error.contains(problem), "{error}");
         }
-        // Its disk may be unplugged.
-        fs::write(home.config(), "mounts = [\"a:/no/such/folder\"]\n").unwrap();
-        assert_eq!(Config::load(&home).unwrap().mounts.len(), 1);
+        // Its disk may be unplugged. Two peers can have the same name for different folders.
+        let list = "mounts = [\"b/a:/no/such/folder\", \"c/a:/x\"]\n";
+        fs::write(home.config(), list).unwrap();
+        assert_eq!(Config::load(&home).unwrap().mounts.len(), 2);
         let error = Config::set(&home, "mounts", "a:/x").unwrap_err();
         assert!(error.to_string().contains("beam mount"), "{error}");
     }

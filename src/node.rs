@@ -2,7 +2,7 @@
 
 use anyhow::{Result, ensure};
 
-use crate::config::{Config, Home};
+use crate::config::{Config, Home, Mount};
 use crate::crypto::stream::Mode;
 use crate::crypto::{Device, parse_key};
 use crate::db::{Db, NewPeer, Peer, Saved};
@@ -69,14 +69,21 @@ impl Node {
         })
     }
 
-    /// Stores a device that completed pairing.
-    pub fn add_peer(&self, details: &Details, typed_address: Option<&str>) -> Result<Saved> {
+    /// Stores a device that completed pairing. `mounts` are those in use. If some are left from a peer
+    /// that is gone, a new one doesn't get its name, because it would get them too.
+    pub fn add_peer(
+        &self,
+        details: &Details,
+        typed_address: Option<&str>,
+        mounts: &[Mount],
+    ) -> Result<Saved> {
         let key = parse_key(&details.public_key)?;
         ensure!(
             key != self.device.public,
             "a device can't be paired with itself"
         );
         self.device.channel(&key)?;
+        let taken: Vec<_> = mounts.iter().map(|mount| mount.peer.clone()).collect();
         self.db.save_peer(&NewPeer {
             key: &key,
             name: &details.name,
@@ -85,6 +92,7 @@ impl Node {
             max_item_size: details.max_item_size,
             typed_address,
             addresses: &usable(&details.addresses),
+            taken: &taken,
         })
     }
 }

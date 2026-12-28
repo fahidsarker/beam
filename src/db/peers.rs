@@ -38,6 +38,8 @@ pub struct NewPeer<'a> {
     /// doesn't announce it.
     pub typed_address: Option<&'a str>,
     pub addresses: &'a [String],
+    /// Names that a new peer can't have, besides those of the other peers.
+    pub taken: &'a [String],
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,7 +81,7 @@ impl Db {
             let (name, name_taken) = match known {
                 Some(peer) => (peer.name, false),
                 None => {
-                    let name = free_name(tx, new.name)?;
+                    let name = free_name(tx, new.name, new.taken)?;
                     let taken = name != new.name;
                     (name, taken)
                 }
@@ -280,10 +282,10 @@ pub fn named(db: &Connection, name: &str) -> Result<Peer> {
 }
 
 /// `wanted`, or `wanted-2`, `wanted-3` and so on if it is taken.
-fn free_name(db: &Connection, wanted: &str) -> Result<String> {
+fn free_name(db: &Connection, wanted: &str, taken: &[String]) -> Result<String> {
     let mut name = wanted.to_owned();
     for number in 2.. {
-        if find(db, "name", &name)?.is_none() {
+        if find(db, "name", &name)?.is_none() && !taken.contains(&name) {
             break;
         }
         let suffix = format!("-{number}");
@@ -352,6 +354,7 @@ mod tests {
             max_item_size: 100,
             typed_address: typed,
             addresses: &addresses.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+            taken: &[],
         })
         .unwrap()
     }

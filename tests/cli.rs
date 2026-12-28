@@ -29,6 +29,21 @@ fn fails(home: &Path, arguments: &[&str]) -> String {
     String::from_utf8(output.stderr).unwrap()
 }
 
+/// Adds paired devices. Really pairing needs the background program.
+fn add_peers(home: &Path, names: &[&str]) {
+    succeeds(home, &["peers"]);
+    let db = rusqlite::Connection::open(home.join("beam.db")).unwrap();
+    for (n, name) in names.iter().enumerate() {
+        let key = format!("{:064x}", n + 1);
+        db.execute(
+            "INSERT INTO peers (public_key, name, encryption, clipboard, max_item_size)
+             VALUES (?1, ?2, 1, 0, 1000)",
+            [&*key, name],
+        )
+        .unwrap();
+    }
+}
+
 #[test]
 fn reading_works_while_beam_is_stopped() {
     let temp = tempfile::tempdir().unwrap();
@@ -307,23 +322,34 @@ fn folders_can_be_shared_while_beam_is_stopped() {
     std::fs::create_dir(&folder).unwrap();
     let mount = format!("images:{}", folder.display());
     let read_only = format!("{mount}:ro");
-    assert!(succeeds(home, &["mount"]).contains("beam mount <name>:<folder>"));
-    let answer = succeeds(home, &["mount", &read_only]);
-    assert!(answer.contains("My Pictures: new (read-only)"), "{answer}");
-    assert!(answer.contains("beam serve on <peer>"), "{answer}");
+    let hint = "beam mount <name>:<folder> --to <peer>";
+    assert!(succeeds(home, &["mount"]).contains(hint));
+    for to in [&["--to", "laptop"][..], &["--all-peers"], &[]] {
+        let error = fails(home, &[&["mount", &mount], to].concat());
+        assert!(error.contains("beam pair"), "{error}");
+    }
+    add_peers(home, &["laptop", "phone"]);
+    let answer = succeeds(home, &["mount", &read_only, "--to", "laptop"]);
+    let shown = "My Pictures: new (read-only), for laptop\n";
+    assert!(answer.contains(shown), "{answer}");
+    assert!(answer.contains("beam serve on laptop\n"), "{answer}");
     assert!(answer.contains("beam start"), "{answer}");
-    let answer = succeeds(home, &["mount", &mount]);
+    let answer = succeeds(home, &["mount", &mount, "--to", "laptop"]);
     assert!(answer.contains("Before, it was") && answer.contains("(read-only)"));
     let list = succeeds(home, &["config", "get", "mounts"]);
-    assert_eq!(list, format!("{mount}\n"));
+    assert_eq!(list, format!("laptop/{mount}\n"));
 
     // The same files are reachable in two ways.
     std::fs::create_dir(folder.join("inside")).unwrap();
     let inside = format!("inside:{}/inside:ro", folder.display());
-    let answer = succeeds(home, &["mount", &inside]);
-    assert!(answer.contains("have files in common"), "{answer}");
+    let answer = succeeds(home, &["mount", &inside, "--to", "phone"]);
+    assert!(!answer.contains("have files in common"), "{answer}");
+    let answer = succeeds(home, &["mount", &inside, "--to", "laptop", "phone"]);
+    let warning = "have files in common. laptop can change those through images";
+    assert!(answer.contains(warning), "{answer}");
+    succeeds(home, &["unmount", "inside", "--from", "phone"]);
     let around = format!("all:{}", real.display());
-    let output = command(home, &["mount", &around])
+    let output = command(home, &["mount", &around, "--to", "laptop"])
         .env("HOME", &folder)
         .output();
     let answer = String::from_utf8(output.unwrap().stdout).unwrap();
@@ -338,23 +364,63 @@ fn folders_can_be_shared_while_beam_is_stopped() {
     let status: serde_json::Value =
         serde_json::from_str(&succeeds(home, &["status", "--json"])).unwrap();
     assert_eq!(status["mounts"][1]["name"], "inside");
+    assert_eq!(status["mounts"][1]["peer"], "laptop");
     assert_eq!(status["mounts"][1]["read_only"], true);
     let nobody = serde_json::json!({ "on": false, "peers": [] });
     assert_eq!(status["serving"], nobody);
 
+    let other = format!("other:{}", folder.display());
     let before = std::fs::read_to_string(home.join("config.toml")).unwrap();
     for (arguments, expected) in [
-        (&["mount", "images"][..], "Write it like"),
-        (&["mount", "x:/no/such/folder"], "has to exist"),
-        (&["mount", &mount, &read_only], "twice"),
+        (&["mount", "images", "--to", "phone"][..], "Write it like"),
         (
-            &["mount", &format!("x:{}", home.display())],
+            &["mount", &other, "x:/no/such/folder", "--all-peers"],
+            "has to exist",
+        ),
+        (
+            &["mount", &mount, &read_only, "--to", "laptop"],
+            "is there twice",
+        ),
+        (
+            &["mount", &format!("x:{}", home.display()), "--all-peers"],
             "belongs to beam",
         ),
-        (&["unmount", "images", "x"], "no mount called x"),
+        (&["mount", &other], "Your peers: laptop, phone"),
+        (&["mount", &other], "--all-peers"),
+        (&["mount", &other, "--to"], "Your peers: laptop, phone"),
+        (
+            &["mount", &other, "--to", "phone", "nobody"],
+            "no peer named nobody",
+        ),
+        (
+            &["mount", &other, "--to", "phone", "--all-peers"],
+            "but not both",
+        ),
+        (&["mount", "--to", "phone"], "name a folder"),
+        (&["mount", "--all-peers"], "name a folder"),
+        (&["mount", "--to", "phone", &other], "before --to"),
+        (&["mount", &mount, "--to", "phone", &other], "before --to"),
+        (
+            &["unmount", "images", "x", "--all-peers"],
+            "no mount called x",
+        ),
         (&["unmount"], "NAME"),
+        (&["unmount", "images"], "shared with: laptop"),
+        (&["unmount", "images", "--from"], "--all-peers"),
+        (
+            &["unmount", "images", "--from", "laptop", "--all-peers"],
+            "but not both",
+        ),
+        (
+            &["unmount", "images", "--from", "laptop", "phone"],
+            "phone has no mount called images",
+        ),
+        (
+            &["unmount", "images", "--from", "nobody"],
+            "no peer named nobody",
+        ),
         (&["config", "set", "mounts", &mount], "beam mount"),
-        (&["serve", "on"], "beam pair"),
+        (&["serve", "on"], "Your peers: laptop, phone"),
         (&["serve", "on", "nobody"], "beam peers"),
         (&["serve", "off", "nobody"], "beam peers"),
         (&["fetch", "photo.jpg"], "laptop:images/photo.jpg"),
@@ -372,7 +438,7 @@ fn folders_can_be_shared_while_beam_is_stopped() {
         before
     );
 
-    succeeds(home, &["unmount", "all", "images"]);
+    succeeds(home, &["unmount", "all", "images", "--from", "laptop"]);
     assert!(succeeds(home, &["mount"]).starts_with("inside: "));
     succeeds(home, &["config", "set", "encryption", "off"]);
     assert!(fails(home, &["serve", "on", "nobody"]).contains("beam config set encryption on"));
@@ -380,6 +446,102 @@ fn folders_can_be_shared_while_beam_is_stopped() {
         let answer = succeeds(home, &[command]);
         assert!(answer.contains("File access needs encryption"), "{answer}");
     }
+}
+
+#[test]
+fn mounts_are_for_the_peers_that_were_named() {
+    let temp = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(temp.path()).unwrap();
+    let home = &real.join("home");
+    add_peers(home, &["laptop", "phone"]);
+    let [a, b] = ["a", "b"].map(|name| {
+        std::fs::create_dir(real.join(name)).unwrap();
+        real.join(name).display().to_string()
+    });
+    let mounts = || succeeds(home, &["config", "get", "mounts"]);
+    succeeds(home, &["mount", &format!("x:{a}"), "--to", "laptop"]);
+    // Naming a peer twice changes nothing.
+    let other = format!("x:{b}");
+    succeeds(home, &["mount", &other, "--to", "phone", "phone"]);
+    assert_eq!(mounts(), format!("laptop/x:{a}, phone/x:{b}\n"));
+    succeeds(home, &["serve", "on", "phone"]);
+    let answer = succeeds(home, &["mount", &format!("x:{b}:ro"), "--all-peers"]);
+    for line in [
+        format!("Mounted x: {b} (read-only), for laptop, phone\n"),
+        format!("Before, it was x: {a}, for laptop\n"),
+        format!("Before, it was x: {b}, for phone\n"),
+        "laptop can't use your mounts yet. To allow that, run: beam serve on laptop\n".into(),
+    ] {
+        assert!(answer.contains(&line), "{answer}");
+    }
+    let shown = format!("x: {b} (read-only), for laptop, phone\n");
+    for command in ["mount", "serve", "status"] {
+        let answer = succeeds(home, &[command]);
+        assert_eq!(answer.matches(&shown).count(), 1, "{answer}");
+    }
+    succeeds(home, &["mount", &format!("y:{a}"), "--to", "--all-peers"]);
+
+    let answer = succeeds(home, &["unmount", "x", "--from", "phone"]);
+    assert!(answer.contains("phone can't use x any more"), "{answer}");
+    let left = format!("laptop/x:{b}:ro, laptop/y:{a}, phone/y:{a}\n");
+    assert_eq!(mounts(), left);
+    let answer = succeeds(home, &["unmount", "x", "y", "--from", "--all-peers"]);
+    assert!(answer.contains("laptop can't use x any more"), "{answer}");
+    assert!(answer.contains("laptop, phone can't use y"), "{answer}");
+    assert_eq!(mounts(), "\n");
+    let answer = succeeds(home, &["serve"]);
+    assert!(
+        answer.contains("no mounts for phone yet") && answer.contains("--to phone"),
+        "{answer}"
+    );
+
+    // One that is only left in the settings can be cleaned up.
+    succeeds(home, &["mount", &other, "--to", "laptop"]);
+    let file = home.join("config.toml");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text.replace("laptop/x", "typo/x")).unwrap();
+    assert!(fails(home, &["unmount", "x", "--from", "laptop"]).contains("laptop has no mount"));
+    succeeds(home, &["unmount", "x", "--from", "typo"]);
+    assert_eq!(mounts(), "\n");
+}
+
+#[test]
+fn mounts_from_before_they_had_a_peer_are_explained() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = &temp.path().join("home");
+    succeeds(home, &["config"]);
+    std::fs::write(home.join("config.toml"), "mounts = [\"images:/a/b:ro\"]\n").unwrap();
+    for command in ["daemon", "mount", "status"] {
+        let error = fails(home, &[command]);
+        assert!(error.contains("images:/a/b:ro"), "{error}");
+        assert!(
+            error.contains("laptop/images:/path/to/folder:ro"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_rename_that_cannot_be_saved_is_taken_back() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = &temp.path().join("home");
+    add_peers(home, &["laptop"]);
+    let mounts = "mounts = [\"laptop/x:/a\", \"gone/y:/b\"]\n";
+    std::fs::write(home.join("config.toml"), mounts).unwrap();
+    let error = fails(home, &["peers", "rename", "laptop", "gone"]);
+    assert!(error.contains("beam unmount y --from gone"), "{error}");
+    assert!(succeeds(home, &["peers"]).contains("laptop"));
+    succeeds(home, &["peers", "rename", "laptop", "laptop"]);
+    succeeds(home, &["peers", "rename", "laptop", "work"]);
+    let after = std::fs::read_to_string(home.join("config.toml")).unwrap();
+    assert_eq!(after, mounts.replace("laptop", "work"));
+
+    // Unpairing works even if the settings can't be changed.
+    std::fs::write(home.join("config.toml"), "colour = 1\n").unwrap();
+    let error = fails(home, &["peers", "remove", "work"]);
+    assert!(error.contains("work is unpaired, but"), "{error}");
+    std::fs::write(home.join("config.toml"), &after).unwrap();
+    assert!(succeeds(home, &["peers"]).contains("no peers yet"));
 }
 
 #[test]

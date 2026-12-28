@@ -230,9 +230,9 @@ pub async fn status(home: &Home, json: bool) -> Result<()> {
         let label = if n == 0 { "Receiving:" } else { "" };
         println!("{label:<11} {}", describe_approval(approval));
     }
-    for (n, mount) in config.mounts.iter().enumerate() {
+    for (n, (mount, peers)) in mount::by_folder(&config.mounts).iter().enumerate() {
         let label = if n == 0 { "Mounts:" } else { "" };
-        println!("{label:<11} {}", mount::describe(mount));
+        println!("{label:<11} {}", mount::describe(mount, peers));
     }
     println!("Serving:    {}", serve::state(config, &served));
     let peers = db.peers()?;
