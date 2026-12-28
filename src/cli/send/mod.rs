@@ -2,16 +2,22 @@
 
 pub(crate) mod folder;
 pub(crate) mod inbox;
+mod peer;
 
-use std::io::{IsTerminal, Write, stderr};
+use std::fs;
+use std::io::{ErrorKind, IsTerminal, Write, stderr, stdin, stdout};
 use std::path::PathBuf;
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
 use std::time::Duration;
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
+use tokio::sync::oneshot;
 
+use super::count;
 use super::receive::interrupted;
 use crate::config::Home;
 use crate::content::archive::Archive;
@@ -20,13 +26,14 @@ use crate::node::Node;
 #[derive(Args)]
 pub struct Send {
     /// The files and folders to send. Without any, sends what is on the clipboard to `beam receive`
-    /// on the peer
+    /// on the peer, which needs --to
     #[arg(value_name = "PATH")]
     paths: Vec<PathBuf>,
     /// The peer, and the folder in one of its mounts to save them in, like laptop:videos/2026. The
-    /// folder is created if it is missing. With only laptop, you choose it in the terminal
+    /// folder is created if it is missing. With only laptop, you choose it in the terminal. Without
+    /// this option, you choose the peer too, unless there is only one
     #[arg(long, value_name = "PEER[:FOLDER]")]
-    to: String,
+    to: Option<String>,
     /// Send to `beam receive` instead of into a folder. The peer has to run that, or always accept
     /// items from this device. Text and the clipboard go there without this option too
     #[arg(long, conflicts_with = "force")]
@@ -40,21 +47,18 @@ pub struct Send {
     force: bool,
 }
 
+impl Send {
+    /// Whether it goes to `beam receive`, and not into a folder.
+    fn to_inbox(&self) -> bool {
+        self.inbox || self.paths.is_empty()
+    }
+}
+
 pub async fn run(home: &Home, send: Send) -> Result<()> {
-    let Send {
-        paths,
-        to,
-        inbox,
-        text,
-        force,
-    } = send;
-    let (name, folder) = match to.split_once(':') {
-        Some((name, folder)) => (name, Some(folder)),
-        None => (&*to, None),
-    };
-    let to_inbox = inbox || paths.is_empty();
-    if to_inbox && folder.is_some() {
-        let (what, instead) = match (&text, paths.is_empty()) {
+    let to_inbox = send.to_inbox();
+    let to = send.to.clone();
+    if to_inbox && let Some((name, _)) = to.as_deref().and_then(|to| to.split_once(':')) {
+        let (what, instead) = match (&send.text, send.paths.is_empty()) {
             (Some(_), _) => ("text goes", "send a file instead"),
             (None, true) => ("the clipboard goes", "name the files to send"),
             (None, false) => ("with --inbox, files go", "leave out --inbox"),
@@ -65,16 +69,103 @@ pub async fn run(home: &Home, send: Send) -> Result<()> {
         );
     }
     ensure!(
-        !(to_inbox && force),
+        !(to_inbox && send.force),
         "--force only works for files that are sent into a folder. Name the files, or leave it out"
     );
+    // Not even with a single peer: a command that is only half typed must not send anything.
+    ensure!(
+        to.is_some() || send.text.is_some() || !send.paths.is_empty(),
+        "there is nothing to send. Name the files, or add --to <peer> to send what is on the \
+         clipboard"
+    );
     let node = Arc::new(Node::open(home)?);
-    let peer = node.db.peer_named(name)?;
-    if to_inbox {
-        inbox::run(node, peer, paths, text).await
-    } else {
-        folder::run(node, peer, folder.unwrap_or_default(), paths, force).await
+    if let Some(to) = &to {
+        let (name, folder) = to.split_once(':').unwrap_or((to, ""));
+        return send_to(node, name, folder, send).await;
     }
+    check_files(&node, &send.paths)?;
+    let mut peers = node.db.peers()?;
+    ensure!(
+        !peers.is_empty(),
+        "you have no peers yet. Pair a device with: beam pair"
+    );
+    if peers.len() == 1 {
+        return send_to(node, &peers.remove(0).name, "", send).await;
+    }
+    if !stdin().is_terminal() || !stdout().is_terminal() {
+        let names: Vec<_> = peers.iter().map(|peer| &*peer.name).collect();
+        bail!(
+            "choosing a peer needs a terminal. Name it, like --to {}\nYour peers: {}",
+            names[0],
+            names.join(", ")
+        );
+    }
+    let what = match send.text {
+        Some(_) => "the text".into(),
+        None => title(&send.paths),
+    };
+    // Once the list was shown, Ctrl+C doesn't end the program by itself any more.
+    let mut stop = pin!(interrupted());
+    let picked = peer::pick(peers, what, &mut stop).await?;
+    let name = picked.context("no peer was chosen, so nothing was sent")?;
+    tokio::select! {
+        // It can say better what became of the files, if it notices Ctrl+C too.
+        biased;
+        result = send_to(node, &name, "", send) => result,
+        result = &mut stop => {
+            result?;
+            bail!("stopped. Nothing was saved, unless all of it had arrived already");
+        }
+    }
+}
+
+/// Sends to the peer with this name. With an empty `folder`, the user chooses it.
+async fn send_to(node: Arc<Node>, name: &str, folder: &str, send: Send) -> Result<()> {
+    let peer = node.db.peer_named(name)?;
+    if send.to_inbox() {
+        inbox::run(node, peer, send.paths, send.text).await
+    } else {
+        folder::run(node, peer, folder, send.paths, send.force).await
+    }
+}
+
+/// Fails if one of the files is missing. It may be the name of a peer.
+fn check_files(node: &Node, paths: &[PathBuf]) -> Result<()> {
+    for path in paths {
+        let Err(error) = fs::metadata(path) else {
+            continue;
+        };
+        let place = path.to_string_lossy();
+        let name = place.split(':').next().unwrap_or_default();
+        ensure!(
+            error.kind() != ErrorKind::NotFound || node.db.peer_named(name).is_err(),
+            "there is no file called {place}, but a peer called {name}. Write it after --to, like \
+             --to {place}"
+        );
+        return Err(error).with_context(|| format!("can't read {}", path.display()));
+    }
+    Ok(())
+}
+
+/// What is sent, for the title of a view.
+fn title(paths: &[PathBuf]) -> String {
+    let [path] = paths else {
+        return count(paths.len(), "item", "items");
+    };
+    // `.` and `..` have no name of their own.
+    let full = fs::canonicalize(path).unwrap_or_default();
+    let name = path.file_name().or(full.file_name());
+    name.unwrap_or(path.as_os_str()).to_string_lossy().into()
+}
+
+/// Does something that takes a while in a thread of its own. The command would wait for one of
+/// tokio's, also after it was stopped.
+async fn in_thread<T: std::marker::Send + 'static>(
+    work: impl FnOnce() -> T + std::marker::Send + 'static,
+) -> Result<T> {
+    let (sender, done) = oneshot::channel();
+    thread::spawn(move || sender.send(work()));
+    Ok(done.await?)
 }
 
 /// Lists what to send, and says what can't be sent.

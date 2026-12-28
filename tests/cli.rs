@@ -220,8 +220,16 @@ fn sending_and_receiving_explain_what_is_missing() {
     }
     assert!(succeeds(home, &["receive", "--list"]).contains("--auto-approve-from"));
     assert!(fails(home, &["receive", "--stop-from", "nobody"]).contains("beam peers"));
+    let folder = temp.path().to_str().unwrap();
     for (arguments, expected) in [
-        (&["send", "photo.jpg"][..], "--to <PEER[:FOLDER]>"),
+        // Without --to, what to send comes first, and then who gets it.
+        (&["send"][..], "add --to <peer>"),
+        (&["send", "--inbox"], "add --to <peer>"),
+        (&["send", "photo.jpg"], "can't read photo.jpg"),
+        (&["send", "photo.jpg", "--inbox"], "can't read photo.jpg"),
+        (&["send", folder], "beam pair"),
+        (&["send", folder, "--inbox"], "beam pair"),
+        (&["send", "--text", "y"], "beam pair"),
         (&["send", "photo.jpg", "--to", "nobody"], "beam peers"),
         (&["send", "photo.jpg", "--to", "nobody:x"], "beam peers"),
         (

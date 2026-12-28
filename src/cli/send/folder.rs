@@ -6,16 +6,14 @@ use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::thread;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use tokio::sync::oneshot;
 
-use super::{Progress, pack, show_until_stopped};
+use super::{Progress, in_thread, pack, show_until_stopped, title};
+use crate::cli::browse;
 use crate::cli::fetch::{self, plain};
 use crate::cli::receive::describe;
 use crate::cli::screen::clean;
-use crate::cli::{browse, count};
 use crate::client::{CallError, Client, Payload};
 use crate::content::archive::Archive;
 use crate::db::Peer;
@@ -39,10 +37,8 @@ pub async fn run(
     }
     let progress = Progress::default();
     let mut stop = pin!(show_until_stopped(&progress));
-    // Only now, because files that change after this are refused. In a thread of its own, because the
-    // command would wait for one of tokio's, also after it was stopped.
-    let (sender, packed) = oneshot::channel();
-    thread::spawn(move || sender.send(pack(&paths)));
+    // Only now, because files that change after this are refused.
+    let packed = in_thread(move || pack(&paths));
     let archive = tokio::select! {
         archive = packed => archive??,
         // Until the view was shown, Ctrl+C ends the program by itself.
@@ -84,16 +80,7 @@ async fn pick(
          videos:~/Movies\n{}",
         or_inbox(name)
     );
-    let what = match paths {
-        [path] => {
-            // `.` and `..` have no name of their own.
-            let full = fs::canonicalize(path).unwrap_or_default();
-            let name = path.file_name().or(full.file_name());
-            name.unwrap_or(path.as_os_str()).to_string_lossy().into()
-        }
-        _ => count(paths.len(), "item", "items"),
-    };
-    let picked = browse::pick(node.clone(), client.clone(), peer.clone(), what).await?;
+    let picked = browse::pick(node.clone(), client.clone(), peer.clone(), title(paths)).await?;
     picked.context("no folder was chosen, so nothing was sent")
 }
 

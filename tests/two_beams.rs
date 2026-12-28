@@ -594,6 +594,16 @@ impl Terminal {
         let start = Instant::now();
         while !self.shown.contains(text) {
             assert!(start.elapsed() < Duration::from_secs(10), "{}", self.shown);
+            let mut ready = libc::pollfd {
+                fd: self.ours.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // Reading alone would wait forever if nothing more is shown.
+            // SAFETY: there is one entry, and its file is open.
+            if unsafe { libc::poll(&mut ready, 1, 1000) } == 0 {
+                continue;
+            }
             let mut data = [0; 4096];
             let count = self.ours.read(&mut data).unwrap();
             self.shown += &String::from_utf8_lossy(&data[..count]);
@@ -823,6 +833,201 @@ fn stopping_an_upload_into_a_picked_folder_leaves_nothing_behind() {
     while fs::read_dir(&shared).unwrap().count() > 0 {
         assert!(start.elapsed() < Duration::from_secs(10), "it goes on");
         sleep(Duration::from_millis(50));
+    }
+}
+
+/// A device with two peers. The second one shares a folder as `files`, and the first one is off.
+fn with_two_peers(folder: &Path) -> (Beam, Beam, PathBuf) {
+    let [a, mut b, mut c] = ["a", "b", "c"].map(|name| Beam::new(folder, name, None));
+    c.succeeds(&["config", "set", "min_free_space", "0B"]);
+    b.run();
+    c.run();
+    pair_as(&a, &b, "b");
+    pair_as(&a, &c, "c");
+    b.stop();
+    let shared = folder.join("shared");
+    fs::create_dir(&shared).unwrap();
+    c.succeeds(&["mount", &format!("files:{}", shared.display())]);
+    c.succeeds(&["serve", "on", "a"]);
+    (a, c, shared)
+}
+
+fn signal(terminal: &Terminal, signal: &str) {
+    let id = terminal.running.id().to_string();
+    let sent = Command::new("kill").args([signal, &id]).status().unwrap();
+    assert!(sent.success());
+}
+
+#[test]
+fn a_peer_to_send_to_is_picked_in_the_terminal() {
+    let temp = tempfile::tempdir().unwrap();
+    let real = fs::canonicalize(temp.path()).unwrap();
+    let (a, c, shared) = with_two_peers(&real);
+    let file = real.join("trip.mp4");
+    fs::write(&file, "new").unwrap();
+    let file = file.to_str().unwrap();
+    let untouched = Terminal::run(Command::new("true")).settings();
+    let send = |more: &[&str]| {
+        let mut terminal = Terminal::run(a.command(&[&["send"], more].concat()));
+        terminal.shows("c  last seen: just now");
+        terminal
+    };
+    let fails = |mut terminal: Terminal, expected: &str| {
+        terminal.shows(expected);
+        assert!(!terminal.running.wait().unwrap().success(), "{expected}");
+        assert_eq!(terminal.settings(), untouched, "{expected}");
+        terminal.shown
+    };
+
+    for end in ["q", "\x03", "kill"] {
+        let mut terminal = send(&[file]);
+        terminal.shows("Send trip.mp4 to");
+        match end {
+            "kill" => signal(&terminal, "-TERM"),
+            _ => terminal.types(end),
+        }
+        fails(terminal, "no peer was chosen, so nothing was sent");
+    }
+    // The first one is off.
+    let mut terminal = send(&[file]);
+    terminal.types("\r");
+    fails(terminal, "can't reach b");
+    // A signal in the second view counts too. Both that view and the command may be the first to
+    // notice it, so it says that nothing was sent, or saved.
+    let mut terminal = send(&[file]);
+    terminal.types("jl");
+    terminal.shows("files/");
+    signal(&terminal, "-INT");
+    fails(terminal, "othing was s");
+    assert_eq!(fs::read_dir(&shared).unwrap().count(), 0);
+
+    let mut terminal = send(&[file]);
+    terminal.types("j\r");
+    terminal.shows("Send trip.mp4 to c");
+    terminal.shows("files/");
+    terminal.types("l");
+    terminal.shows("send into files");
+    terminal.types("p");
+    terminal.shows("Sent trip.mp4 (3B) to c:");
+    assert!(terminal.running.wait().unwrap().success());
+    assert_eq!(terminal.settings(), untouched);
+    assert_eq!(fs::read(shared.join("trip.mp4")).unwrap(), b"new");
+
+    // There is no folder to pick for `beam receive`.
+    let inbox = real.join("inbox");
+    c.succeeds(&["receive", inbox.to_str().unwrap(), "--auto-approve-from=a"]);
+    for (arguments, title, sent) in [
+        (&[file, "--inbox"][..], "Send trip.mp4 to", "trip.mp4"),
+        (&["--text", "hello"], "Send the text to", "text"),
+    ] {
+        let mut terminal = send(arguments);
+        terminal.shows(title);
+        terminal.types("j\r");
+        terminal.shows(&format!("Sent {sent} "));
+        assert!(terminal.running.wait().unwrap().success());
+        assert_eq!(terminal.settings(), untouched);
+        assert_eq!(terminal.shown.matches("\x1b[?1049h").count(), 1);
+    }
+    assert_eq!(fs::read(inbox.join("trip.mp4")).unwrap(), b"new");
+    assert_eq!(fs::read(inbox.join("text.txt")).unwrap(), b"hello");
+
+    for arguments in [&["send", file][..], &["send", "--text", "x"]] {
+        let error = a.fails(arguments);
+        assert!(error.contains("like --to b\nYour peers: b, c"), "{error}");
+    }
+    c.succeeds(&["serve", "off"]);
+    let mut terminal = send(&[file]);
+    terminal.types("jl");
+    let shown = fails(terminal, "--to c --inbox");
+    assert!(shown.contains("beam serve on a"), "{shown}");
+}
+
+#[test]
+fn a_single_peer_is_not_asked_for() {
+    let temp = tempfile::tempdir().unwrap();
+    let real = fs::canonicalize(temp.path()).unwrap();
+    let (a, b, shared) = served(&real);
+    a.succeeds(&["mount", &format!("files:{}", shared.display())]);
+    let inbox = real.join("inbox");
+    a.succeeds(&["receive", inbox.to_str().unwrap(), "--auto-approve-from=b"]);
+    let file = real.join("trip.mp4");
+    fs::write(&file, "new").unwrap();
+    let file = file.to_str().unwrap();
+
+    let mut terminal = Terminal::run(b.command(&["send", file]));
+    terminal.shows("Send trip.mp4 to a");
+    terminal.shows("files/");
+    terminal.types("l");
+    terminal.shows("send into files");
+    terminal.types("p");
+    terminal.shows("Sent trip.mp4 (3B) to a:");
+    assert!(terminal.running.wait().unwrap().success());
+    assert!(!terminal.shown.contains("last seen"));
+    assert_eq!(fs::read(shared.join("trip.mp4")).unwrap(), b"new");
+    // These need no terminal.
+    b.succeeds(&["send", file, "--inbox"]);
+    assert_eq!(fs::read(inbox.join("trip.mp4")).unwrap(), b"new");
+    b.succeeds(&["send", "--text", "hello"]);
+    assert_eq!(fs::read(inbox.join("text.txt")).unwrap(), b"hello");
+
+    for (arguments, expected) in [
+        (&["send", file][..], "--to a:videos"),
+        // The clipboard is never sent by accident.
+        (&["send"], "add --to <peer>"),
+        (&["send", "--inbox"], "add --to <peer>"),
+        (&["send", file, "a"], "Write it after --to, like --to a\n"),
+        (&["send", "a", file, "--inbox"], "like --to a\n"),
+        (&["send", file, "a:files/new"], "like --to a:files/new\n"),
+        (&["send", file, "x"], "can't read x"),
+    ] {
+        let error = b.fails(arguments);
+        assert!(error.contains(expected), "{arguments:?}: {error}");
+    }
+}
+
+#[test]
+fn everything_after_the_list_of_peers_can_be_stopped() {
+    let temp = tempfile::tempdir().unwrap();
+    let real = fs::canonicalize(temp.path()).unwrap();
+    let (a, c, _) = with_two_peers(&real);
+    let inbox = real.join("inbox");
+    c.succeeds(&["receive", inbox.to_str().unwrap(), "--auto-approve-from=a"]);
+    let file = real.join("large");
+    let large = fs::File::create(&file).unwrap();
+    large.set_len(5_000_000_000).unwrap();
+    let send = |more: &[&str]| {
+        let arguments = [&["send", file.to_str().unwrap()], more].concat();
+        let mut terminal = Terminal::run(a.command(&arguments));
+        terminal.shows("c  last seen");
+        terminal.types("j\r");
+        terminal.shows("\x1b[?1049l");
+        terminal
+    };
+    let stop = |mut terminal: Terminal| {
+        // What is typed now is for whatever comes after the command.
+        terminal.types("typed\n");
+        signal(&terminal, "-INT");
+        terminal.shows("stopped. Nothing was saved");
+        assert!(!terminal.running.wait().unwrap().success());
+        assert_eq!(terminal.waiting(), "typed\n".len());
+    };
+    let terminal = send(&["--inbox"]);
+    until_it_arrives(&inbox);
+    stop(terminal);
+    let start = Instant::now();
+    while fs::read_dir(&inbox).unwrap().count() > 0 {
+        assert!(start.elapsed() < Duration::from_secs(10), "it goes on");
+        sleep(Duration::from_millis(50));
+    }
+
+    // Now it never answers: not for the list of its mounts, and not for an offer.
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = silent.local_addr().unwrap().to_string();
+    a.succeeds(&["peers", "addresses", "c", &address]);
+    for more in [&[][..], &["--inbox"]] {
+        let terminal = send(more);
+        let _connection = silent.accept().unwrap();
+        stop(terminal);
     }
 }
 

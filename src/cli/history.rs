@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, poll, read};
 
-use super::screen::{Screen, Span, Style, clean, cut, fit, scroll};
+use super::screen::{Screen, Selection, Span, Style, clean, cut, fit};
 use super::{ago, confirm, count, print_json, readable_size};
 use crate::config::{Home, Size};
 use crate::control::{Ask, Connection};
@@ -217,11 +217,7 @@ fn title(entry: &Entry) -> String {
 /// The list to choose from. Doesn't know about the terminal, so that it can be tested.
 struct Picker {
     entries: Vec<Entry>,
-    selected: usize,
-    /// The first entry on the screen.
-    top: usize,
-    /// How many entries fit on the screen.
-    rows: usize,
+    selection: Selection,
     /// Why the last choice didn't work.
     problem: Option<String>,
 }
@@ -241,48 +237,40 @@ impl Picker {
     fn new(entries: Vec<Entry>) -> Self {
         Self {
             entries,
-            selected: 0,
-            top: 0,
-            rows: 1,
+            selection: Selection::default(),
             problem: None,
         }
     }
 
     fn press(&mut self, key: KeyEvent) -> Step {
         self.problem = None;
-        let last = self.entries.len().saturating_sub(1);
-        let page = self.rows.max(2) - 1;
-        self.selected = match key.code {
+        match key.code {
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 return Step::Leave;
             }
             KeyCode::Esc | KeyCode::Char('q') => return Step::Leave,
             KeyCode::Enter => {
-                let chosen = self.entries.get(self.selected);
+                let chosen = self.entries.get(self.selection.selected);
                 return chosen.map_or(Step::Stay, |entry| Step::Copy(entry.id.clone()));
             }
-            KeyCode::Up => self.selected.saturating_sub(1),
-            KeyCode::Down => self.selected + 1,
-            KeyCode::PageUp => self.selected.saturating_sub(page),
-            KeyCode::PageDown => self.selected + page,
-            KeyCode::Home => 0,
-            KeyCode::End => last,
-            _ => self.selected,
+            key => self.selection.press(key, self.entries.len()),
         }
-        .min(last);
         Step::Stay
     }
 
     /// Shows the current history. The same entry stays selected, if it is still there.
     fn refresh(&mut self, entries: Vec<Entry>) {
         let find = |id: &str| entries.iter().position(|entry| entry.id == id);
-        let selected = self.entries.get(self.selected);
-        let place = selected.and_then(|entry| find(&entry.id));
+        let Selection { selected, top, .. } = &mut self.selection;
+        let place = self
+            .entries
+            .get(*selected)
+            .and_then(|entry| find(&entry.id));
         // It also stays at the same height on the screen.
-        let above = self.selected.saturating_sub(self.top);
+        let above = selected.saturating_sub(*top);
         let last = entries.len().saturating_sub(1);
-        self.selected = place.unwrap_or(self.selected).min(last);
-        self.top = self.selected.saturating_sub(above);
+        *selected = place.unwrap_or(*selected).min(last);
+        *top = selected.saturating_sub(above);
         self.entries = entries;
     }
 
@@ -290,10 +278,9 @@ impl Picker {
     fn draw(&mut self, width: usize, height: usize) -> (Vec<String>, usize) {
         // The last line is for help and problems, if there is space.
         let has_footer = height > 1;
-        self.rows = (height - usize::from(has_footer)).max(1);
-        self.top = scroll(self.top, self.selected, self.entries.len(), self.rows);
-        let shown = self.entries.iter().skip(self.top).take(self.rows);
-        let shown: Vec<_> = shown.collect();
+        let rows = (height - usize::from(has_footer)).max(1);
+        let shown = self.selection.shown(self.entries.len(), rows);
+        let shown = &self.entries[shown];
         let peers_width = shown.iter().map(|entry| peers(entry).len()).max();
         let peers_width = peers_width.unwrap_or(0).min(24);
         let mut lines: Vec<_> = shown
@@ -301,10 +288,10 @@ impl Picker {
             .map(|entry| cut(&line(entry, width, peers_width), width))
             .collect();
         if has_footer {
-            lines.resize(self.rows, String::new());
+            lines.resize(rows, String::new());
             lines.push(cut(&clean(self.problem.as_deref().unwrap_or(HELP)), width));
         }
-        (lines, self.selected - self.top)
+        (lines, self.selection.selected - self.selection.top)
     }
 }
 
@@ -363,7 +350,7 @@ async fn choose(home: &Home, node: &Node) -> Result<()> {
                 Step::Stay => {}
                 Step::Leave => return Ok(()),
                 Step::Copy(id) => match pick(home, &id).await {
-                    Ok(()) => break title(&picker.entries[picker.selected]),
+                    Ok(()) => break title(&picker.entries[picker.selection.selected]),
                     Err(error) => picker.problem = Some(format!("{error:#}")),
                 },
             }

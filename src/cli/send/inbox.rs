@@ -6,7 +6,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use bytes::Bytes;
 
-use super::{Progress, pack, show};
+use super::{Progress, in_thread, pack, show};
 use crate::cli::receive::describe;
 use crate::client::{CallError, Client, Payload};
 use crate::clipboard::{Clipboard, Content, Found, SystemClipboard};
@@ -58,7 +58,7 @@ pub async fn deliver(
         parts,
         payload,
         paths,
-    } = tokio::task::spawn_blocking(move || prepare(content)).await??;
+    } = in_thread(move || prepare(content)).await??;
     let offer = Offer::new(now_ms(), parts, true);
     let client = Client::new(node.clone())?;
     let progress = match &payload {

@@ -1,13 +1,19 @@
 //! The terminal while it shows a view, and text that fits on it.
 
-use std::io::{Write, stdout};
+use std::io::{self, Write, stdout};
+use std::ops::Range;
+use std::panic;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::{panic, thread};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
+use crossterm::event::{Event, KeyCode, poll, read};
 use crossterm::style::{Attribute, Color, Print, SetAttribute, SetForegroundColor};
 use crossterm::terminal::{self, Clear, ClearType};
 use crossterm::{cursor, execute, queue};
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// A part of a line that looks the same everywhere.
@@ -138,6 +144,48 @@ fn restore() {
     }
 }
 
+/// How long it can take until no more keys are read.
+const LAST_KEY: Duration = Duration::from_millis(50);
+
+/// Reads what is typed until it is dropped.
+pub struct Keys {
+    is_over: Arc<AtomicBool>,
+    reading: Option<JoinHandle<()>>,
+}
+
+impl Keys {
+    pub fn read() -> (Self, UnboundedReceiver<io::Result<Event>>) {
+        let (sender, events) = unbounded_channel();
+        let is_over = Arc::new(AtomicBool::new(false));
+        let ends = is_over.clone();
+        let reading = thread::spawn(move || {
+            while !ends.load(Ordering::Relaxed) {
+                let event = match poll(LAST_KEY) {
+                    Ok(false) => continue,
+                    Ok(true) => read(),
+                    Err(error) => Err(error),
+                };
+                // After an error, there is nothing more to read.
+                let is_last = event.is_err();
+                if sender.send(event).is_err() || is_last {
+                    break;
+                }
+            }
+        });
+        let reading = Some(reading);
+        (Self { is_over, reading }, events)
+    }
+}
+
+impl Drop for Keys {
+    fn drop(&mut self) {
+        self.is_over.store(true, Ordering::Relaxed);
+        if let Some(reading) = self.reading.take() {
+            let _ = reading.join();
+        }
+    }
+}
+
 /// Removes what could upset the terminal: control characters, and marks that change the direction
 /// of the text after them.
 pub fn clean(text: &str) -> String {
@@ -211,6 +259,41 @@ pub fn scroll(top: usize, selected: usize, count: usize, rows: usize) -> usize {
     let lowest = (selected + 1).saturating_sub(rows);
     let most = count.saturating_sub(rows);
     top.clamp(lowest, selected).min(most.max(lowest))
+}
+
+/// Which line of a list is selected, and which lines are on the screen.
+#[derive(Default)]
+pub struct Selection {
+    pub selected: usize,
+    /// The first line on the screen.
+    pub top: usize,
+    /// How many lines fit on the screen.
+    rows: usize,
+}
+
+impl Selection {
+    /// Moves in a list with this many lines, if the key does that.
+    pub fn press(&mut self, key: KeyCode, count: usize) {
+        let last = count.saturating_sub(1);
+        let page = self.rows.max(2) - 1;
+        self.selected = match key {
+            KeyCode::Up => self.selected.saturating_sub(1),
+            KeyCode::Down => self.selected + 1,
+            KeyCode::PageUp => self.selected.saturating_sub(page),
+            KeyCode::PageDown => self.selected + page,
+            KeyCode::Home => 0,
+            KeyCode::End => last,
+            _ => self.selected,
+        }
+        .min(last);
+    }
+
+    /// The lines to show of a list with this many, if `rows` fit on the screen.
+    pub fn shown(&mut self, count: usize, rows: usize) -> Range<usize> {
+        self.rows = rows;
+        self.top = scroll(self.top, self.selected, count, rows);
+        self.top..count.min(self.top + rows)
+    }
 }
 
 #[cfg(test)]

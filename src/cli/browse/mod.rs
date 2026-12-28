@@ -9,24 +9,21 @@ pub(crate) mod view;
 pub(crate) mod work;
 
 use std::env::current_dir;
-use std::io::{self, IsTerminal, stdin, stdout};
+use std::io::{IsTerminal, stdin, stdout};
 use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
 use clap::Args;
-use crossterm::event::{Event, KeyEventKind, poll, read};
-use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use crossterm::event::{Event, KeyEventKind};
 use tokio::time::sleep;
 
 use self::view::text;
 use self::work::Browser;
 use super::fetch::plain;
 use super::receive::interrupted;
-use super::screen::Screen;
+use super::screen::{Keys, Screen};
 use crate::client::Client;
 use crate::config::Home;
 use crate::db::Peer;
@@ -41,8 +38,6 @@ pub struct Browse {
 
 /// How often to show the progress of transfers.
 const REDRAW: Duration = Duration::from_millis(250);
-/// How long it can take until no more keys are read.
-const LAST_KEY: Duration = Duration::from_millis(50);
 
 pub async fn run(home: &Home, Browse { place }: Browse) -> Result<()> {
     let (name, path) = place.split_once(':').unwrap_or((&place, ""));
@@ -108,43 +103,4 @@ async fn show(browser: &mut Browser) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// Reads what is typed until it is dropped.
-struct Keys {
-    is_over: Arc<AtomicBool>,
-    reading: Option<JoinHandle<()>>,
-}
-
-impl Keys {
-    fn read() -> (Self, UnboundedReceiver<io::Result<Event>>) {
-        let (sender, events) = unbounded_channel();
-        let is_over = Arc::new(AtomicBool::new(false));
-        let ends = is_over.clone();
-        let reading = thread::spawn(move || {
-            while !ends.load(Ordering::Relaxed) {
-                let event = match poll(LAST_KEY) {
-                    Ok(false) => continue,
-                    Ok(true) => read(),
-                    Err(error) => Err(error),
-                };
-                // After an error, there is nothing more to read.
-                let is_last = event.is_err();
-                if sender.send(event).is_err() || is_last {
-                    break;
-                }
-            }
-        });
-        let reading = Some(reading);
-        (Self { is_over, reading }, events)
-    }
-}
-
-impl Drop for Keys {
-    fn drop(&mut self) {
-        self.is_over.store(true, Ordering::Relaxed);
-        if let Some(reading) = self.reading.take() {
-            let _ = reading.join();
-        }
-    }
 }

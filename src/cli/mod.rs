@@ -390,13 +390,14 @@ mod tests {
             "--to a --text hi",
             "--to a --text hi --inbox",
             "--to a -- --text",
+            "x",
+            "x y --force",
+            "x --inbox",
+            "--text hi",
         ] {
             assert!(send(arguments), "{arguments}");
         }
         for arguments in [
-            "x",
-            "--text hi",
-            "a x --inbox",
             "x --to",
             "x --to a --to b",
             "x --to a --inbox --force",

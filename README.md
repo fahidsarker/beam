@@ -104,13 +104,24 @@ beam send ./dir photo.jpg --to work-mac --inbox    # on the sending device
 This creates `output/dir` and `output/photo.jpg`. Existing files are never replaced: a second `dir`
 becomes `dir (2)`.
 
+Without `--to`, beam lists your peers, and you choose one with the arrow keys and Enter. If you only
+have one, it is used without asking:
+
+```sh
+beam send ./dir photo.jpg --inbox
+```
+
 | Sending | |
 |---|---|
 | `beam send photo.jpg --to work-mac --inbox` | Sends files and folders to `beam receive` |
 | `beam send --to work-mac` | Sends what is on the clipboard |
 | `beam send --text "hello" --to work-mac` | Sends text. It is saved as `text.txt` |
 
-Text and the clipboard always go to `beam receive`, so they don't need `--inbox`.
+Text and the clipboard always go to `beam receive`, so they don't need `--inbox`. The clipboard is only
+sent with `--to`, so that `beam send` alone never sends it by accident.
+
+`q`, Esc or Ctrl+C leaves the list of peers without sending anything, and the command then counts as
+failed. In scripts, always add `--to`: the list needs a terminal, and a second peer may be paired later.
 
 | Receiving | |
 |---|---|
@@ -163,6 +174,7 @@ beam fetch work-mac:images/2026/photo.jpg      # on laptop: saves it in the curr
 beam fetch work-mac:images/2026 ./pictures     # a whole folder, into another one
 beam send ./trip.mp4 --to work-mac:videos/new  # creates the folder "new" if it is missing
 beam send ./trip.mp4 --to work-mac             # lets you choose the folder
+beam send ./trip.mp4                           # lets you choose the peer, then the folder
 ```
 
 `:ro` means that peers can only read. Without it, they can also add, replace, move and delete files, so
@@ -184,6 +196,7 @@ add `:ro` unless you want that. What a peer deletes is gone for good.
 | `beam fetch work-mac:images/photo.jpg --force` | Replaces a file that is already there. A folder is merged: files with the same name are replaced, and the others stay |
 | `beam send a.jpg ./dir --to work-mac:videos/2026` | Sends files and folders into a folder. It prints where they are on the other device |
 | `beam send a.jpg ./dir --to work-mac` | Shows the mounts, so that you can [choose the folder](#choose-a-folder-to-send-into) |
+| `beam send a.jpg ./dir` | Shows your peers first, if there are several |
 | `beam send a.jpg --to work-mac:videos --force` | Replaces files that are already there, and merges folders, like `fetch` |
 
 - All of this applies at once, also to downloads and uploads that are running, and survives restarts.
@@ -424,7 +437,7 @@ restart.
 | `peers add-mirror <name> <address>...` | Adds more addresses where a peer can be [reached](#reach-a-device-over-the-internet), without a code |
 | `peers addresses <name> <address>...` | Sets where to reach a peer, in order. `--auto` goes back to what it announces |
 | `peers remove <name>` | Unpairs a device |
-| `send <path>... --to <peer>:<mount>/<folder>` | Sends files and folders [into a mount of a peer](#share-folders). With only `<peer>`, you [choose the folder](#choose-a-folder-to-send-into) |
+| `send <path>... --to <peer>:<mount>/<folder>` | Sends files and folders [into a mount of a peer](#share-folders). With only `<peer>`, you [choose the folder](#choose-a-folder-to-send-into), and without `--to` also the peer |
 | `send <path>... --to <peer> --inbox` | [Sends](#send-and-receive) files and folders to `beam receive` on a peer. Text and the clipboard go there without `--inbox` |
 | `receive` | [Receives](#send-and-receive) files, folders, text and the clipboard |
 | `mount`, `unmount`, `serve` | [Shares folders](#share-folders) with the peers you choose |
