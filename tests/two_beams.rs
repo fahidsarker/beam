@@ -121,6 +121,13 @@ impl Drop for Beam {
 }
 
 fn pair(a: &Beam, b: &Beam) {
+    // The command can be used as it is shown.
+    let answer = pair_as(a, b, "b");
+    assert!(answer.contains("Paired with b"), "{answer}");
+}
+
+/// Pairs like `b` says, but `a` can choose another name for it.
+fn pair_as(a: &Beam, b: &Beam, name: &str) -> String {
     let mut showing = b.command(&["pair"]).stdout(Stdio::piped()).spawn().unwrap();
     let mut shown = BufReader::new(showing.stdout.take().unwrap());
     let command = loop {
@@ -130,16 +137,41 @@ fn pair(a: &Beam, b: &Beam) {
             break command.to_owned();
         }
     };
-    let (address, code) = command.split_once(' ').unwrap();
+    let shown_command: Vec<_> = command.split(' ').collect();
+    let [own, address, code] = shown_command[..] else {
+        panic!("{command}");
+    };
+    assert!(b.home.ends_with(own));
     assert_eq!(address, format!("127.0.0.1:{}", b.port));
-    assert!(
-        a.succeeds(&["pair", address, code])
-            .contains("Paired with b")
-    );
+    let answer = a.succeeds(&["pair", name, address, code]);
     let mut rest = String::new();
     shown.read_to_string(&mut rest).unwrap();
     assert!(rest.contains("Paired with a"), "{rest}");
     assert!(showing.wait().unwrap().success());
+    answer
+}
+
+#[test]
+fn a_name_that_another_peer_has_is_not_taken_away() {
+    let temp = tempfile::tempdir().unwrap();
+    let a = Beam::new(temp.path(), "a", None);
+    let mut b = Beam::new(temp.path(), "b", None);
+    let mut c = Beam::new(temp.path(), "c", None);
+    b.run();
+    c.run();
+    pair_as(&a, &b, "office");
+    let answer = pair_as(&a, &c, "office");
+    assert!(
+        answer.contains("already have a peer named office"),
+        "{answer}"
+    );
+    assert!(answer.contains("beam peers rename c <name>"), "{answer}");
+    let peers: serde_json::Value = serde_json::from_str(&a.succeeds(&["peers", "--json"])).unwrap();
+    for (peer, name, device) in [(0, "c", &c), (1, "office", &b)] {
+        assert_eq!(peers[peer]["name"], name);
+        let address = format!("127.0.0.1:{}", device.port);
+        assert_eq!(peers[peer]["addresses"][0], address);
+    }
 }
 
 #[test]
@@ -151,6 +183,15 @@ fn two_beams_on_one_computer_send_to_each_other() {
     a.run();
     b.run();
     pair(&a, &b);
+    // Again, with a name that this peer already has.
+    pair(&a, &b);
+    let mirror = format!("http://127.0.0.1:{}", b.port);
+    let answer = a.succeeds(&["peers", "add-mirror", "b", &mirror]);
+    assert!(answer.contains(&mirror), "{answer}");
+    assert!(a.succeeds(&["peers"]).contains(&mirror));
+    let own = format!("127.0.0.1:{}", a.port);
+    let error = a.fails(&["peers", "add-mirror", "b", &own]);
+    assert!(error.contains("nothing was added"), "{error}");
 
     // The command ends, and then files arrive without it.
     let inbox = temp.path().join("inbox");

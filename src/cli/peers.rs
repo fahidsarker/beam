@@ -1,13 +1,17 @@
 //! `peers`. Works directly on the database, which the background program reads for every item.
 
+use std::sync::Arc;
+
 use anyhow::{Result, ensure};
 use clap::Subcommand;
 use serde_json::json;
 
 use super::{ago, print_json};
+use crate::client::Client;
 use crate::config::{Config, Home, Size};
 use crate::db::{Db, Peer};
 use crate::net;
+use crate::node::Node;
 
 #[derive(Subcommand)]
 pub enum Action {
@@ -17,6 +21,13 @@ pub enum Action {
     Rename { name: String, new_name: String },
     /// Unpair a device
     Remove { name: String },
+    /// Add more addresses that lead to a peer. It has to answer there, but no code is needed
+    AddMirror {
+        name: String,
+        /// Like https://beam.example.com or 192.168.1.20:7568
+        #[arg(required = true)]
+        addresses: Vec<String>,
+    },
     /// Set the addresses to try for a peer, in order
     Addresses {
         name: String,
@@ -29,7 +40,7 @@ pub enum Action {
     },
 }
 
-pub fn run(home: &Home, action: Option<Action>, json: bool) -> Result<()> {
+pub async fn run(home: &Home, action: Option<Action>, json: bool) -> Result<()> {
     let db = Db::open(home)?;
     match action.unwrap_or(Action::List) {
         Action::List if json => {
@@ -47,6 +58,16 @@ pub fn run(home: &Home, action: Option<Action>, json: bool) -> Result<()> {
             println!("Removed {name}. To stop it from trying to reach this device, remove this");
             println!("device there too.");
         }
+        Action::AddMirror { name, addresses } => {
+            let node = Arc::new(Node::open(home)?);
+            let peer = node.db.peer_named(&name)?;
+            let addresses = normalize_all(&addresses, node.config.port)?;
+            Client::new(node)?.add_mirrors(&peer, &addresses).await?;
+            println!(
+                "{name} can now also be reached at: {}",
+                addresses.join(", ")
+            );
+        }
         Action::Addresses {
             name, auto: true, ..
         } => {
@@ -56,17 +77,20 @@ pub fn run(home: &Home, action: Option<Action>, json: bool) -> Result<()> {
         Action::Addresses {
             name, addresses, ..
         } => {
-            let port = Config::load(home)?.port;
-            let addresses = addresses
-                .iter()
-                .map(|address| net::normalize(address, port))
-                .collect::<Result<Vec<_>>>()?;
+            let addresses = normalize_all(&addresses, Config::load(home)?.port)?;
             ensure!(!addresses.is_empty(), "add at least one address");
             db.set_addresses(&name, &addresses)?;
             println!("{name} will be tried at: {}", addresses.join(", "));
         }
     }
     Ok(())
+}
+
+fn normalize_all(addresses: &[String], port: u16) -> Result<Vec<String>> {
+    let addresses = addresses.iter();
+    addresses
+        .map(|address| net::normalize(address, port))
+        .collect()
 }
 
 pub fn as_json(db: &Db, peer: &Peer) -> Result<serde_json::Value> {

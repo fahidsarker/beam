@@ -77,7 +77,7 @@ fn errors_say_what_to_do_next() {
     assert!(fails(home, &["pair"]).contains("beam start"));
     assert!(fails(home, &["logs"]).contains("beam start"));
     assert!(fails(home, &["peers", "remove", "nobody"]).contains("beam peers"));
-    let error = fails(home, &["pair", "127.0.0.1:1", "1234-5678"]);
+    let error = fails(home, &["pair", "mac", "127.0.0.1:1", "1234-5678"]);
     assert!(error.contains("can't reach 127.0.0.1:1"), "{error}");
     assert!(error.contains("Connection refused"), "{error}");
 }

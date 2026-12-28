@@ -4,6 +4,7 @@ mod add_ons;
 mod always_receiving;
 mod catching_up;
 mod memory;
+mod mirrors;
 mod names;
 mod no_desktop;
 mod pairing;

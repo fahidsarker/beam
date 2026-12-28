@@ -54,10 +54,13 @@ other one already shows a code, and type it in.
 You can do the same without `setup`:
 
 ```sh
-beam start                             # on both
-beam pair                              # on the first: shows a code
-beam pair 192.168.1.20 1234-5678       # on the second: uses it
+beam start                                   # on both
+beam pair                                    # on the first: shows a code
+beam pair work-mac 192.168.1.20 1234-5678    # on the second: uses it
 ```
+
+Here, `work-mac` is what you want to call the first device on the second one. To name the second one
+too, run `beam pair laptop` on the first instead.
 
 A code works once, for 5 minutes, while `beam pair` is open.
 
@@ -124,12 +127,25 @@ Otherwise, run a tunnel or a web proxy that leads to beam, and give its URL to t
 URL works wherever an address does:
 
 ```sh
-beam pair https://beam.example.com 1234-5678
-beam peers addresses work-mac 192.168.1.20 https://beam.example.com
+beam pair work-mac https://beam.example.com 1234-5678
 ```
 
-beam tries addresses in order, so here the local network goes first. To have a device tell its peers
-about its URL by itself, run this on it:
+Devices only pair once. If there are more ways to reach one that is already paired, add as many of
+these mirrors as you like. No code is needed: beam contacts the device at each address, and adds
+them only if its key proves that it is the same one.
+
+```sh
+beam peers add-mirror work-mac https://beam.example.com 192.168.1.20:7569
+```
+
+beam tries addresses in order, URLs last, until the device answers. To choose the order yourself,
+give the whole list:
+
+```sh
+beam peers addresses work-mac https://beam.example.com 192.168.1.20
+```
+
+To have a device tell its peers about its URL by itself, run this on it:
 
 ```sh
 beam config set public_urls https://beam.example.com
@@ -256,9 +272,11 @@ restart.
 | `status` | Shows whether beam is running, what is turned on, and its peers |
 | `logs`, `logs --follow` | Shows what beam has been doing. File names and content are never logged |
 | `doctor` | Finds problems and says how to fix them |
-| `pair` | Pairs with another device |
+| `pair`, `pair <name>` | Shows a code to pair with another device, and names that device |
+| `pair <name> <address> <code>` | Pairs with the device that shows the code |
 | `peers` | Lists your paired devices |
 | `peers rename <name> <new-name>` | Changes what a peer is called on this device |
+| `peers add-mirror <name> <address>...` | Adds more addresses where a peer can be [reached](#reach-a-device-over-the-internet), without a code |
 | `peers addresses <name> <address>...` | Sets where to reach a peer, in order. `--auto` goes back to what it announces |
 | `peers remove <name>` | Unpairs a device |
 | `send`, `receive` | [Sends and receives](#send-and-receive) files, folders, text or the clipboard |

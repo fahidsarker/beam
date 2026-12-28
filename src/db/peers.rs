@@ -102,8 +102,12 @@ impl Db {
                 |row| row.get(0),
             )?;
             let typed = new.typed_address.map(|address| (address.to_owned(), true));
-            let announced = new.addresses.iter().map(|address| (address.clone(), false));
-            write_addresses(tx, id, urls_last(typed.into_iter().chain(announced)))?;
+            let mut addresses: Vec<_> = typed.into_iter().collect();
+            // Those typed earlier still lead to it, because the key is the same.
+            let known = read_addresses(tx, id)?.into_iter();
+            addresses.extend(known.filter(|(_, typed)| *typed));
+            addresses.extend(new.addresses.iter().map(|address| (address.clone(), false)));
+            write_addresses(tx, id, urls_last(addresses))?;
             Ok(Saved { name, name_taken })
         })
     }
@@ -144,6 +148,22 @@ impl Db {
                 id,
                 addresses.iter().map(|address| (address.clone(), true)),
             )
+        })
+    }
+
+    /// Adds addresses that the user typed. Whether announcements count stays the same.
+    pub fn add_addresses(&self, name: &str, added: &[String]) -> Result<()> {
+        self.write(|tx| {
+            let peer = named(tx, name)?;
+            let mut addresses = read_addresses(tx, peer.id)?;
+            for (address, typed) in &mut addresses {
+                *typed |= added.contains(address);
+            }
+            addresses.extend(added.iter().map(|address| (address.clone(), true)));
+            if peer.auto_addresses {
+                addresses = urls_last(addresses);
+            }
+            write_addresses(tx, peer.id, addresses)
         })
     }
 
@@ -432,6 +452,33 @@ mod tests {
         assert_eq!(announce(&db, 1, &["new:1"]), [url, "lan:1"]);
         db.follow_announcements("mac").unwrap();
         assert_eq!(addresses(), ["lan:1", url]);
+    }
+
+    #[test]
+    fn added_addresses_stay_with_announcements_and_pairing_again() {
+        let (_temp, db) = db();
+        let url = "https://beam.example.com";
+        save(&db, 1, "mac", None, &["lan:1", "https://other"]);
+        let add = |added: &[&str]| {
+            let added: Vec<_> = added.iter().map(|a| a.to_string()).collect();
+            db.add_addresses("mac", &added).unwrap();
+            db.peer_named("mac").unwrap().addresses
+        };
+        let expected = ["lan:1", "vpn:1", "https://other", url];
+        assert_eq!(add(&[url, "vpn:1"]), expected);
+        // Adding one that is known keeps it from going away, and doesn't repeat it.
+        assert_eq!(add(&["lan:1", url]), expected);
+        let expected = ["lan:1", "vpn:1", "new:1", url];
+        assert_eq!(announce(&db, 1, &["new:1"]), expected);
+        save(&db, 1, "mac", Some("typed:1"), &["new:2"]);
+        assert_eq!(add(&[]), ["typed:1", "lan:1", "vpn:1", "new:2", url]);
+
+        // The order that the user chose stays too.
+        db.set_addresses("mac", &[url.into(), "lan:1".into()])
+            .unwrap();
+        assert_eq!(add(&["vpn:1"]), [url, "lan:1", "vpn:1"]);
+        assert_eq!(announce(&db, 1, &["new:1"]), [url, "lan:1", "vpn:1"]);
+        assert!(db.add_addresses("nobody", &["lan:1".into()]).is_err());
     }
 
     #[test]

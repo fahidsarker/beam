@@ -3,10 +3,10 @@
 use std::io::{IsTerminal, Write, stdin, stdout};
 use std::sync::Arc;
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow};
 
 use crate::client::Client;
-use crate::config::{Home, check_name};
+use crate::config::{Config, Home, check_name};
 use crate::control::{Ask, Code, Connection, status};
 use crate::db::{Db, Saved};
 use crate::net;
@@ -15,7 +15,7 @@ use crate::node::Node;
 /// Shows a code and waits for the other device to use it.
 pub async fn host(home: &Home, name: Option<String>) -> Result<()> {
     let db = Db::open(home)?;
-    check_free(&db, name.as_deref())?;
+    name.as_deref().map_or(Ok(()), check_name)?;
     let mut connection = Connection::open(home)
         .await?
         .context("beam isn't running. Start it with `beam start`, then try again")?;
@@ -23,15 +23,16 @@ pub async fn host(home: &Home, name: Option<String>) -> Result<()> {
     let shown: Code = connection.receive().await?;
     println!("Pairing code: {}", shown.code);
     println!("It works once, for 5 minutes, while this command is open.\n");
-    println!("On the other device, run:");
+    println!("On the other device, run this. You can choose another name for this one:");
+    let own = Config::load(home)?.name;
     match shown.addresses.split_first() {
         Some((first, others)) => {
-            println!("  beam pair {first} {}", shown.code);
+            println!("  beam pair {own} {first} {}", shown.code);
             if !others.is_empty() {
                 println!("\nIf that address doesn't work, try: {}", others.join(", "));
             }
         }
-        None => println!("  beam pair <this device's address> {}", shown.code),
+        None => println!("  beam pair {own} <this device's address> {}", shown.code),
     }
     println!("\nWaiting for the other device...");
     let result: Result<Saved, String> = connection.receive().await?;
@@ -42,7 +43,8 @@ pub async fn host(home: &Home, name: Option<String>) -> Result<()> {
 /// Uses a code shown on the other device.
 pub async fn join(home: &Home, address: &str, code: &str, name: Option<String>) -> Result<()> {
     let node = Arc::new(Node::open(home)?);
-    check_free(&node.db, name.as_deref())?;
+    // Finds a problem before the code is spent.
+    name.as_deref().map_or(Ok(()), check_name)?;
     let address = net::normalize(address, node.config.port)?;
     let saved = Client::new(node.clone())?.pair(&address, code).await?;
     finish(&node.db, saved, name)?;
@@ -52,25 +54,23 @@ pub async fn join(home: &Home, address: &str, code: &str, name: Option<String>) 
     Ok(())
 }
 
-/// Finds a problem with `--name` before the code is spent.
-fn check_free(db: &Db, name: Option<&str>) -> Result<()> {
-    if let Some(name) = name {
-        check_name(name)?;
-        ensure!(
-            db.peers()?.iter().all(|peer| peer.name != name),
-            "you already have a peer named {name}. Choose another name"
-        );
-    }
-    Ok(())
-}
-
 fn finish(db: &Db, saved: Saved, name: Option<String>) -> Result<()> {
     let mut current = saved.name;
+    let mut problem = saved
+        .name_taken
+        .then(|| "You already have a peer with this device's name".to_owned());
     if let Some(name) = name {
-        db.rename_peer(&current, &name)?;
-        current = name;
-    } else if saved.name_taken {
-        println!("You already have a peer with this device's name.");
+        // Only fails if another peer has the name. Pairing the same one again is fine.
+        problem = match db.rename_peer(&current, &name) {
+            Ok(()) => {
+                current = name;
+                None
+            }
+            Err(error) => Some(format!("The other device is paired, but {error:#}")),
+        };
+    }
+    if let Some(problem) = problem {
+        println!("{problem}.");
         if stdin().is_terminal() {
             current = ask_name(db, current)?;
         } else {
@@ -95,6 +95,33 @@ fn ask_name(db: &Db, current: String) -> Result<String> {
         match db.rename_peer(&current, name) {
             Ok(()) => return Ok(name.to_owned()),
             Err(error) => println!("{error:#}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::TestDevice;
+
+    async fn use_code(joiner: &TestDevice, host: &TestDevice, name: &str) -> Result<()> {
+        let (_connection, code) = host.show_code().await;
+        join(&joiner.home, &host.address(), &code, Some(name.into())).await
+    }
+
+    #[tokio::test]
+    async fn pairing_again_can_keep_or_change_the_name() {
+        let a = TestDevice::start("a", &[]).await;
+        let b = TestDevice::start("b", &[]).await;
+        let names = || {
+            let peers = a.node().db.peers().unwrap().into_iter();
+            peers.map(|peer| peer.name).collect::<Vec<_>>()
+        };
+        assert!(use_code(&a, &b, "Not a name").await.is_err());
+        assert!(names().is_empty());
+        for name in ["work", "work", "office"] {
+            use_code(&a, &b, name).await.unwrap();
+            assert_eq!(names(), [name]);
         }
     }
 }

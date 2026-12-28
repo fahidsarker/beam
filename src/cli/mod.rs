@@ -71,14 +71,13 @@ enum Command {
     },
     /// Pair with another device. Run it without arguments on one, then as shown on the other
     Pair {
+        /// What to call the other device here
+        name: Option<String>,
         /// The other device's address, or a URL that leads to it
         #[arg(requires = "code")]
         address: Option<String>,
         /// The code shown on the other device
         code: Option<String>,
-        /// What to call the other device here
-        #[arg(long)]
-        name: Option<String>,
     },
     /// List and change your paired devices
     #[command(args_conflicts_with_subcommands = true)]
@@ -167,14 +166,14 @@ pub fn run() -> Result<()> {
             Command::Doctor { json } => doctor::run(&home, json).await,
             Command::Logs { follow, lines } => background::logs(&home, follow, lines),
             Command::Pair {
+                name,
                 address,
                 code,
-                name,
             } => match address.zip(code) {
                 Some((address, code)) => pair::join(&home, &address, &code, name).await,
                 None => pair::host(&home, name).await,
             },
-            Command::Peers { action, json } => peers::run(&home, action, json),
+            Command::Peers { action, json } => peers::run(&home, action, json).await,
             Command::Send(send) => send::run(&home, send).await,
             Command::Receive(receive) => receive::run(&home, receive).await,
             Command::Clipboard { action } => clipboard::run(&home, action).await,
@@ -266,8 +265,12 @@ mod tests {
     #[test]
     fn arguments_are_defined_correctly() {
         Cli::command().debug_assert();
-        assert!(Cli::try_parse_from(["beam", "pair", "10.0.0.1"]).is_err());
-        assert!(Cli::try_parse_from(["beam", "pair", "10.0.0.1", "1234-5678"]).is_ok());
+        let pair = |arguments: &[&str]| {
+            Cli::try_parse_from([&["beam", "pair"], arguments].concat()).is_ok()
+        };
+        assert!(pair(&[]) && pair(&["mac"]));
+        assert!(!pair(&["mac", "10.0.0.1"]));
+        assert!(pair(&["mac", "10.0.0.1", "1234-5678"]));
         for command in ["start", "restart", "setup"] {
             let port = |port| Cli::try_parse_from(["beam", command, "--port", port]).is_ok();
             assert!(port("1") && port("65535"));

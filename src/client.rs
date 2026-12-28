@@ -430,6 +430,27 @@ impl Client {
         self.node.add_peer(&details, Some(address))
     }
 
+    /// Adds addresses that lead to a paired device too. It proves with its key that it is the one
+    /// that answers there, so no code is needed. If it doesn't at one of them, none is added.
+    pub async fn add_mirrors(&self, peer: &Peer, addresses: &[String]) -> Result<()> {
+        let hello = self.node.hello()?;
+        for address in addresses {
+            let mirror = Peer {
+                addresses: vec![address.clone()],
+                ..peer.clone()
+            };
+            // What it says about itself isn't stored, so that a failure changes nothing.
+            let answer: Result<(Hello, _), _> = self.post(&mirror, HELLO, &hello).await;
+            answer.map_err(|error| {
+                anyhow!(
+                    "nothing was added, because {} has to answer at each address: {error}",
+                    peer.name
+                )
+            })?;
+        }
+        self.node.db.add_addresses(&peer.name, addresses)
+    }
+
     async fn pair_step<T: DeserializeOwned>(
         &self,
         address: &str,
