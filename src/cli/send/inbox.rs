@@ -1,4 +1,4 @@
-//! Sends to a peer that is receiving, with `beam receive` or all the time.
+//! Sends to a peer that is receiving, with `beam receive` or `beam inbox`.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -9,7 +9,7 @@ use bytes::Bytes;
 use super::{Progress, in_thread, pack, show};
 use crate::cli::receive::describe;
 use crate::client::{CallError, Client, Payload};
-use crate::clipboard::{Clipboard, Content, Found, SystemClipboard};
+use crate::clipboard::{Clipboard, Content, Found};
 use crate::config::Size;
 use crate::db::Peer;
 use crate::db::items::Origin;
@@ -18,24 +18,13 @@ use crate::protocol::{Answer, NOT_RECEIVING, Offer, Part, Refusal};
 use crate::store::Keep;
 use crate::util::now_ms;
 
-/// Without files or text, sends what is on the clipboard.
-pub async fn run(
-    node: Arc<Node>,
-    peer: Peer,
-    paths: Vec<PathBuf>,
-    text: Option<String>,
-) -> Result<()> {
-    let content = match text {
-        Some(text) => Content::text(&text),
-        None if paths.is_empty() => on_clipboard(&SystemClipboard::default())?,
-        None => Content::Files(paths),
-    };
+pub async fn run(node: Arc<Node>, peer: Peer, content: Content) -> Result<()> {
     let sent = deliver(node, &peer.name, content, true).await?;
     println!("Sent {} to {}.", describe(&sent), peer.name);
     Ok(())
 }
 
-fn on_clipboard(clipboard: &impl Clipboard) -> Result<Content> {
+pub fn on_clipboard(clipboard: &impl Clipboard) -> Result<Content> {
     if let Some(reason) = clipboard.unavailable() {
         bail!("there is no clipboard to send: {reason}");
     }
@@ -89,7 +78,8 @@ pub async fn deliver(
         Some(peer.id),
         problem.as_deref(),
     );
-    let result = explain(name, &node, answer, accepted).map(|()| offer.parts);
+    let has_files = matches!(kept, Payload::Files { .. });
+    let result = explain(name, &node, answer, accepted, has_files).map(|()| offer.parts);
     if result.is_ok() {
         recorded.context("it was sent, but the history could not be updated")?;
     }
@@ -114,14 +104,23 @@ fn explain(
     node: &Node,
     answer: Result<Answer, CallError>,
     accepted: bool,
+    has_files: bool,
 ) -> Result<()> {
     match answer {
         Ok(Answer::Accept | Answer::AlreadyHave) => Ok(()),
         Ok(Answer::Deny { reason }) if reason == NOT_RECEIVING => Err(anyhow!(
             "{name} isn't receiving. Run this on it, then try again:\n  \
              beam receive <folder>\nOr this, to always accept what you send from here:\n  \
-             beam receive <folder> --auto-approve-from {}",
-            node.config.name
+             beam inbox on <folder> --from {}{}",
+            node.config.name,
+            if has_files {
+                format!(
+                    "\nFiles can also go into a folder that it shares with you. To choose one, \
+                     write --to {name}:"
+                )
+            } else {
+                String::new()
+            }
         )),
         Ok(Answer::Deny { reason }) => bail!("{name} declined it: {reason}"),
         Ok(Answer::TooLarge { limit }) => bail!(

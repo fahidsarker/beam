@@ -43,7 +43,7 @@ const FILES: &[Key] = &[
         "y",
         "Copy. Then go to the other tab and paste, to download or upload",
     ),
-    ("x", "Move. Then paste in another folder of the same mount"),
+    ("x", "Move. Then paste elsewhere in the same shared folder"),
     ("p", "Paste into the open folder. Nothing is replaced"),
     (
         "P",
@@ -156,7 +156,7 @@ impl View {
         }
         let mut path = shorten(&tab.path, line.left.saturating_sub(1 + notes.width()));
         if path.is_empty() {
-            path = "mounts".into();
+            path = "shared folders".into();
         }
         line.push(&format!(" {path}"), Style::Bold);
         line.push(&notes, Style::Marked);
@@ -365,14 +365,14 @@ impl View {
         let mut keys = "   q: cancel   ~: help";
         match &tab.open {
             _ if tab.path.as_os_str().is_empty() => {
-                line.push("Open a mount to send into it", Style::Bold);
+                line.push("Open a shared folder to send into it", Style::Bold);
             }
             None if tab.problem.is_some() => {
                 line.push("Can't send here now   F5: try again", Style::Bold);
             }
             None => line.push("Loading…", Style::Bold),
             Some(open) if open.read_only => {
-                let text = "Nothing can be sent here, because this mount is read-only";
+                let text = "Nothing can be sent here, because this folder is read-only";
                 line.push(text, Style::Bold);
             }
             Some(_) => {

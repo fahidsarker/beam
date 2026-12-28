@@ -13,6 +13,7 @@ use crate::control;
 #[derive(Subcommand)]
 pub enum Action {
     /// List all settings
+    #[command(hide = true)]
     List,
     /// Show one setting
     Get { setting: String },

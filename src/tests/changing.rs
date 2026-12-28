@@ -204,7 +204,10 @@ async fn read_only_mounts_and_mounts_themselves_cannot_be_changed() {
         assert!(reason.contains("on the device that shares it"), "{reason}");
     }
     let reason = refusal(&setup, moving("files/a.txt", "other/b.txt")).await;
-    assert!(reason.contains("from one mount to another"), "{reason}");
+    assert!(
+        reason.contains("from one shared folder to another"),
+        "{reason}"
+    );
     assert_eq!((describe(shared), describe(&other)), before);
 
     a.node().db.stop_serving(&["b".into()]).unwrap();

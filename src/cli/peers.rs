@@ -1,5 +1,5 @@
 //! `peers`. Works directly on the database, which the background program reads for every item, and on
-//! the settings, which have the mounts of each peer.
+//! the settings, which have the shared folders of each peer.
 
 use std::sync::Arc;
 
@@ -8,7 +8,7 @@ use clap::Subcommand;
 use serde_json::json;
 
 use super::config::{other_file, refuse_other_file};
-use super::{ago, mount, print_json};
+use super::{ago, print_json, share};
 use crate::client::Client;
 use crate::config::{Config, Home, Mount, Size};
 use crate::db::{Db, Peer};
@@ -18,18 +18,12 @@ use crate::node::Node;
 #[derive(Subcommand)]
 pub enum Action {
     /// List your paired devices
+    #[command(hide = true)]
     List,
     /// Change what a peer is called on this device
     Rename { name: String, new_name: String },
     /// Unpair a device
     Remove { name: String },
-    /// Add more addresses that lead to a peer. It has to answer there, but no code is needed
-    AddMirror {
-        name: String,
-        /// Like https://beam.example.com or 192.168.1.20:7568
-        #[arg(required = true)]
-        addresses: Vec<String>,
-    },
     /// Set the addresses to try for a peer, in order
     Addresses {
         name: String,
@@ -39,6 +33,9 @@ pub enum Action {
         /// Use the addresses the peer announces
         #[arg(long)]
         auto: bool,
+        /// Add these to the addresses it has. It has to answer at each one, but no code is needed
+        #[arg(long, conflicts_with = "auto")]
+        add: bool,
     },
 }
 
@@ -63,7 +60,18 @@ pub async fn run(home: &Home, action: Option<Action>, json: bool, chosen: bool) 
             println!("device there too.");
             forget_mounts(home, &name, chosen).await?;
         }
-        Action::AddMirror { name, addresses } => {
+        Action::Addresses {
+            name, auto: true, ..
+        } => {
+            db.follow_announcements(&name)?;
+            println!("{name} will be reached at the addresses it announces.");
+        }
+        Action::Addresses {
+            name,
+            addresses,
+            add: true,
+            ..
+        } => {
             let node = Arc::new(Node::open(home)?);
             let peer = node.db.peer_named(&name)?;
             let addresses = normalize_all(&addresses, node.config.port)?;
@@ -72,12 +80,6 @@ pub async fn run(home: &Home, action: Option<Action>, json: bool, chosen: bool) 
                 "{name} can now also be reached at: {}",
                 addresses.join(", ")
             );
-        }
-        Action::Addresses {
-            name, auto: true, ..
-        } => {
-            db.follow_announcements(&name)?;
-            println!("{name} will be reached at the addresses it announces.");
         }
         Action::Addresses {
             name, addresses, ..
@@ -91,7 +93,7 @@ pub async fn run(home: &Home, action: Option<Action>, json: bool, chosen: bool) 
     Ok(())
 }
 
-/// Renames a peer, and its mounts with it.
+/// Renames a peer, and its shared folders with it.
 pub async fn rename(home: &Home, db: &Db, name: &str, new_name: &str) -> Result<()> {
     if db.peer_named(new_name).is_err() {
         // Before the peer has the name, and could use them.
@@ -99,8 +101,9 @@ pub async fn rename(home: &Home, db: &Db, name: &str, new_name: &str) -> Result<
     }
     db.rename_peer(name, new_name)?;
     if let Err(error) = Config::rename_mounts(home, name, new_name) {
-        db.rename_peer(new_name, name)
-            .with_context(|| format!("{name} is called {new_name} now, but its mounts are not"))?;
+        db.rename_peer(new_name, name).with_context(|| {
+            format!("{name} is called {new_name} now, but its shared folders are not")
+        })?;
         return Err(error);
     }
     // The name is changed either way.
@@ -108,7 +111,7 @@ pub async fn rename(home: &Home, db: &Db, name: &str, new_name: &str) -> Result<
         .mounts
         .iter()
         .any(|mount| mount.peer == new_name)
-        && let Err(error) = mount::apply(home).await
+        && let Err(error) = share::apply(home).await
     {
         println!("Warning: {error:#}");
     }
@@ -121,19 +124,19 @@ async fn forget_mounts(home: &Home, name: &str, chosen: bool) -> Result<()> {
     let is_theirs = |mount: &Mount| mount.peer == name;
     let used = other_file(home)
         .await
-        .with_context(|| format!("{name} is unpaired, but it may still have mounts"))?;
+        .with_context(|| format!("{name} is unpaired, but it may still have shared folders"))?;
     // The running beam may use another file. Neither is changed then, unless it was named.
     let mut unchanged = Vec::new();
     let mut problems = Vec::new();
     let may_be_left = |home: &Home, error| {
         let file = home.config().display();
-        format!("There may still be mounts for it in {file}: {error:#}")
+        format!("There may still be shared folders for it in {file}: {error:#}")
     };
     if used.is_none() || chosen {
         let forgotten = async {
             if Config::load(home)?.mounts.iter().any(is_theirs) {
                 Config::remove_mounts(home, is_theirs)?;
-                mount::apply(home).await?;
+                share::apply(home).await?;
             }
             anyhow::Ok(())
         };
@@ -157,8 +160,8 @@ async fn forget_mounts(home: &Home, name: &str, chosen: bool) -> Result<()> {
         if !left.is_empty() {
             let file = home.config().display();
             problems.push(format!(
-                "There are still mounts for it in {file}. Remove them with: beam --config {file} \
-                 unmount {} --from {name}",
+                "There are still shared folders for it in {file}. Remove them with: \
+                 beam --config {file} share remove {} --from {name}",
                 left.join(" ")
             ));
         }

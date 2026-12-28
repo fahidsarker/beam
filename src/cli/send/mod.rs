@@ -18,70 +18,71 @@ use clap::Args;
 use tokio::sync::oneshot;
 
 use super::count;
+use super::fetch::plain;
 use super::receive::interrupted;
+use crate::clipboard::{Content, SystemClipboard};
 use crate::config::Home;
 use crate::content::archive::Archive;
+use crate::db::Peer;
 use crate::node::Node;
 
 #[derive(Args)]
 pub struct Send {
-    /// The files and folders to send. Without any, sends what is on the clipboard to `beam receive`
-    /// on the peer, which needs --to
+    /// The files and folders to send
     #[arg(value_name = "PATH")]
     paths: Vec<PathBuf>,
-    /// The peer, and the folder in one of its mounts to save them in, like laptop:videos/2026. The
-    /// folder is created if it is missing. With only laptop, you choose it in the terminal. Without
-    /// this option, you choose the peer too, unless there is only one
+    /// The peer, like laptop. It decides where they are saved. Or one of its shared folders, like
+    /// laptop:videos/2026, which is created if it is missing. With laptop: you choose the folder in
+    /// the terminal. Without this option, you choose the peer, unless there is only one
     #[arg(long, value_name = "PEER[:FOLDER]")]
     to: Option<String>,
-    /// Send to `beam receive` instead of into a folder. The peer has to run that, or always accept
-    /// items from this device. Text and the clipboard go there without this option too
-    #[arg(long, conflicts_with = "force")]
-    inbox: bool,
-    /// Send this text instead of files, to `beam receive` on the peer
-    #[arg(long, conflicts_with_all = ["paths", "force"])]
+    /// Send this text instead of files
+    #[arg(long, conflicts_with_all = ["paths", "clipboard", "force"])]
     text: Option<String>,
-    /// Replace files that are already in the folder, and merge folders. Without it, nothing is
-    /// replaced
+    /// Send what is on the clipboard instead of files
+    #[arg(long, conflicts_with_all = ["paths", "force"])]
+    clipboard: bool,
+    /// Replace files that are already in the shared folder, and merge folders. Without it, nothing
+    /// is replaced
     #[arg(long)]
     force: bool,
 }
 
-impl Send {
-    /// Whether it goes to `beam receive`, and not into a folder.
-    fn to_inbox(&self) -> bool {
-        self.inbox || self.paths.is_empty()
+/// Where something goes on the peer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Place {
+    /// The peer decides that, with `beam receive` or `beam inbox`.
+    Device,
+    /// A folder in its shared ones.
+    Folder(String),
+    /// The user chooses one of those.
+    Choose,
+}
+
+impl Place {
+    /// Reads `laptop`, `laptop:` or `laptop:videos/2026`. Returns the name of the peer too.
+    fn parse(to: &str) -> Result<(&str, Self)> {
+        let Some((name, folder)) = to.split_once(':') else {
+            return Ok((to, Self::Device));
+        };
+        let folder = plain(folder)?;
+        let place = if folder.is_empty() {
+            Self::Choose
+        } else {
+            Self::Folder(folder)
+        };
+        Ok((name, place))
     }
 }
 
 pub async fn run(home: &Home, send: Send) -> Result<()> {
-    let to_inbox = send.to_inbox();
-    let to = send.to.clone();
-    if to_inbox && let Some((name, _)) = to.as_deref().and_then(|to| to.split_once(':')) {
-        let (what, instead) = match (&send.text, send.paths.is_empty()) {
-            (Some(_), _) => ("text goes", "send a file instead"),
-            (None, true) => ("the clipboard goes", "name the files to send"),
-            (None, false) => ("with --inbox, files go", "leave out --inbox"),
-        };
-        bail!(
-            "{what} to `beam receive` on the peer, and not into a folder. Write only --to {name}, \
-             or {instead}"
-        );
-    }
-    ensure!(
-        !(to_inbox && send.force),
-        "--force only works for files that are sent into a folder. Name the files, or leave it out"
-    );
-    // Not even with a single peer: a command that is only half typed must not send anything.
-    ensure!(
-        to.is_some() || send.text.is_some() || !send.paths.is_empty(),
-        "there is nothing to send. Name the files, or add --to <peer> to send what is on the \
-         clipboard"
-    );
+    let to = send.to.as_deref().map(Place::parse).transpose()?;
+    check(&send, to.as_ref())?;
     let node = Arc::new(Node::open(home)?);
-    if let Some(to) = &to {
-        let (name, folder) = to.split_once(':').unwrap_or((to, ""));
-        return send_to(node, name, folder, send).await;
+    if let Some((name, place)) = to {
+        let peer = node.db.peer_named(name)?;
+        let content = content(&send)?;
+        return send_to(node, peer, place, content, send.force).await;
     }
     check_files(&node, &send.paths)?;
     let mut peers = node.db.peers()?;
@@ -89,29 +90,43 @@ pub async fn run(home: &Home, send: Send) -> Result<()> {
         !peers.is_empty(),
         "you have no peers yet. Pair a device with: beam pair"
     );
+    // Before the list is shown, because there may be nothing on the clipboard.
+    let content = content(&send)?;
     if peers.len() == 1 {
-        return send_to(node, &peers.remove(0).name, "", send).await;
+        let place = if send.force {
+            Place::Choose
+        } else {
+            Place::Device
+        };
+        return send_to(node, peers.remove(0), place, content, send.force).await;
     }
     if !stdin().is_terminal() || !stdout().is_terminal() {
         let names: Vec<_> = peers.iter().map(|peer| &*peer.name).collect();
         bail!(
-            "choosing a peer needs a terminal. Name it, like --to {}\nYour peers: {}",
+            "choosing a peer needs a terminal. Name it, like --to {}{}\nYour peers: {}",
             names[0],
+            if send.force { ":" } else { "" },
             names.join(", ")
         );
     }
-    let what = match send.text {
-        Some(_) => "the text".into(),
-        None => title(&send.paths),
+    let what = match (&send.text, send.clipboard) {
+        (Some(_), _) => "the text".into(),
+        (None, true) => "the clipboard".into(),
+        (None, false) => title(&send.paths),
+    };
+    let places = match (send.paths.is_empty(), send.force) {
+        (true, _) => peer::Places::Device,
+        (false, false) => peer::Places::Both,
+        (false, true) => peer::Places::Folders,
     };
     // Once the list was shown, Ctrl+C doesn't end the program by itself any more.
     let mut stop = pin!(interrupted());
-    let picked = peer::pick(peers, what, &mut stop).await?;
-    let name = picked.context("no peer was chosen, so nothing was sent")?;
+    let picked = peer::pick(peers, what, places, &mut stop).await?;
+    let (peer, place) = picked.context("no peer was chosen, so nothing was sent")?;
     tokio::select! {
         // It can say better what became of the files, if it notices Ctrl+C too.
         biased;
-        result = send_to(node, &name, "", send) => result,
+        result = send_to(node, peer, place, content, send.force) => result,
         result = &mut stop => {
             result?;
             bail!("stopped. Nothing was saved, unless all of it had arrived already");
@@ -119,14 +134,61 @@ pub async fn run(home: &Home, send: Send) -> Result<()> {
     }
 }
 
-/// Sends to the peer with this name. With an empty `folder`, the user chooses it.
-async fn send_to(node: Arc<Node>, name: &str, folder: &str, send: Send) -> Result<()> {
-    let peer = node.db.peer_named(name)?;
-    if send.to_inbox() {
-        inbox::run(node, peer, send.paths, send.text).await
-    } else {
-        folder::run(node, peer, folder, send.paths, send.force).await
+/// Finds what doesn't go together, before anything is read or asked.
+fn check(send: &Send, to: Option<&(&str, Place)>) -> Result<()> {
+    let has_files = !send.paths.is_empty();
+    // Not even with a single peer: a command that is only half typed must not send anything.
+    if !has_files && !send.clipboard && send.text.is_none() {
+        let to = to.map_or_else(String::new, |(name, _)| format!(" --to {name}"));
+        bail!(
+            "there is nothing to send. Name the files, or send what is on the clipboard with: beam \
+             send --clipboard{to}"
+        );
     }
+    let Some((name, place)) = to else {
+        return Ok(());
+    };
+    ensure!(
+        has_files || *place == Place::Device,
+        "{} to the device, and not into a folder. Write only --to {name}, or name files to send",
+        if send.clipboard {
+            "the clipboard goes"
+        } else {
+            "text goes"
+        }
+    );
+    ensure!(
+        !send.force || *place != Place::Device,
+        "--force only works in shared folders. To choose one, write --to {name}:"
+    );
+    Ok(())
+}
+
+/// What to send. Files are only read later.
+fn content(send: &Send) -> Result<Content> {
+    match &send.text {
+        Some(text) => Ok(Content::text(text)),
+        None if send.clipboard => inbox::on_clipboard(&SystemClipboard::default()),
+        None => Ok(Content::Files(send.paths.clone())),
+    }
+}
+
+async fn send_to(
+    node: Arc<Node>,
+    peer: Peer,
+    place: Place,
+    content: Content,
+    force: bool,
+) -> Result<()> {
+    let folder = match place {
+        Place::Device => return inbox::run(node, peer, content).await,
+        Place::Folder(folder) => Some(folder),
+        Place::Choose => None,
+    };
+    let Content::Files(paths) = content else {
+        bail!("only files can be sent into a folder");
+    };
+    folder::run(node, peer, folder, paths, force).await
 }
 
 /// Fails if one of the files is missing. It may be the name of a peer.

@@ -187,12 +187,14 @@ fn two_beams_on_one_computer_send_to_each_other() {
     // Again, with a name that this peer already has.
     pair(&a, &b);
     let mirror = format!("http://127.0.0.1:{}", b.port);
-    let answer = a.succeeds(&["peers", "add-mirror", "b", &mirror]);
+    let answer = a.succeeds(&["peers", "addresses", "b", "--add", &mirror]);
     assert!(answer.contains(&mirror), "{answer}");
     assert!(a.succeeds(&["peers"]).contains(&mirror));
     let own = format!("127.0.0.1:{}", a.port);
-    let error = a.fails(&["peers", "add-mirror", "b", &own]);
+    let error = a.fails(&["peers", "addresses", "b", "--add", &own]);
     assert!(error.contains("nothing was added"), "{error}");
+    let known = a.succeeds(&["peers"]);
+    assert!(known.contains(&mirror) && !known.contains(&own), "{known}");
 
     // The command ends, and then files arrive without it.
     let inbox = temp.path().join("inbox");
@@ -201,14 +203,14 @@ fn two_beams_on_one_computer_send_to_each_other() {
     fs::write(&file, vec![7; 300_000]).unwrap();
     let file = file.to_str().unwrap();
     assert!(
-        a.fails(&["send", file, "--to", "b", "--inbox"])
-            .contains("--auto-approve-from a")
+        a.fails(&["send", file, "--to", "b"])
+            .contains("beam inbox on <folder> --from a\n")
     );
-    let answer = b.succeeds(&["receive", inbox_text, "--auto-approve-from=a"]);
+    let answer = b.succeeds(&["inbox", "on", inbox_text, "--from", "a"]);
     assert!(answer.contains("Always receiving from a"), "{answer}");
     assert!(answer.contains("It can."), "{answer}");
     assert!(
-        a.succeeds(&["send", file, "--to", "b", "--inbox"])
+        a.succeeds(&["send", file, "--to", "b"])
             .contains("Sent quarterly-report.pdf")
     );
     let received = inbox.join("quarterly-report.pdf");
@@ -238,11 +240,20 @@ fn two_beams_on_one_computer_send_to_each_other() {
     assert_eq!(status["approvals"][0]["peer"], "a");
     assert_eq!(status["clipboard"]["on"], false);
 
-    let answer = b.succeeds(&["receive", "--stop-from", "a"]);
+    let answer = b.succeeds(&["inbox", "off", "a"]);
     assert!(answer.contains("only accepted while"), "{answer}");
     assert!(
-        a.fails(&["send", file, "--to", "b", "--inbox"])
+        a.fails(&["send", file, "--to", "b"])
             .contains("isn't receiving")
+    );
+    // Only files can go into a folder instead.
+    assert!(
+        a.fails(&["send", file, "--to", "b"])
+            .contains("write --to b:\n")
+    );
+    assert!(
+        !a.fails(&["send", "--text", "x", "--to", "b"])
+            .contains("b:")
     );
 
     // Neither names nor content end up in a log.
@@ -258,14 +269,14 @@ fn two_beams_on_one_computer_send_to_each_other() {
 }
 
 #[test]
-fn a_served_peer_fetches_files_from_a_mount() {
+fn a_peer_lists_and_fetches_what_is_shared_with_it() {
     let temp = tempfile::tempdir().unwrap();
     let mut a = Beam::new(temp.path(), "a", None);
     let mut b = Beam::new(temp.path(), "b", None);
     a.run();
     b.run();
     pair(&a, &b);
-    // Only the device with the mount needs its background program.
+    // Only the device with the folder needs its background program.
     b.stop();
     let pictures = temp.path().join("pictures");
     fs::create_dir_all(pictures.join("2026")).unwrap();
@@ -274,27 +285,30 @@ fn a_served_peer_fetches_files_from_a_mount() {
     let output = temp.path().join("output");
     let output = output.to_str().unwrap();
 
-    assert!(a.fails(&["serve", "on"]).contains("Your peers: b"));
-    let error = b.fails(&["fetch", "a:"]);
-    assert!(error.contains("beam serve on b"), "{error}");
-    let answer = a.succeeds(&["serve", "on", "b"]);
-    assert!(answer.contains("Serving: to b"), "{answer}");
-    assert!(answer.contains("no mounts for b yet"), "{answer}");
-    let listed = b.succeeds(&["fetch", "a:"]);
-    let hint = "beam mount <name>:<folder> --to b";
-    assert!(answer.contains(hint) && listed.contains(hint), "{listed}");
-    // It works without a restart.
+    let hint = "beam share <name>:<folder> --to b";
+    let error = b.fails(&["ls", "a"]);
+    assert!(
+        error.contains("beam share resume b\n") && error.contains(hint),
+        "{error}"
+    );
+    // One command is enough, without a restart.
     let mount = format!("images:{}:ro", pictures.display());
-    let answer = a.succeeds(&["mount", &mount, "--to", "b"]);
+    let answer = a.succeeds(&["share", &mount, "--to", "b"]);
+    assert!(answer.contains("b can use images now.\n"), "{answer}");
     assert!(answer.contains("It can use images."), "{answer}");
-    let listed = b.succeeds(&["fetch", "a:"]);
+    let listed = b.succeeds(&["ls", "a"]);
     assert!(listed.contains("images/ (read-only)"), "{listed}");
-    assert_eq!(b.succeeds(&["fetch", "a:."]), listed);
-    let listed = b.succeeds(&["fetch", "a:images/"]);
+    for same in ["a:", "a:/", "a:."] {
+        assert_eq!(b.succeeds(&["ls", same]), listed);
+    }
+    let listed = b.succeeds(&["ls", "a:images"]);
     assert!(
         listed.contains("300.0KB") && listed.contains("2026/"),
         "{listed}"
     );
+    assert_eq!(b.succeeds(&["ls", "a:images/"]), listed);
+    let error = b.fails(&["ls", "a:images/secret-photo.jpg"]);
+    assert!(error.contains("isn't a folder"), "{error}");
 
     let answer = b.succeeds(&["fetch", "a:images/secret-photo.jpg", output]);
     assert!(
@@ -308,8 +322,13 @@ fn a_served_peer_fetches_files_from_a_mount() {
     fs::write(&fetched, "old").unwrap();
     b.succeeds(&again);
     assert_eq!(fs::read(&fetched).unwrap(), vec![7; 300_000]);
+    // It never lists.
     let error = b.fails(&["fetch", "a:images/2026/", output]);
-    assert!(error.contains("leave out the /"), "{error}");
+    assert!(error.contains("beam fetch a:images/2026\n"), "{error}");
+    assert!(error.contains("beam ls a:images/2026\n"), "{error}");
+    for from in ["a", "a:"] {
+        assert!(b.fails(&["fetch", from]).contains("beam ls a\n"));
+    }
     // Into the current folder, if none is named.
     let here = temp.path().join("here");
     fs::create_dir(&here).unwrap();
@@ -323,7 +342,7 @@ fn a_served_peer_fetches_files_from_a_mount() {
         b.fails(&["fetch", "a:images/gone"])
             .contains("no such file")
     );
-    assert!(b.fails(&["fetch", "a:music/x"]).contains("beam fetch a:"));
+    assert!(b.fails(&["fetch", "a:music/x"]).contains("beam ls a\n"));
 
     let log = a.log();
     assert!(log.contains("b is downloading something"), "{log}");
@@ -334,21 +353,48 @@ fn a_served_peer_fetches_files_from_a_mount() {
     // Its disk is unplugged.
     let elsewhere = temp.path().join("elsewhere");
     fs::rename(&pictures, &elsewhere).unwrap();
-    assert!(b.succeeds(&["fetch", "a:"]).contains("unavailable"));
+    assert!(b.succeeds(&["ls", "a"]).contains("unavailable"));
     assert!(!pictures.exists());
     fs::rename(&elsewhere, &pictures).unwrap();
 
     // It is still there after a restart, and ends at once.
     a.stop();
     a.run();
-    b.succeeds(&["fetch", "a:images/"]);
-    let answer = a.succeeds(&["serve", "off"]);
-    assert!(answer.contains("b can't use your mounts"), "{answer}");
-    assert!(b.fails(&["fetch", "a:images/"]).contains("beam serve on b"));
+    b.succeeds(&["ls", "a:images"]);
+    let answer = a.succeeds(&["share", "pause"]);
+    assert!(
+        answer.contains("b can't use your shared folders"),
+        "{answer}"
+    );
+    let is_refused = || {
+        let error = b.fails(&["ls", "a:images"]);
+        assert!(error.contains("beam share resume b\n"), "{error}");
+    };
+    is_refused();
+    // Another folder doesn't end the pause.
+    let more = format!("more:{}", pictures.display());
+    let answer = a.succeeds(&["share", &more, "--to", "b"]);
+    assert!(answer.contains("beam share resume b\n"), "{answer}");
+    assert!(!answer.contains("can use more now"), "{answer}");
+    is_refused();
+    a.succeeds(&["share", "resume", "b"]);
+    b.succeeds(&["ls", "a:images"]);
+    // With access, it says what can be done with a folder.
+    let answer = a.succeeds(&["share", &more, "--to", "b"]);
+    let warning = "b can use more now. That includes changing and deleting files in more";
+    assert!(answer.contains(warning), "{answer}");
+    a.succeeds(&["share", "remove", "images", "--from", "b"]);
+    let listed = b.succeeds(&["ls", "a"]);
+    assert!(
+        listed.contains("more/") && !listed.contains("images"),
+        "{listed}"
+    );
+    a.succeeds(&["share", "remove", "more", "--from", "b"]);
+    assert!(b.succeeds(&["ls", "a"]).contains(hint));
 }
 
 #[test]
-fn mounts_belong_to_one_peer_and_follow_its_name() {
+fn shared_folders_belong_to_one_peer_and_follow_its_name() {
     let temp = tempfile::tempdir().unwrap();
     let real = fs::canonicalize(temp.path()).unwrap();
     let [mut a, mut b, mut c] = ["a", "b", "c"].map(|name| Beam::new(&real, name, None));
@@ -364,18 +410,17 @@ fn mounts_belong_to_one_peer_and_follow_its_name() {
         folder.display().to_string()
     });
     let [images, others] = [&first, &second].map(|folder| format!("images:{folder}"));
-    let answer = a.succeeds(&["mount", &images, "--to", "laptop"]);
-    assert!(answer.contains("beam serve on laptop\n"), "{answer}");
-    a.succeeds(&["serve", "on", "laptop", "phone"]);
-    let answer = a.succeeds(&["mount", &others, "--to", "phone"]);
-    assert!(answer.contains("Serving: to laptop, phone"), "{answer}");
-    assert!(b.succeeds(&["fetch", "a:images/"]).contains("first.txt"));
-    assert!(c.succeeds(&["fetch", "a:images/"]).contains("second.txt"));
+    a.succeeds(&["share", &images, "--to", "laptop"]);
+    a.succeeds(&["share", &others, "--to", "phone"]);
+    let list = a.succeeds(&["share"]);
+    assert!(list.contains("Access: laptop, phone\n"), "{list}");
+    assert!(b.succeeds(&["ls", "a:images"]).contains("first.txt"));
+    assert!(c.succeeds(&["ls", "a:images"]).contains("second.txt"));
 
     // For everyone who is paired now. It is tried only once.
-    a.succeeds(&["mount", &format!("music:{first}"), "--to", "phone"]);
-    let answer = a.succeeds(&["mount", &format!("music:{music}:ro"), "--to", "--all-peers"]);
-    let shown = format!("Mounted music: {music} (read-only), for laptop, phone\n");
+    a.succeeds(&["share", &format!("music:{first}"), "--to", "phone"]);
+    let answer = a.succeeds(&["share", &format!("music:{music}:ro"), "--to", "--all-peers"]);
+    let shown = format!("Shared music: {music} (read-only), for laptop, phone\n");
     assert!(answer.contains(&shown), "{answer}");
     let before = format!("Before, it was music: {first}, for phone\n");
     assert!(answer.contains(&before), "{answer}");
@@ -383,68 +428,77 @@ fn mounts_belong_to_one_peer_and_follow_its_name() {
     let mut d = Beam::new(&real, "d", None);
     d.run();
     pair_as(&a, &d, "tablet");
-    let answer = a.succeeds(&["serve", "on", "tablet"]);
-    assert!(answer.contains("no mounts for tablet yet"), "{answer}");
-    assert!(d.succeeds(&["fetch", "a:"]).contains("has no mounts for"));
-    let error = d.fails(&["fetch", "a:music/"]);
-    assert!(error.contains("no such mount"), "{error}");
+    let answer = a.succeeds(&["share", "resume", "tablet"]);
+    assert!(
+        answer.contains("Nothing is shared with tablet yet"),
+        "{answer}"
+    );
+    assert!(d.succeeds(&["ls", "a"]).contains("shares no folders with"));
+    let error = d.fails(&["ls", "a:music"]);
+    assert!(error.contains("no such shared folder"), "{error}");
 
     // One line in `doctor`, too.
     let output = a.command(&["doctor"]).output().unwrap();
     let found = String::from_utf8(output.stdout).unwrap();
-    let line = format!("Mount music: {music} (read-only), for laptop, phone: works");
+    let line = format!("Shared folder music: {music} (read-only), for laptop, phone: works");
     assert!(found.contains(&line), "{found}");
 
-    // A name can only be taken over without mounts of a device that is gone.
+    // A name can only be taken over without folders for a device that is gone.
     let settings = a.home.join("config.toml");
     let text = fs::read_to_string(&settings).unwrap();
     let left = text.replace("mounts = [", &format!("mounts = [\"gone/x:{first}\", "));
     fs::write(&settings, &left).unwrap();
     let error = a.fails(&["peers", "rename", "laptop", "gone"]);
-    assert!(error.contains("beam unmount x --from gone"), "{error}");
+    assert!(error.contains("beam share remove x --from gone"), "{error}");
     assert!(a.succeeds(&["peers"]).contains("laptop"));
     assert_eq!(fs::read_to_string(&settings).unwrap(), left);
     let output = a.command(&["doctor"]).output().unwrap();
     let found = String::from_utf8(output.stdout).unwrap();
-    assert!(found.contains("PROBLEM  Mounts for gone"), "{found}");
+    assert!(found.contains("PROBLEM  Shared with gone"), "{found}");
     // Neither can a new device, with or without choosing the name.
     let mut gone = Beam::new(&real, "gone", None);
     gone.run();
     let answer = pair_as(&a, &gone, "gone");
-    assert!(answer.contains("beam unmount x --from gone"), "{answer}");
+    assert!(
+        answer.contains("beam share remove x --from gone"),
+        "{answer}"
+    );
     assert!(answer.contains("Paired with gone-2"), "{answer}");
-    a.succeeds(&["unmount", "x", "--from", "gone"]);
+    a.succeeds(&["share", "remove", "x", "--from", "gone"]);
     a.succeeds(&["peers", "rename", "gone-2", "gone"]);
 
-    // The mounts follow a new name at once, also when pairing again.
+    // The folders follow a new name at once, also when pairing again.
     a.succeeds(&["peers", "rename", "laptop", "work"]);
-    assert!(b.succeeds(&["fetch", "a:images/"]).contains("first.txt"));
+    assert!(b.succeeds(&["ls", "a:images"]).contains("first.txt"));
     pair_as(&a, &b, "office");
-    assert!(b.succeeds(&["fetch", "a:images/"]).contains("first.txt"));
-    let list = a.succeeds(&["mount"]);
+    assert!(b.succeeds(&["ls", "a:images"]).contains("first.txt"));
+    let list = a.succeeds(&["share"]);
     assert!(
         list.contains(&format!("images: {first}, for office\n")),
         "{list}"
     );
     assert!(!list.contains("laptop") && !list.contains("work"), "{list}");
 
-    let answer = a.succeeds(&["unmount", "images", "--from", "office"]);
+    let answer = a.succeeds(&["share", "remove", "images", "--from", "office"]);
     assert!(
         answer.contains("office can't use images any more"),
         "{answer}"
     );
-    assert!(b.fails(&["fetch", "a:images/"]).contains("no such mount"));
-    assert!(c.succeeds(&["fetch", "a:images/"]).contains("second.txt"));
+    assert!(
+        b.fails(&["ls", "a:images"])
+            .contains("no such shared folder")
+    );
+    assert!(c.succeeds(&["ls", "a:images"]).contains("second.txt"));
 
     // Another device with the name gets nothing.
     a.succeeds(&["peers", "remove", "phone"]);
-    let list = a.succeeds(&["mount"]);
+    let list = a.succeeds(&["share"]);
     assert!(
         !list.contains("phone") && !list.contains("images"),
         "{list}"
     );
     a.succeeds(&["peers", "rename", "tablet", "phone"]);
-    assert!(d.succeeds(&["fetch", "a:"]).contains("has no mounts for"));
+    assert!(d.succeeds(&["ls", "a"]).contains("shares no folders with"));
 }
 
 #[test]
@@ -460,7 +514,7 @@ fn renaming_and_removing_a_peer_mind_which_settings_are_in_use() {
     let shared = real.join("shared");
     fs::create_dir(&shared).unwrap();
     let mount = format!("files:{}", shared.display());
-    a.succeeds(&["mount", &mount, "--to", "laptop"]);
+    a.succeeds(&["share", &mount, "--to", "laptop"]);
 
     let error = a.plain(&["peers", "rename", "laptop", "work"]);
     let error = String::from_utf8(error.stderr).unwrap();
@@ -477,12 +531,12 @@ fn renaming_and_removing_a_peer_mind_which_settings_are_in_use() {
     let error = String::from_utf8(removed.stderr).unwrap();
     for (file, name) in [(&config, "files"), (&usual, "old")] {
         let file = file.display();
-        let hint = format!("beam --config {file} unmount {name} --from laptop");
+        let hint = format!("beam --config {file} share remove {name} --from laptop");
         assert!(error.contains(&hint), "{error}");
     }
     assert!(a.succeeds(&["peers"]).contains("no peers yet"));
-    a.succeeds(&["unmount", "files", "--from", "laptop"]);
-    assert!(a.succeeds(&["mount"]).contains("Nothing is shared yet"));
+    a.succeeds(&["share", "remove", "files", "--from", "laptop"]);
+    assert!(a.succeeds(&["share"]).contains("Nothing is shared yet"));
 }
 
 #[test]
@@ -498,12 +552,11 @@ fn stopping_a_download_leaves_nothing_behind() {
     let large = fs::File::create(shared.join("large")).unwrap();
     large.set_len(50_000_000_000).unwrap();
     a.succeeds(&[
-        "mount",
+        "share",
         &format!("files:{}:ro", shared.display()),
         "--to",
         "b",
     ]);
-    a.succeeds(&["serve", "on", "b"]);
     let output = temp.path().join("output");
     let mut fetching = b.command(&["fetch", "a:files/large", output.to_str().unwrap()]);
     let fetching = fetching.stderr(Stdio::piped()).spawn().unwrap();
@@ -535,7 +588,7 @@ fn until_it_arrives(folder: &Path) {
 }
 
 #[test]
-fn a_served_peer_uploads_files_into_a_mount() {
+fn a_peer_uploads_files_into_a_shared_folder() {
     let temp = tempfile::tempdir().unwrap();
     let real = fs::canonicalize(temp.path()).unwrap();
     let mut a = Beam::new(&real, "a", None);
@@ -543,7 +596,7 @@ fn a_served_peer_uploads_files_into_a_mount() {
     a.run();
     b.run();
     pair(&a, &b);
-    // Only the device with the mount needs its background program, and no `beam receive`.
+    // Only the device with the folders needs its background program, and no `beam receive`.
     b.stop();
     let [images, videos, docs, own] = ["images", "videos", "docs", "own"].map(|n| real.join(n));
     for folder in [&images, &videos, &docs, &own] {
@@ -555,13 +608,12 @@ fn a_served_peer_uploads_files_into_a_mount() {
         fs::write(own.join(name), format!("new {name}")).unwrap();
         own.join(name).to_str().unwrap().to_owned()
     });
-    a.succeeds(&["serve", "on", "b"]);
     let mounts = [
         format!("images:{}:ro", images.display()),
         format!("videos:{}", videos.display()),
         format!("docs:{}", docs.display()),
     ];
-    a.succeeds(&["mount", &mounts[0], &mounts[1], &mounts[2], "--to", "b"]);
+    a.succeeds(&["share", &mounts[0], &mounts[1], &mounts[2], "--to", "b"]);
 
     let error = b.fails(&["send", &image, "--to", "a:images/path/to"]);
     assert!(error.contains("read-only"), "{error}");
@@ -587,8 +639,11 @@ fn a_served_peer_uploads_files_into_a_mount() {
 
     for (to, expected) in [
         ("a:", "needs a terminal"),
-        ("a", "beam fetch a:"),
-        ("a:music", "beam fetch a:"),
+        ("a:", "beam ls a\n"),
+        ("a:/", "needs a terminal"),
+        ("a:.", "needs a terminal"),
+        ("a", "beam receive <folder>\n"),
+        ("a:music", "beam ls a\n"),
         ("a:docs/../x", ".."),
         ("docs", "no peer named"),
         ("c:docs", "beam peers"),
@@ -601,18 +656,18 @@ fn a_served_peer_uploads_files_into_a_mount() {
     for hidden in ["docs", "videos", "secret", "doc.pdf"] {
         assert!(!log.contains(hidden), "{log}");
     }
-    a.succeeds(&["serve", "off"]);
+    a.succeeds(&["share", "pause"]);
     let error = b.fails(&["send", &image, "--to", "a:docs/new"]);
-    assert!(error.contains("beam serve on b"), "{error}");
-    assert!(error.contains("--to a --inbox"), "{error}");
+    assert!(error.contains("beam share resume b\n"), "{error}");
+    assert!(error.contains("only --to a."), "{error}");
 }
 
 #[test]
-fn only_the_inbox_or_the_folder_gets_what_is_sent() {
+fn only_the_device_or_the_folder_gets_what_is_sent() {
     let temp = tempfile::tempdir().unwrap();
     let real = fs::canonicalize(temp.path()).unwrap();
-    let (a, b, shared) = served(&real);
-    a.succeeds(&["mount", &format!("files:{}", shared.display()), "--to", "b"]);
+    let (a, b, shared) = with_folder(&real);
+    a.succeeds(&["share", &format!("files:{}", shared.display()), "--to", "b"]);
     let inbox = real.join("inbox");
     fs::create_dir(&inbox).unwrap();
     let file = real.join("photo.jpg");
@@ -626,16 +681,20 @@ fn only_the_inbox_or_the_folder_gets_what_is_sent() {
     };
     // Every one is run while `beam receive` is open, and stops it if it gets there.
     let receive = || {
-        let command = ["receive", inbox.to_str().unwrap(), "--once"];
-        let mut command = a.command(&command);
+        // Without a folder, it is the current one.
+        let mut command = a.command(&["receive", "--once"]);
+        command.current_dir(&inbox);
         let mut receiving = command.stdout(Stdio::piped()).spawn().unwrap();
         let mut shown = BufReader::new(receiving.stdout.take().unwrap());
         let mut line = String::new();
         while !line.contains("Ctrl+C") {
             line.clear();
             assert!(shown.read_line(&mut line).unwrap() > 0, "it isn't open");
+            if let Some(folder) = line.strip_prefix("Receiving into ") {
+                assert_eq!(folder.trim(), inbox.to_str().unwrap());
+            }
             if let Some((_, command)) = line.split_once("run: beam ") {
-                assert_eq!(command.trim(), "send <files or folders> --to a --inbox");
+                assert_eq!(command.trim(), "send <files or folders> --to a");
             }
         }
         (receiving, shown)
@@ -648,12 +707,11 @@ fn only_the_inbox_or_the_folder_gets_what_is_sent() {
     assert!(names(&inbox).is_empty());
     fs::remove_file(place).unwrap();
 
-    let answer = b.succeeds(&["send", file, "--to", "a", "--inbox"]);
+    let answer = b.succeeds(&["send", file, "--to", "a"]);
     assert_eq!(answer, "Sent photo.jpg (1B) to a.\n");
     assert!(receiving.wait().unwrap().success());
     assert_eq!(names(&inbox), ["photo.jpg"]);
 
-    // Text needs no option.
     let (mut receiving, _shown) = receive();
     b.succeeds(&["send", "--to", "a", "--text", "hello"]);
     assert!(receiving.wait().unwrap().success());
@@ -676,8 +734,7 @@ fn stopping_an_upload_leaves_nothing_behind() {
     let file = temp.path().join("large");
     let large = fs::File::create(&file).unwrap();
     large.set_len(5_000_000_000).unwrap();
-    a.succeeds(&["mount", &format!("files:{}", shared.display()), "--to", "b"]);
-    a.succeeds(&["serve", "on", "b"]);
+    a.succeeds(&["share", &format!("files:{}", shared.display()), "--to", "b"]);
     // First the command is stopped, then the device that it uploads to.
     for stop_the_command in [true, false] {
         let mut uploading = b.command(&["send", file.to_str().unwrap(), "--to", "a:files/new"]);
@@ -799,8 +856,7 @@ fn a_peer_can_be_browsed_in_a_terminal_that_is_as_before_afterwards() {
     let shared = temp.path().join("shared");
     fs::create_dir(&shared).unwrap();
     fs::write(shared.join("notes.txt"), "the text in it").unwrap();
-    a.succeeds(&["mount", &format!("files:{}", shared.display()), "--to", "b"]);
-    a.succeeds(&["serve", "on", "b"]);
+    a.succeeds(&["share", &format!("files:{}", shared.display()), "--to", "b"]);
     // `beam` alone has the option after the name.
     let short = |place: &str| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_beam"));
@@ -810,7 +866,7 @@ fn a_peer_can_be_browsed_in_a_terminal_that_is_as_before_afterwards() {
     };
     let error = short("a").stdin(Stdio::null()).output().unwrap().stderr;
     let error = String::from_utf8(error).unwrap();
-    assert!(error.contains("beam fetch a:"), "{error}");
+    assert!(error.contains("beam ls a\n"), "{error}");
 
     for (place, end) in [
         ("a", "q"),
@@ -844,18 +900,17 @@ fn a_peer_can_be_browsed_in_a_terminal_that_is_as_before_afterwards() {
     b.succeeds(&["peers", "rename", "a", "status"]);
     assert!(b.succeeds(&["status"]).contains("Clipboard:"));
     let error = b.fails(&["browse", "status"]);
-    assert!(error.contains("beam fetch status:"), "{error}");
+    assert!(error.contains("beam ls status\n"), "{error}");
 }
 
-/// Two paired devices and a folder. `b` may use the mounts of `a`, but there are none yet.
-fn served(folder: &Path) -> (Beam, Beam, PathBuf) {
+/// Two paired devices, and a folder of `a` that isn't shared yet.
+fn with_folder(folder: &Path) -> (Beam, Beam, PathBuf) {
     let [mut a, mut b] = ["a", "b"].map(|name| Beam::new(folder, name, None));
     a.succeeds(&["config", "set", "min_free_space", "0B"]);
     a.run();
     b.run();
     pair(&a, &b);
     b.stop();
-    a.succeeds(&["serve", "on", "b"]);
     let shared = folder.join("shared");
     fs::create_dir(&shared).unwrap();
     (a, b, shared)
@@ -865,9 +920,9 @@ fn served(folder: &Path) -> (Beam, Beam, PathBuf) {
 fn a_folder_to_send_into_is_picked_in_the_terminal() {
     let temp = tempfile::tempdir().unwrap();
     let real = fs::canonicalize(temp.path()).unwrap();
-    let (a, b, shared) = served(&real);
+    let (a, b, shared) = with_folder(&real);
     fs::create_dir_all(shared.join("2026")).unwrap();
-    a.succeeds(&["mount", &format!("files:{}", shared.display()), "--to", "b"]);
+    a.succeeds(&["share", &format!("files:{}", shared.display()), "--to", "b"]);
     let file = real.join("trip.mp4");
     fs::write(&file, "new").unwrap();
     let file = file.to_str().unwrap();
@@ -880,7 +935,7 @@ fn a_folder_to_send_into_is_picked_in_the_terminal() {
 
     // Leaving sends nothing, and is a failure.
     for end in ["q", "\x03", "kill"] {
-        let mut terminal = send(&["a"]);
+        let mut terminal = send(&["a:"]);
         terminal.shows("Send trip.mp4 to a");
         terminal.shows("files/");
         terminal.types("l");
@@ -910,7 +965,7 @@ fn a_folder_to_send_into_is_picked_in_the_terminal() {
         terminal.shows("\x1b[?1049l");
         terminal
     };
-    let mut terminal = pick(send(&["a"]));
+    let mut terminal = pick(send(&["a:"]));
     let path = format!("  {}\r\n", place.display());
     terminal.shows(&path);
     assert!(terminal.running.wait().unwrap().success());
@@ -925,7 +980,7 @@ fn a_folder_to_send_into_is_picked_in_the_terminal() {
     terminal.shows("files/2026/trip.mp4 already exists. Add --force");
     assert!(!terminal.running.wait().unwrap().success());
     assert_eq!(fs::read(&place).unwrap(), b"old");
-    let mut terminal = pick(send(&["a", "--force"]));
+    let mut terminal = pick(send(&["a:", "--force"]));
     terminal.shows(&path);
     assert!(terminal.running.wait().unwrap().success());
     assert_eq!(fs::read(&place).unwrap(), b"new");
@@ -934,36 +989,39 @@ fn a_folder_to_send_into_is_picked_in_the_terminal() {
 #[test]
 fn what_is_wrong_is_said_before_a_folder_is_picked() {
     let temp = tempfile::tempdir().unwrap();
-    let (a, b, _) = served(temp.path());
+    let (a, b, _) = with_folder(temp.path());
     let file = temp.path().join("x");
     let file = file.to_str().unwrap();
     // The file comes before the terminal, which this command doesn't have.
-    assert!(b.fails(&["send", file, "--to", "a"]).contains("can't read"));
+    assert!(
+        b.fails(&["send", file, "--to", "a:"])
+            .contains("can't read")
+    );
     fs::write(file, "x").unwrap();
-    let error = b.fails(&["send", file, "--to", "a"]);
+    let error = b.fails(&["send", file, "--to", "a:"]);
     assert!(error.contains("needs a terminal"), "{error}");
     let fails = |expected: &str| {
-        let mut terminal = Terminal::run(b.command(&["send", file, "--to", "a"]));
+        let mut terminal = Terminal::run(b.command(&["send", file, "--to", "a:"]));
         terminal.shows(expected);
-        // What works without a mount.
-        terminal.shows("--to a --inbox");
+        // What works without a shared folder.
+        terminal.shows("only --to a.");
         assert!(!terminal.running.wait().unwrap().success());
         assert!(!terminal.shown.contains("\x1b[?1049h"), "it wasn't opened");
     };
-    fails("beam mount videos:~/Movies --to b");
-    a.succeeds(&["serve", "off"]);
-    fails("beam serve on b");
+    fails("beam share resume b");
+    a.succeeds(&["share", "resume", "b"]);
+    fails("beam share videos:~/Movies --to b");
 }
 
 #[test]
 fn stopping_an_upload_into_a_picked_folder_leaves_nothing_behind() {
     let temp = tempfile::tempdir().unwrap();
-    let (a, b, shared) = served(temp.path());
-    a.succeeds(&["mount", &format!("files:{}", shared.display()), "--to", "b"]);
+    let (a, b, shared) = with_folder(temp.path());
+    a.succeeds(&["share", &format!("files:{}", shared.display()), "--to", "b"]);
     let file = temp.path().join("large");
     let large = fs::File::create(&file).unwrap();
     large.set_len(5_000_000_000).unwrap();
-    let mut terminal = Terminal::run(b.command(&["send", file.to_str().unwrap(), "--to", "a"]));
+    let mut terminal = Terminal::run(b.command(&["send", file.to_str().unwrap(), "--to", "a:"]));
     terminal.shows("files/");
     terminal.types("l");
     terminal.shows("send into files");
@@ -996,8 +1054,7 @@ fn with_two_peers(folder: &Path) -> (Beam, Beam, PathBuf) {
     b.stop();
     let shared = folder.join("shared");
     fs::create_dir(&shared).unwrap();
-    c.succeeds(&["mount", &format!("files:{}", shared.display()), "--to", "a"]);
-    c.succeeds(&["serve", "on", "a"]);
+    c.succeeds(&["share", &format!("files:{}", shared.display()), "--to", "a"]);
     (a, c, shared)
 }
 
@@ -1051,7 +1108,7 @@ fn a_peer_to_send_to_is_picked_in_the_terminal() {
     assert_eq!(fs::read_dir(&shared).unwrap().count(), 0);
 
     let mut terminal = send(&[file]);
-    terminal.types("j\r");
+    terminal.types("jl");
     terminal.shows("Send trip.mp4 to c");
     terminal.shows("files/");
     terminal.types("l");
@@ -1062,16 +1119,20 @@ fn a_peer_to_send_to_is_picked_in_the_terminal() {
     assert_eq!(terminal.settings(), untouched);
     assert_eq!(fs::read(shared.join("trip.mp4")).unwrap(), b"new");
 
-    // There is no folder to pick for `beam receive`.
+    // Enter sends to the device, which decides where it goes.
+    let mut terminal = send(&[file]);
+    terminal.types("j\r");
+    fails(terminal, "write --to c:");
     let inbox = real.join("inbox");
-    c.succeeds(&["receive", inbox.to_str().unwrap(), "--auto-approve-from=a"]);
-    for (arguments, title, sent) in [
-        (&[file, "--inbox"][..], "Send trip.mp4 to", "trip.mp4"),
-        (&["--text", "hello"], "Send the text to", "text"),
+    c.succeeds(&["inbox", "on", inbox.to_str().unwrap(), "--from", "a"]);
+    for (arguments, title, keys, sent) in [
+        (&[file][..], "Send trip.mp4 to", "j\r", "trip.mp4"),
+        // There is no folder to open for text.
+        (&["--text", "hello"], "Send the text to", "jl\r", "text"),
     ] {
         let mut terminal = send(arguments);
         terminal.shows(title);
-        terminal.types("j\r");
+        terminal.types(keys);
         terminal.shows(&format!("Sent {sent} "));
         assert!(terminal.running.wait().unwrap().success());
         assert_eq!(terminal.settings(), untouched);
@@ -1080,30 +1141,57 @@ fn a_peer_to_send_to_is_picked_in_the_terminal() {
     assert_eq!(fs::read(inbox.join("trip.mp4")).unwrap(), b"new");
     assert_eq!(fs::read(inbox.join("text.txt")).unwrap(), b"hello");
 
+    // Only something in a folder can be replaced, so Enter opens them too.
+    let place = shared.join("trip.mp4");
+    fs::write(&place, "old").unwrap();
+    let mut terminal = send(&[file, "--force"]);
+    terminal.types("j\r");
+    terminal.shows("files/");
+    terminal.types("l");
+    terminal.shows("send into files");
+    terminal.types("p");
+    terminal.shows("Sent trip.mp4 (3B) to c:");
+    assert!(terminal.running.wait().unwrap().success());
+    assert_eq!(fs::read(&place).unwrap(), b"new");
+    assert_eq!(fs::read_dir(&inbox).unwrap().count(), 2);
+
     for arguments in [&["send", file][..], &["send", "--text", "x"]] {
         let error = a.fails(arguments);
         assert!(error.contains("like --to b\nYour peers: b, c"), "{error}");
     }
-    c.succeeds(&["serve", "off"]);
+    let error = a.fails(&["send", file, "--force"]);
+    assert!(error.contains("like --to b:\n"), "{error}");
+    c.succeeds(&["share", "pause"]);
     let mut terminal = send(&[file]);
     terminal.types("jl");
-    let shown = fails(terminal, "--to c --inbox");
-    assert!(shown.contains("beam serve on a"), "{shown}");
+    let shown = fails(terminal, "only --to c.");
+    assert!(shown.contains("beam share resume a"), "{shown}");
 }
 
 #[test]
 fn a_single_peer_is_not_asked_for() {
     let temp = tempfile::tempdir().unwrap();
     let real = fs::canonicalize(temp.path()).unwrap();
-    let (a, b, shared) = served(&real);
-    a.succeeds(&["mount", &format!("files:{}", shared.display()), "--to", "b"]);
+    let (a, b, shared) = with_folder(&real);
+    a.succeeds(&["share", &format!("files:{}", shared.display()), "--to", "b"]);
     let inbox = real.join("inbox");
-    a.succeeds(&["receive", inbox.to_str().unwrap(), "--auto-approve-from=b"]);
+    a.succeeds(&["inbox", "on", inbox.to_str().unwrap(), "--from", "b"]);
     let file = real.join("trip.mp4");
     fs::write(&file, "new").unwrap();
     let file = file.to_str().unwrap();
 
-    let mut terminal = Terminal::run(b.command(&["send", file]));
+    // It needs no terminal, and never goes into a shared folder.
+    let answer = b.succeeds(&["send", file]);
+    assert_eq!(answer, "Sent trip.mp4 (3B) to a.\n");
+    assert_eq!(fs::read(inbox.join("trip.mp4")).unwrap(), b"new");
+    assert_eq!(fs::read_dir(&shared).unwrap().count(), 0);
+    b.succeeds(&["send", "--text", "hello"]);
+    assert_eq!(fs::read(inbox.join("text.txt")).unwrap(), b"hello");
+
+    // Something can only be replaced in a folder.
+    let place = shared.join("trip.mp4");
+    fs::write(&place, "old").unwrap();
+    let mut terminal = Terminal::run(b.command(&["send", file, "--force"]));
     terminal.shows("Send trip.mp4 to a");
     terminal.shows("files/");
     terminal.types("l");
@@ -1112,20 +1200,15 @@ fn a_single_peer_is_not_asked_for() {
     terminal.shows("Sent trip.mp4 (3B) to a:");
     assert!(terminal.running.wait().unwrap().success());
     assert!(!terminal.shown.contains("last seen"));
-    assert_eq!(fs::read(shared.join("trip.mp4")).unwrap(), b"new");
-    // These need no terminal.
-    b.succeeds(&["send", file, "--inbox"]);
-    assert_eq!(fs::read(inbox.join("trip.mp4")).unwrap(), b"new");
-    b.succeeds(&["send", "--text", "hello"]);
-    assert_eq!(fs::read(inbox.join("text.txt")).unwrap(), b"hello");
+    assert_eq!(fs::read(&place).unwrap(), b"new");
 
     for (arguments, expected) in [
-        (&["send", file][..], "--to a:videos"),
+        (&["send", file, "--force"][..], "--to a:videos"),
         // The clipboard is never sent by accident.
-        (&["send"], "add --to <peer>"),
-        (&["send", "--inbox"], "add --to <peer>"),
+        (&["send"], "beam send --clipboard\n"),
+        (&["send", "--to", "a"], "beam send --clipboard --to a\n"),
         (&["send", file, "a"], "Write it after --to, like --to a\n"),
-        (&["send", "a", file, "--inbox"], "like --to a\n"),
+        (&["send", "a", file], "like --to a\n"),
         (&["send", file, "a:files/new"], "like --to a:files/new\n"),
         (&["send", file, "x"], "can't read x"),
     ] {
@@ -1140,15 +1223,14 @@ fn everything_after_the_list_of_peers_can_be_stopped() {
     let real = fs::canonicalize(temp.path()).unwrap();
     let (a, c, _) = with_two_peers(&real);
     let inbox = real.join("inbox");
-    c.succeeds(&["receive", inbox.to_str().unwrap(), "--auto-approve-from=a"]);
+    c.succeeds(&["inbox", "on", inbox.to_str().unwrap(), "--from", "a"]);
     let file = real.join("large");
     let large = fs::File::create(&file).unwrap();
     large.set_len(5_000_000_000).unwrap();
-    let send = |more: &[&str]| {
-        let arguments = [&["send", file.to_str().unwrap()], more].concat();
-        let mut terminal = Terminal::run(a.command(&arguments));
+    let send = |keys: &str| {
+        let mut terminal = Terminal::run(a.command(&["send", file.to_str().unwrap()]));
         terminal.shows("c  last seen");
-        terminal.types("j\r");
+        terminal.types(keys);
         terminal.shows("\x1b[?1049l");
         terminal
     };
@@ -1160,7 +1242,7 @@ fn everything_after_the_list_of_peers_can_be_stopped() {
         assert!(!terminal.running.wait().unwrap().success());
         assert_eq!(terminal.waiting(), "typed\n".len());
     };
-    let terminal = send(&["--inbox"]);
+    let terminal = send("j\r");
     until_it_arrives(&inbox);
     stop(terminal);
     let start = Instant::now();
@@ -1169,12 +1251,12 @@ fn everything_after_the_list_of_peers_can_be_stopped() {
         sleep(Duration::from_millis(50));
     }
 
-    // Now it never answers: not for the list of its mounts, and not for an offer.
+    // Now it never answers: not for the list of its folders, and not for an offer.
     let silent = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = silent.local_addr().unwrap().to_string();
     a.succeeds(&["peers", "addresses", "c", &address]);
-    for more in [&[][..], &["--inbox"]] {
-        let terminal = send(more);
+    for keys in ["jl", "j\r"] {
+        let terminal = send(keys);
         let _connection = silent.accept().unwrap();
         stop(terminal);
     }
@@ -1274,13 +1356,15 @@ mod linux {
         for command in [
             &["clip", "on"][..],
             &["receive", "--clipboard"],
-            &["receive", "--clipboard", "--auto-approve-from=a"],
-            &["send", "--to", "a"],
+            &["inbox", "on", "--clipboard", "--from", "a"],
+            &["send", "--clipboard", "--to", "a"],
+            // Before anything else is asked.
+            &["send", "--clipboard"],
         ] {
             assert!(b.fails(command).contains(reason), "{command:?}");
         }
         let inbox = temp.path().join("inbox");
-        b.succeeds(&["receive", inbox.to_str().unwrap(), "--auto-approve-from=a"]);
+        b.succeeds(&["inbox", "on", inbox.to_str().unwrap(), "--from", "a"]);
         a.succeeds(&["send", "--text", "hello", "--to", "b"]);
         assert_eq!(fs::read(inbox.join("text.txt")).unwrap(), b"hello");
 
@@ -1378,11 +1462,11 @@ mod linux {
         screens[0].copy("copied before");
         // By hand, it only needs to be received.
         let inbox = temp.path().join("inbox");
-        b.succeeds(&["receive", inbox.to_str().unwrap(), "--auto-approve-from=a"]);
-        let answer = a.succeeds(&["send", "--to", "b"]);
+        b.succeeds(&["inbox", "on", inbox.to_str().unwrap(), "--from", "a"]);
+        let answer = a.succeeds(&["send", "--clipboard", "--to", "b"]);
         assert!(answer.contains("to b."), "{answer}");
         assert_eq!(fs::read(inbox.join("text.txt")).unwrap(), b"copied before");
-        b.succeeds(&["receive", "--stop-from", "a"]);
+        b.succeeds(&["inbox", "off", "a"]);
         for beam in [&a, &b] {
             beam.succeeds(&["clip", "on"]);
         }

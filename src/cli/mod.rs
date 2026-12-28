@@ -7,14 +7,16 @@ mod config;
 mod doctor;
 pub(crate) mod fetch;
 pub(crate) mod history;
-pub(crate) mod mount;
+pub(crate) mod inbox;
+mod ls;
+mod moved;
 mod pair;
 mod peers;
 pub(crate) mod receive;
 mod screen;
 pub(crate) mod send;
-pub(crate) mod serve;
 mod setup;
+pub(crate) mod share;
 mod uninstall;
 
 use std::env::args_os;
@@ -22,7 +24,7 @@ use std::ffi::OsString;
 use std::io::{IsTerminal, Write, stdin, stdout};
 use std::path::PathBuf;
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Result, anyhow, bail, ensure};
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
@@ -36,7 +38,12 @@ use crate::{daemon, service};
 
 /// Beam any files anywhere
 #[derive(Parser)]
-#[command(version, disable_version_flag = true, arg_required_else_help = true)]
+#[command(
+    version,
+    disable_version_flag = true,
+    arg_required_else_help = true,
+    help_template = help_template()
+)]
 struct Cli {
     /// Keep settings and data in this folder instead of ~/.config/beam
     #[arg(long, env = "BEAM_HOME", global = true, value_name = "FOLDER")]
@@ -52,23 +59,78 @@ struct Cli {
     command: Command,
 }
 
+/// In the order of [`GROUPS`].
 #[derive(Subcommand)]
 enum Command {
+    /// Send files, folders, text or the clipboard to a peer, or into one of its shared folders
+    Send(send::Send),
+    /// Accept what peers send, until Ctrl+C
+    Receive(receive::Receive),
+    /// Download a file or folder that a peer shares
+    Fetch(fetch::Fetch),
+    /// List what is in a shared folder of a peer, or which ones it shares
+    Ls(ls::Ls),
+    /// Look around and move files both ways. `beam <peer>` does the same
+    Browse(browse::Browse),
+    /// Show a pairing code, or use the code that the other device shows
+    Pair {
+        /// What to call the other device here
+        name: Option<String>,
+        /// The other device's address, or a URL that leads to it
+        #[arg(requires = "code")]
+        address: Option<String>,
+        /// The code shown on the other device
+        code: Option<String>,
+    },
+    /// List your devices, rename or unpair them, and set where to reach them
+    #[command(args_conflicts_with_subcommands = true)]
+    Peers {
+        #[command(subcommand)]
+        action: Option<peers::Action>,
+        /// Print the list as JSON. Times are in milliseconds since 1970
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show who may always send here, and where it goes. Turn that on or off
+    #[command(args_conflicts_with_subcommands = true)]
+    Inbox {
+        #[command(subcommand)]
+        action: Option<inbox::Action>,
+        /// Print the list as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List shared folders, and who can use them. Share more, or stop that
+    #[command(args_conflicts_with_subcommands = true)]
+    Share {
+        #[command(subcommand)]
+        action: Option<share::Action>,
+        /// Like images:/path/to/folder. Add :ro to let peers only read it
+        #[arg(value_name = "NAME:FOLDER")]
+        folders: Vec<String>,
+        #[command(flatten)]
+        to: share::To,
+    },
+    /// Show whether the clipboard is synced. Turn that on or off, and use the history
+    Clip {
+        #[command(subcommand)]
+        action: Option<clipboard::Action>,
+    },
     /// Set up this device step by step
     Setup(Port),
-    /// Start beam in the background, now and at every login
+    /// Run beam in the background, now and at every login
     Start(Port),
     /// Stop beam, and don't start it at login
     Stop,
     /// Stop and start beam, for example after changing a setting
     Restart(Port),
-    /// Show whether beam is running, what is turned on, and its peers
+    /// Show what is running and turned on
     Status {
         /// Print as JSON. Times are in milliseconds since 1970
         #[arg(long)]
         json: bool,
     },
-    /// Find out why something doesn't work, and how to fix it
+    /// Find problems and how to fix them
     Doctor {
         /// Print as JSON
         #[arg(long)]
@@ -83,62 +145,7 @@ enum Command {
         #[arg(short = 'n', long, default_value_t = 50)]
         lines: u32,
     },
-    /// Pair with another device. Run it without arguments on one, then as shown on the other
-    Pair {
-        /// What to call the other device here
-        name: Option<String>,
-        /// The other device's address, or a URL that leads to it
-        #[arg(requires = "code")]
-        address: Option<String>,
-        /// The code shown on the other device
-        code: Option<String>,
-    },
-    /// List and change your paired devices
-    #[command(args_conflicts_with_subcommands = true)]
-    Peers {
-        #[command(subcommand)]
-        action: Option<peers::Action>,
-        /// Print the list as JSON. Times are in milliseconds since 1970
-        #[arg(long)]
-        json: bool,
-    },
-    /// Send files into a mount of a peer, or files, text or the clipboard to its `beam receive`
-    Send(send::Send),
-    /// Accept what peers send with `beam send --inbox`, and text and the clipboard, until Ctrl+C or always
-    Receive(receive::Receive),
-    /// Share folders with peers, each under a name, or list the shared ones
-    Mount {
-        /// Like images:/path/to/folder. Add :ro to let peers only read it
-        #[arg(value_name = "NAME:FOLDER")]
-        mounts: Vec<String>,
-        #[command(flatten)]
-        to: mount::To,
-    },
-    /// Stop sharing folders with peers. The folders themselves stay as they are
-    Unmount {
-        /// The names of the mounts
-        #[arg(required = true, value_name = "NAME")]
-        names: Vec<String>,
-        #[command(flatten)]
-        from: mount::From,
-    },
-    /// Choose the peers that may use their mounts. Shows who may do that now
-    Serve {
-        #[command(subcommand)]
-        action: Option<serve::Action>,
-    },
-    /// Download a file or folder from a mount of a peer, or list what is there
-    Fetch(fetch::Fetch),
-    /// Look around in the mounts of a peer, and move files both ways. `beam <peer>` does the same
-    Browse(browse::Browse),
-    /// Sync what you copy with your peers, and keep a history. Shows whether syncing is on
-    Clip {
-        #[command(subcommand)]
-        action: Option<clipboard::Action>,
-    },
-    /// Remove expired items and unneeded files now. This also happens every day
-    Cleanup,
-    /// List and change settings
+    /// List settings, and show or change one
     #[command(args_conflicts_with_subcommands = true)]
     Config {
         #[command(subcommand)]
@@ -147,9 +154,11 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Print a script that completes beam commands in your shell when you press Tab
+    /// Remove expired items now. This also happens every day
+    Cleanup,
+    /// Complete commands with Tab. Prints the script for your shell
     Completions { shell: Shell },
-    /// Stop beam and delete its settings, paired devices and history
+    /// Stop beam and delete its data: settings, paired devices and history
     Uninstall {
         /// Don't ask
         #[arg(long)]
@@ -163,6 +172,51 @@ enum Command {
     Peer(Vec<OsString>),
 }
 
+/// How `beam --help` lists the commands.
+const GROUPS: &[(&str, &[&str])] = &[
+    ("Move files", &["send", "receive", "fetch", "ls", "browse"]),
+    ("Devices", &["pair", "peers"]),
+    ("Always on", &["inbox", "share", "clip"]),
+    (
+        "This device",
+        &[
+            "setup",
+            "start",
+            "stop",
+            "restart",
+            "status",
+            "doctor",
+            "logs",
+            "config",
+            "cleanup",
+            "completions",
+            "uninstall",
+        ],
+    ),
+];
+
+/// The help of `beam`. clap itself can only put options in groups, but not commands.
+fn help_template() -> String {
+    let known = Command::augment_subcommands(clap::Command::new("beam"));
+    let (header, literal) = (
+        known.get_styles().get_header(),
+        known.get_styles().get_literal(),
+    );
+    let names = GROUPS.iter().flat_map(|(_, names)| *names);
+    let width = names.map(|name| name.len()).max().unwrap_or(0);
+    let mut text = "{about-with-newline}\n{usage-heading} {usage}\n".to_owned();
+    for (group, names) in GROUPS {
+        text += &format!("\n{header}{group}:{header:#}\n");
+        for name in *names {
+            let command = known.find_subcommand(name);
+            let about = command.and_then(clap::Command::get_about);
+            let about = about.map(ToString::to_string).unwrap_or_default();
+            text += &format!("  {literal}{name:<width$}{literal:#}  {about}\n");
+        }
+    }
+    text + &format!("\n{header}Options:{header:#}\n{{options}}")
+}
+
 #[derive(Args)]
 struct Port {
     /// Listen on this port from now on. It is saved in the settings
@@ -171,9 +225,20 @@ struct Port {
 }
 
 pub fn run() -> Result<()> {
-    let mut cli = Cli::parse();
+    let arguments: Vec<_> = args_os().collect();
+    let mut cli = match Cli::try_parse_from(&arguments) {
+        Ok(cli) => cli,
+        Err(error) => match moved::argument(&error, &arguments) {
+            Some(answer) => bail!(answer),
+            None => error.exit(),
+        },
+    };
     if let Command::Peer(words) = &cli.command {
-        cli = as_browse(&args_os().collect::<Vec<_>>(), words, &cli)?;
+        // Also if a peer has this name: whoever types an old command doesn't mean to browse it.
+        if let Some(answer) = moved::command(words) {
+            bail!(answer);
+        }
+        cli = as_browse(&arguments, words, &cli)?;
     }
     if let Command::Completions { shell } = cli.command {
         clap_complete::generate(shell, &mut Cli::command(), "beam", &mut stdout());
@@ -219,10 +284,14 @@ pub fn run() -> Result<()> {
             Command::Peers { action, json } => peers::run(&home, action, json, chosen).await,
             Command::Send(send) => send::run(&home, send).await,
             Command::Receive(receive) => receive::run(&home, receive).await,
-            Command::Mount { mounts, to } => mount::add(&home, &mounts, to, chosen).await,
-            Command::Unmount { names, from } => mount::remove(&home, &names, from, chosen).await,
-            Command::Serve { action } => serve::run(&home, action).await,
             Command::Fetch(fetch) => fetch::run(&home, fetch).await,
+            Command::Ls(ls) => ls::run(&home, ls).await,
+            Command::Inbox { action, json } => inbox::run(&home, action, json).await,
+            Command::Share {
+                action,
+                folders,
+                to,
+            } => share::run(&home, action, &folders, to, chosen).await,
             Command::Browse(browse) => browse::run(&home, browse).await,
             Command::Clip { action } => clipboard::run(&home, action).await,
             Command::Cleanup => history::cleanup(&home),
@@ -293,15 +362,21 @@ impl Command {
     fn uses_settings(&self) -> bool {
         match self {
             Self::Config { action, .. } => !matches!(action, Some(config::Action::Set { .. })),
-            Self::Mount { mounts, .. } => mounts.is_empty(),
+            Self::Share {
+                action, folders, ..
+            } => match action {
+                None => folders.is_empty(),
+                Some(share::Action::Remove { .. }) => false,
+                Some(share::Action::Pause { .. } | share::Action::Resume { .. }) => true,
+            },
             Self::Pair { name, .. } => name.is_none(),
             Self::Peers { action, .. } => !matches!(
                 action,
                 Some(peers::Action::Rename { .. } | peers::Action::Remove { .. })
             ),
             Self::Status { .. }
-            | Self::Serve { .. }
             | Self::Fetch(_)
+            | Self::Ls(_)
             | Self::Browse(_)
             | Self::Send(_)
             | Self::Receive(_) => true,
@@ -392,27 +467,55 @@ mod tests {
         for arguments in [
             "x --to a",
             "x y --to a:b --force",
-            "--to a x --inbox",
-            "--to a",
-            "--to a --inbox",
+            "x --to a: --force",
             "--to a --text hi",
-            "--to a --text hi --inbox",
+            "--to a --clipboard",
             "--to a -- --text",
             "x",
             "x y --force",
-            "x --inbox",
             "--text hi",
+            "--clipboard",
         ] {
             assert!(send(arguments), "{arguments}");
         }
         for arguments in [
             "x --to",
             "x --to a --to b",
-            "x --to a --inbox --force",
+            "x --to a --inbox",
             "x --to a --text hi",
+            "x --to a --clipboard",
             "--to a --text hi --force",
+            "--to a --clipboard --force",
+            "--to a --clipboard --text hi",
         ] {
             assert!(!send(arguments), "{arguments}");
+        }
+    }
+
+    #[test]
+    fn every_command_is_in_one_group_of_the_help() {
+        let cli = Cli::command();
+        let visible = cli
+            .get_subcommands()
+            .filter(|command| !command.is_hide_set());
+        let visible: Vec<_> = visible.map(clap::Command::get_name).collect();
+        let grouped: Vec<_> = GROUPS.iter().flat_map(|(_, names)| *names).collect();
+        assert_eq!(visible.iter().collect::<Vec<_>>(), grouped);
+        let help = Cli::command().render_help().to_string();
+        for (group, names) in GROUPS {
+            let (_, after) = help.split_once(&format!("\n{group}:\n")).unwrap();
+            let lines: Vec<_> = after.lines().take(names.len()).collect();
+            for (line, name) in lines.iter().zip(*names) {
+                let (first, about) = line.trim().split_once("  ").unwrap();
+                assert!(first == *name && !about.trim().is_empty(), "{line}");
+            }
+        }
+        assert!(help.contains("`beam <peer>`") && help.contains("--home <FOLDER>"));
+        for hidden in ["peers", "config"] {
+            let mut cli = Cli::command();
+            let help = cli.find_subcommand_mut(hidden).unwrap().render_help();
+            assert!(!help.to_string().contains("\n  list "), "{help}");
+            assert!(Cli::try_parse_from(["beam", hidden, "list"]).is_ok());
         }
     }
 

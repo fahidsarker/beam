@@ -3,18 +3,30 @@
 use anyhow::Result;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+use super::Place;
 use crate::cli::ago;
 use crate::cli::screen::{Keys, Screen, Selection, Span, Style, clean, cut, fit};
 use crate::db::Peer;
 
-/// Lets the user choose the peer that `what` is sent to. Returns nothing if they left without
-/// choosing one, or if `stop` ended.
+/// Where on a peer something can be sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Places {
+    /// Only to the peer itself.
+    Device,
+    /// Only into a shared folder.
+    Folders,
+    Both,
+}
+
+/// Lets the user choose the peer that `what` is sent to, and one of these places on it. Returns
+/// nothing if they left without choosing one, or if `stop` ended.
 pub async fn pick(
     peers: Vec<Peer>,
     what: String,
+    places: Places,
     mut stop: impl Future<Output = Result<()>> + Unpin,
-) -> Result<Option<String>> {
-    let mut picker = Picker::new(peers, what);
+) -> Result<Option<(Peer, Place)>> {
+    let mut picker = Picker::new(peers, what, places);
     let screen = Screen::open()?;
     // Dropped before the screen, so that nothing else takes what is typed afterwards.
     let (_keys, mut events) = Keys::read();
@@ -29,7 +41,10 @@ pub async fn pick(
                     match picker.press(key) {
                         Step::Stay => {}
                         Step::Leave => return Ok(None),
-                        Step::Choose(name) => return Ok(Some(name)),
+                        Step::Choose(place) => {
+                            let peer = picker.peers.swap_remove(picker.selection.selected);
+                            return Ok(Some((peer, place)));
+                        }
                     }
                 }
             }
@@ -43,6 +58,7 @@ struct Picker {
     /// Never empty.
     peers: Vec<Peer>,
     what: String,
+    places: Places,
     selection: Selection,
 }
 
@@ -51,17 +67,27 @@ struct Picker {
 enum Step {
     Stay,
     Leave,
-    /// Send to the peer with this name.
-    Choose(String),
+    /// Send to the selected peer.
+    Choose(Place),
 }
 
-const HELP: &str = "Up/Down: move   Enter: choose   Esc: leave";
+impl Places {
+    /// The keys, for the last line.
+    fn help(self) -> &'static str {
+        match self {
+            Self::Device => "Enter: send   Up/Down: move   Esc: leave",
+            Self::Folders => "Enter: open its shared folders   Up/Down: move   Esc: leave",
+            Self::Both => "Enter: send   l: open its shared folders   Up/Down: move   Esc: leave",
+        }
+    }
+}
 
 impl Picker {
-    fn new(peers: Vec<Peer>, what: String) -> Self {
+    fn new(peers: Vec<Peer>, what: String, places: Places) -> Self {
         Self {
             peers,
             what,
+            places,
             selection: Selection::default(),
         }
     }
@@ -69,7 +95,7 @@ impl Picker {
     fn press(&mut self, key: KeyEvent) -> Step {
         let key = match key.code {
             KeyCode::Char(letter) if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                // Ctrl+L is not l, which would send something.
+                // Ctrl+L is not l, which opens the shared folders.
                 return if letter == 'c' {
                     Step::Leave
                 } else {
@@ -77,9 +103,9 @@ impl Picker {
                 };
             }
             KeyCode::Esc | KeyCode::Char('q') => return Step::Leave,
-            KeyCode::Enter | KeyCode::Char('l') => {
-                return Step::Choose(self.peers[self.selection.selected].name.clone());
-            }
+            KeyCode::Enter if self.places != Places::Folders => return Step::Choose(Place::Device),
+            KeyCode::Char('l') if self.places == Places::Device => return Step::Stay,
+            KeyCode::Enter | KeyCode::Char('l') => return Step::Choose(Place::Choose),
             KeyCode::Char('j') => KeyCode::Down,
             KeyCode::Char('k') => KeyCode::Up,
             key => key,
@@ -120,7 +146,7 @@ impl Picker {
         }
         if has_help {
             lines.resize(height - 1, Vec::new());
-            lines.push(vec![Span::new(cut(HELP, width), Style::Dim)]);
+            lines.push(vec![Span::new(cut(self.places.help(), width), Style::Dim)]);
         }
         lines
     }
@@ -147,7 +173,7 @@ mod tests {
             last_seen: (number > 0).then(|| now_ms() - 60_000 * number as i64),
             addresses: Vec::new(),
         });
-        Picker::new(peers.collect(), what.into())
+        Picker::new(peers.collect(), what.into(), Places::Both)
     }
 
     /// Presses all of these keys, and returns what the last one does.
@@ -177,15 +203,16 @@ mod tests {
             "mac-1  last seen: 1 minute ago",
             "mac-2  last seen: 2 minutes ago",
             "",
-            HELP,
+            "Enter: send   l: open its shared folders   Up/Down: move   Esc: leave",
         ];
-        assert_eq!(screen(&mut picker, 60, 6), expected);
-        let chosen = |number| Step::Choose(format!("mac-{number}"));
-        assert_eq!(press(&mut picker, "\n"), chosen(0));
+        assert_eq!(screen(&mut picker, 80, 6), expected);
         assert_eq!(press(&mut picker, "j"), Step::Stay);
-        assert_eq!(press(&mut picker, "l"), chosen(1));
-        assert_eq!(press(&mut picker, "jjj\n"), chosen(2));
-        assert_eq!(press(&mut picker, "k\n"), chosen(1));
+        assert_eq!(picker.selection.selected, 1);
+        for (keys, number) in [("jjj", 2), ("k", 1)] {
+            press(&mut picker, keys);
+            assert_eq!(press(&mut picker, "\n"), Step::Choose(Place::Device));
+            assert_eq!(picker.selection.selected, number);
+        }
         for (key, number) in [
             (KeyCode::Up, 0),
             (KeyCode::Down, 1),
@@ -193,7 +220,7 @@ mod tests {
             (KeyCode::Home, 0),
         ] {
             assert_eq!(picker.press(key.into()), Step::Stay);
-            assert_eq!(press(&mut picker, "\n"), chosen(number));
+            assert_eq!(picker.selection.selected, number);
         }
         for leaving in ["q", "\x1b", "^c"] {
             assert_eq!(press(&mut picker, leaving), Step::Leave);
@@ -204,11 +231,35 @@ mod tests {
     }
 
     #[test]
+    fn enter_sends_to_the_peer_and_l_opens_its_folders() {
+        let (device, folders) = (Step::Choose(Place::Device), Step::Choose(Place::Choose));
+        for (places, enter, l) in [
+            (Places::Both, &device, &folders),
+            // With --force.
+            (Places::Folders, &folders, &folders),
+            // Text and the clipboard.
+            (Places::Device, &device, &Step::Stay),
+        ] {
+            let mut picker = picker(2, "x");
+            picker.places = places;
+            assert_eq!(&press(&mut picker, "\n"), enter, "{places:?}");
+            assert_eq!(&press(&mut picker, "l"), l, "{places:?}");
+            let help = screen(&mut picker, 80, 4).pop().unwrap();
+            assert_eq!(help.contains("Enter: send"), *enter == device, "{help}");
+            assert_eq!(help.contains("l: open"), enter != l && *l == folders);
+            assert_eq!(help.contains("shared folders"), *l == folders, "{help}");
+        }
+    }
+
+    #[test]
     fn more_peers_than_lines_can_be_reached() {
         let mut picker = picker(9, "x");
         let shown = |picker: &mut Picker| {
-            let lines = screen(picker, 60, 5);
-            assert_eq!((&lines[0][..], &lines[4][..]), ("Send x to", HELP));
+            let lines = screen(picker, 80, 5);
+            assert_eq!(
+                (&lines[0][..], &lines[4][..]),
+                ("Send x to", Places::Both.help())
+            );
             let names = lines[1..4].iter();
             let names = names.map(|line| line.split(' ').next().unwrap().to_owned());
             names.collect::<Vec<_>>().join(" ")

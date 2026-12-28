@@ -1,4 +1,4 @@
-//! `browse`: a view of the mounts of a peer and of this device, with the keys of yazi. Talks to the
+//! `browse`: a view of the shared folders of a peer and of this device, with the keys of yazi. Talks to the
 //! peer directly, without the background program.
 
 mod draw;
@@ -46,7 +46,7 @@ pub async fn run(home: &Home, Browse { place }: Browse) -> Result<()> {
     let path = plain(path)?;
     ensure!(
         stdin().is_terminal() && stdout().is_terminal(),
-        "this needs a terminal. To list what {name} has, run: beam fetch {name}:"
+        "this needs a terminal. To list what {name} has, run: beam ls {name}"
     );
     let client = Arc::new(Client::new(node.clone())?);
     let mut browser = Browser::new(node, client, peer, &path, &current_dir()?);

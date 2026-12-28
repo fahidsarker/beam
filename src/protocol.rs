@@ -450,12 +450,12 @@ impl FileProblem {
         match self {
             Self::NotServed => "it has no access",
             Self::EncryptionOff => "encryption is off on this device",
-            Self::NoMount | Self::NotFound => "there is no such file, folder or mount",
-            Self::Outside => "the path leads out of the mount",
-            Self::FolderGone => "the folder of the mount is gone",
+            Self::NoMount | Self::NotFound => "there is no such file or folder",
+            Self::Outside => "the path leads out of the shared folder",
+            Self::FolderGone => "the shared folder is gone",
             Self::NotAFolder | Self::Unsupported => "that isn't possible with this kind of file",
             Self::Unreadable(_) => "something can't be read or changed meanwhile",
-            Self::ReadOnly => "the mount is read-only",
+            Self::ReadOnly => "the shared folder is read-only",
             Self::Exists(_) => "there is something with this name already",
             Self::LowSpace => LOW_SPACE,
             Self::NotSaved(_) => "it could not be saved",
@@ -474,14 +474,16 @@ impl fmt::Display for FileProblem {
                 "file access needs encryption, which is off there. Turn it on there with `beam \
                  config set encryption on`, then `beam restart`"
             }
-            Self::NoMount => "it has no such mount",
+            Self::NoMount => "it has no such shared folder",
             Self::NotFound => "there is no such file or folder",
-            Self::Outside => "that leads out of the mount",
-            Self::FolderGone => "the folder of this mount is gone. Maybe its disk is unplugged",
+            Self::Outside => "that leads out of the shared folder",
+            Self::FolderGone => "this shared folder is gone. Maybe its disk is unplugged",
             Self::NotAFolder => "that isn't a folder",
             Self::Unsupported => "that is neither a file nor a folder",
             Self::Unreadable(reason) | Self::NotSaved(reason) | Self::NotChanged(reason) => reason,
-            Self::ReadOnly => "this mount is read-only, so nothing in it can be changed from here",
+            Self::ReadOnly => {
+                "this shared folder is read-only, so nothing in it can be changed from here"
+            }
             Self::Exists(path) => return write!(f, "{path} already exists"),
             Self::LowSpace => LOW_SPACE,
             Self::Interrupted => "the download was interrupted there. Start it again",

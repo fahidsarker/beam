@@ -18,8 +18,9 @@ use crate::protocol::{Counted, Entry, EntryKind, FileRequest};
 
 const ONLY_COPY: &str = "Files of this device can only be copied from here, with y";
 const NO_MOUNT: &str =
-    "Open a mount first. Mounts can only be changed on the device that shares them";
-const READ_ONLY: &str = "This mount is read-only, so nothing in it can be changed from here";
+    "Open a shared folder first. They can only be changed on the device that shares them";
+const READ_ONLY: &str =
+    "This shared folder is read-only, so nothing in it can be changed from here";
 const NOT_LOADED: &str = "This folder isn't loaded yet. If that doesn't change, try F5";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -387,7 +388,7 @@ impl View {
         view
     }
 
-    /// A view of the mounts of a peer, to choose the folder that this is uploaded into. Nothing of
+    /// A view of the shared folders of a peer, to choose the folder that this is uploaded into. Nothing of
     /// this device is shown.
     pub fn picking(peer: &str, what: String) -> Self {
         let mut view = Self::empty(peer, PathBuf::new(), PathBuf::new());
@@ -928,7 +929,7 @@ impl View {
             self.warn(match link {
                 Some(link) => format!("This link can't be opened: {}", clean(&link.target)),
                 None if is_mount => {
-                    "The folder of this mount is gone. Maybe its disk is unplugged".into()
+                    "This shared folder is gone. Maybe its disk is unplugged".into()
                 }
                 None => "This can't be opened".into(),
             });

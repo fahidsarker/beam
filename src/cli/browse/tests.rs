@@ -392,9 +392,9 @@ fn what_is_not_possible_is_explained() {
         ("r", "only be copied"),
         ("\n", "on this device already"),
         ("1\n", "/etc/[2Jhosts"),
-        ("hhd", "Open a mount first"),
-        ("p", "Open a mount first"),
-        ("a", "Open a mount first"),
+        ("hhd", "Open a shared folder first"),
+        ("p", "Open a shared folder first"),
+        ("a", "Open a shared folder first"),
     ] {
         press(&mut view, pressed);
         if view.tab().path.as_os_str().is_empty() {
@@ -545,10 +545,10 @@ fn p_picks_the_open_folder_and_not_the_highlighted_one() {
     let mut view = picking(folder(&["docs/", "videos/"]));
     let shown = screen(&mut view, 100, 10);
     assert!(
-        shown[0].starts_with(" Send trip.mp4 to a  mounts"),
+        shown[0].starts_with(" Send trip.mp4 to a  shared folders"),
         "{shown:?}"
     );
-    assert!(shown[9].starts_with("Open a mount to send into it"));
+    assert!(shown[9].starts_with("Open a shared folder to send into it"));
     press(&mut view, "j");
     enter(&mut view, "l", "videos", folder(&["2026/", "x=1"]));
     assert!(last_line(&mut view).starts_with("p: send into videos   a: new folder   q: cancel"));
@@ -586,8 +586,8 @@ fn only_a_loaded_folder_that_can_be_changed_is_picked() {
         assert!(note(view).contains(reason), "{key}: {}", note(view));
         assert!(!view.is_left && picked(view).is_none());
     };
-    stays(&mut view, "p", "Open a mount first");
-    stays(&mut view, "a", "Open a mount first");
+    stays(&mut view, "p", "Open a shared folder first");
+    stays(&mut view, "a", "Open a shared folder first");
     view.take_orders();
     press(&mut view, "l");
     let orders = view.take_orders();

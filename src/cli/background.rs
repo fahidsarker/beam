@@ -12,8 +12,7 @@ use tokio::time::sleep;
 
 use super::config::{is_same, other_file};
 use super::peers::as_json;
-use super::receive::describe_approval;
-use super::{ago, count, mount, print_json, readable_size, serve};
+use super::{ago, count, inbox, print_json, readable_size, share};
 use crate::config::{Config, Home, Size};
 use crate::control;
 use crate::db::Peer;
@@ -193,7 +192,7 @@ pub async fn status(home: &Home, json: bool) -> Result<()> {
                 "bytes": used,
             },
             "approvals": approvals,
-            "mounts": config.mounts.iter().map(mount::as_json).collect::<Vec<_>>(),
+            "mounts": config.mounts.iter().map(share::as_json).collect::<Vec<_>>(),
             "serving": { "on": config.encryption && !served.is_empty(), "peers": served },
             "peers": peers?,
         }));
@@ -227,14 +226,14 @@ pub async fn status(home: &Home, json: bool) -> Result<()> {
         }
     );
     for (n, approval) in approvals.iter().enumerate() {
-        let label = if n == 0 { "Receiving:" } else { "" };
-        println!("{label:<11} {}", describe_approval(approval));
+        let label = if n == 0 { "Inbox:" } else { "" };
+        println!("{label:<11} {}", inbox::describe(approval));
     }
-    for (n, (mount, peers)) in mount::by_folder(&config.mounts).iter().enumerate() {
-        let label = if n == 0 { "Mounts:" } else { "" };
-        println!("{label:<11} {}", mount::describe(mount, peers));
+    for (n, (mount, peers)) in share::by_folder(&config.mounts).iter().enumerate() {
+        let label = if n == 0 { "Shared:" } else { "" };
+        println!("{label:<11} {}", share::describe(mount, peers));
     }
-    println!("Serving:    {}", serve::state(config, &served));
+    println!("Access:     {}", share::access(config, db)?);
     let peers = db.peers()?;
     if peers.is_empty() {
         println!("Peers:      none yet. Add one with: beam pair");

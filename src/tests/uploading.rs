@@ -200,8 +200,8 @@ async fn an_upload_that_may_not_go_on_leaves_nothing_behind() {
     // What happens after the first piece, or after the offer.
     for start in [true, false] {
         for (change, expected) in [
-            ("serve off", FileProblem::NotServed),
-            ("unmount", FileProblem::NoMount),
+            ("share pause", FileProblem::NotServed),
+            ("share remove", FileProblem::NoMount),
             ("another folder", FileProblem::NoMount),
             ("read-only", FileProblem::ReadOnly),
         ] {
@@ -211,8 +211,8 @@ async fn an_upload_that_may_not_go_on_leaves_nothing_behind() {
                 slow.half(0).await.unwrap();
             }
             match change {
-                "serve off" => drop(a.node().db.stop_serving(&[]).unwrap()),
-                "unmount" => a.unmount("b", &["files"]).await.unwrap(),
+                "share pause" => drop(a.node().db.stop_serving(&[]).unwrap()),
+                "share remove" => a.unmount("b", &["files"]).await.unwrap(),
                 "another folder" => a.mount("files", &elsewhere, "").await,
                 _ => a.mount("files", shared, ":ro").await,
             }

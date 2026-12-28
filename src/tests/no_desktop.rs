@@ -8,7 +8,7 @@ use tokio::time::sleep;
 use super::transfers::{into_folder, to_clipboard, write};
 use super::{QUIET, TestDevice, eventually};
 use crate::cli::clipboard::{self, Action};
-use crate::cli::{history, receive};
+use crate::cli::{history, inbox, receive};
 use crate::clipboard::Content;
 use crate::control::{Ask, Checked};
 
@@ -26,7 +26,7 @@ async fn only_what_needs_the_clipboard_is_refused_with_the_reason() {
     assert!(!b.node().db.switches().unwrap().clipboard);
     let error = receive::start(&b.home, to_clipboard()).await.err();
     assert_eq!(error.unwrap().to_string(), REASON);
-    let approve = |clipboard| receive::approve(&b.home, None, clipboard, vec!["a".into()]);
+    let approve = |clipboard| inbox::on(&b.home, None, clipboard, vec!["a".into()]);
     assert_eq!(approve(true).await.unwrap_err().to_string(), REASON);
     assert!(b.node().db.approvals().unwrap().is_empty());
 

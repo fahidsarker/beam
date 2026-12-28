@@ -1,4 +1,4 @@
-//! `beam receive --auto-approve-from`.
+//! `beam inbox`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,7 +9,7 @@ use tokio::time::sleep;
 use super::requests::Forged;
 use super::transfers::{into_folder, large, to_clipboard, write};
 use super::{QUIET, TestDevice, eventually};
-use crate::cli::receive::approve;
+use crate::cli::inbox;
 use crate::cli::send::inbox::deliver;
 use crate::client::Link;
 use crate::clipboard::Content;
@@ -19,11 +19,11 @@ use crate::receiving::Options;
 use crate::util::now_ms;
 
 impl TestDevice {
-    /// Runs `beam receive --auto-approve-from a`, which has to end by itself.
+    /// Runs `beam inbox on --from a`, which has to end by itself.
     async fn approve_a(&self, folder: Option<&Path>, clipboard: bool) {
         let folder = folder.map(PathBuf::from);
-        let peers = vec!["a".into()];
-        approve(&self.home, folder, clipboard, peers).await.unwrap();
+        let on = inbox::on(&self.home, folder, clipboard, vec!["a".into()]);
+        on.await.unwrap();
     }
 
     async fn refusal(&self, content: Content) -> String {
@@ -37,7 +37,7 @@ async fn pair(settings: &[(&str, &str)]) -> (TestDevice, TestDevice, TempDir, Pa
     let b = TestDevice::start_plain("b", settings).await;
     a.pair_with(&b).await;
     let temp = tempdir().unwrap();
-    let inbox = temp.path().join("inbox");
+    let inbox = fs::canonicalize(temp.path()).unwrap().join("inbox");
     fs::create_dir(&inbox).unwrap();
     (a, b, temp, inbox)
 }
@@ -112,9 +112,19 @@ async fn only_approved_peers_can_send() {
     assert!(names(&inbox).is_empty());
 
     let peers = vec!["c".into(), "nobody".into()];
-    let error = approve(&b.home, None, true, peers).await.unwrap_err();
+    let error = inbox::on(&b.home, None, true, peers).await.unwrap_err();
     assert!(error.to_string().contains("no peer named nobody"));
     assert!(b.node().db.approvals().unwrap().is_empty());
+
+    // Several in one command, and naming one twice changes nothing.
+    let peers = ["c", "a", "c"].map(String::from).to_vec();
+    let on = inbox::on(&b.home, Some(inbox.clone()), false, peers);
+    on.await.unwrap();
+    assert_eq!(b.node().db.approvals().unwrap().len(), 2);
+    for device in [&a, &c] {
+        device.send("b", Content::text("x")).await.unwrap();
+    }
+    assert_eq!(names(&inbox).len(), 2);
 }
 
 #[tokio::test]
@@ -131,7 +141,7 @@ async fn a_folder_that_cannot_be_used_is_explained() {
     fs::create_dir(&locked).unwrap();
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
     let peers = vec!["a".into()];
-    let result = approve(&b.home, Some(locked.clone()), false, peers).await;
+    let result = inbox::on(&b.home, Some(locked.clone()), false, peers).await;
     let error = result.unwrap_err().to_string();
     assert!(error.contains("may not save files in"), "{error}");
     assert!(
@@ -194,8 +204,8 @@ async fn items_accepted_for_the_same_open_receive_find_another_place() {
     let c = TestDevice::start_plain("c", &[]).await;
     c.pair_with(&b).await;
     let folder = Some(inbox.clone());
-    let peers = vec!["c".into()];
-    approve(&b.home, folder, false, peers).await.unwrap();
+    let on = inbox::on(&b.home, folder, false, vec!["c".into()]);
+    on.await.unwrap();
     let open = temp.path().join("open");
     fs::create_dir(&open).unwrap();
     let _receiving = b.receive(into_folder(&open)).await;

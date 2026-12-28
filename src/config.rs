@@ -182,7 +182,8 @@ impl Mount {
         check_name(peer)?;
         let example = || {
             format!(
-                "\"{text}\" is not a mount. Write it like images:/path/to/folder, or with :ro at the end"
+                "\"{text}\" is not a folder with a name. Write it like images:/path/to/folder, or with \
+                 :ro at the end"
             )
         };
         let (name, folder) = text.split_once(':').with_context(example)?;
@@ -344,11 +345,11 @@ impl Config {
             let Mount { peer, name, .. } = mount;
             ensure!(
                 !self.mounts[..n].iter().any(|other| other.is(peer, name)),
-                "there are two mounts called {name} for {peer}"
+                "there are two shared folders called {name} for {peer}"
             );
             ensure!(
                 mount.folder.is_absolute(),
-                "the folder of the mount {peer}/{name} needs its whole path, like /path/to/folder"
+                "the shared folder {peer}/{name} needs its whole path, like /path/to/folder"
             );
         }
         ensure!(self.max_item_size.0 > 0, "max_item_size can't be 0");
@@ -406,8 +407,8 @@ impl Config {
     pub fn set(home: &Home, key: &str, value: &str) -> Result<()> {
         ensure!(
             key != MOUNTS,
-            "mounts are changed with `beam mount <name>:<folder> --to <peer>` and `beam unmount \
-             <name> --from <peer>`"
+            "shared folders are changed with `beam share <name>:<folder> --to <peer>` and `beam \
+             share remove <name> --from <peer>`"
         );
         let current = toml_edit::ser::to_document(&Self::load(home)?)?;
         let Some(old) = current.get(key).and_then(Item::as_value) else {
@@ -476,8 +477,8 @@ impl Config {
         let left: Vec<_> = left.map(|mount| &*mount.name).collect();
         ensure!(
             left.is_empty(),
-            "there are still mounts for another device called {name}. Remove them first with: beam \
-             unmount {} --from {name}",
+            "there are still shared folders for another device called {name}. Remove them first \
+             with: beam share remove {} --from {name}",
             left.join(" ")
         );
         Ok(())
@@ -660,8 +661,8 @@ public_urls = []
 encryption = {encryption}
 
 # Folders that peers can use, like "laptop/images:/path/to/folder:ro", with one entry for each peer.
-# Without :ro, the peer can also change what is in the folder. `beam mount` changes this list, and
-# `beam serve` chooses the peers that have access.
+# Without :ro, the peer can also change what is in the folder. `beam share` changes this list, and
+# chooses the peers that have access.
 mounts = []
 
 # The largest item to sync, or to receive on the clipboard. Files sent into a folder have no limit.
@@ -913,7 +914,7 @@ mod tests {
         assert_eq!(rename(before, "p", "p"), before);
         Config::check_no_mounts_left(&home, "q").unwrap();
         let error = Config::check_no_mounts_left(&home, "p").unwrap_err();
-        let hint = "beam unmount a b --from p";
+        let hint = "beam share remove a b --from p";
         assert!(error.to_string().contains(hint), "{error}");
     }
 
@@ -921,11 +922,14 @@ mod tests {
     fn mounts_with_mistakes_are_refused() {
         let (_temp, home) = home();
         for (list, problem) in [
-            (r#"["b/a:/x", "b/a:/y"]"#, "two mounts called a for b"),
+            (
+                r#"["b/a:/x", "b/a:/y"]"#,
+                "two shared folders called a for b",
+            ),
             (r#"["b/a:x"]"#, "whole path"),
             (r#"["b/A:/x"]"#, "can't be used as a name"),
             (r#"["B/a:/x"]"#, "can't be used as a name"),
-            (r#"["b/x"]"#, "is not a mount"),
+            (r#"["b/x"]"#, "is not a folder with a name"),
             // How they were written before each one was for one peer.
             (r#"["a:/x/y:ro"]"#, "\"a:/x/y:ro\" doesn't say which peer"),
             (r#"["a:/x"]"#, "like laptop/images:/path/to/folder:ro"),
@@ -939,7 +943,7 @@ mod tests {
         fs::write(home.config(), list).unwrap();
         assert_eq!(Config::load(&home).unwrap().mounts.len(), 2);
         let error = Config::set(&home, "mounts", "a:/x").unwrap_err();
-        assert!(error.to_string().contains("beam mount"), "{error}");
+        assert!(error.to_string().contains("beam share"), "{error}");
     }
 
     #[test]

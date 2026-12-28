@@ -68,7 +68,7 @@ async fn check(home: &Home, name: Option<&str>, chosen: bool) -> Result<()> {
         return Ok(());
     };
     check_name(name)?;
-    // A device that was paired before keeps its mounts under the new name, so they may change.
+    // A device that was paired before keeps its shared folders under the new name, so they may change.
     refuse_other_file(home, chosen).await
 }
 
@@ -80,11 +80,11 @@ async fn finish(
     chosen: bool,
 ) -> Result<()> {
     let mut current = saved.name;
-    let mut problem = saved
-        .name_taken
-        .then(|| "You already have a peer with this device's name, or mounts for one".to_owned());
+    let mut problem = saved.name_taken.then(|| {
+        "You already have a peer with this device's name, or shared folders for one".to_owned()
+    });
     if let Some(name) = name {
-        // Only fails if another peer has the name, or left mounts there. Pairing the same one again is
+        // Only fails if another peer has the name, or left shared folders there. Pairing the same one again is
         // fine.
         problem = match rename(home, db, &current, &name).await {
             Ok(()) => {

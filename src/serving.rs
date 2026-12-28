@@ -1,5 +1,5 @@
 //! Mounts: folders that peers may use. Each one is for one peer, which also needs access from
-//! `beam serve`.
+//! `beam share`.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -151,7 +151,7 @@ impl Serving {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Checked for every request, so that `beam serve off` applies at once.
+    /// Checked for every request, so that `beam share pause` applies at once.
     fn check_access(&self, peer: &Peer) -> Result<(), FileProblem> {
         if !self.node.config.encryption {
             return Err(FileProblem::EncryptionOff);
@@ -306,7 +306,7 @@ impl Serving {
         let (mount, root, inside) = self.locate(peer, path)?;
         writable(&mount)?;
         let Some(inside) = inside else {
-            let reason = "a mount can only be changed on the device that shares it";
+            let reason = "a shared folder can only be changed on the device that shares it";
             return Err(FileProblem::NotChanged(reason.into()));
         };
         let (folder, name) = inside.rsplit_once('/').unwrap_or(("", inside));
@@ -359,7 +359,7 @@ impl Serving {
         let (old, details) = self.find_to_remove(&own, peer, from)?;
         let new = self.find_to_change(&own, peer, to)?;
         if old.mount.name != new.mount.name {
-            let reason = "nothing can be moved from one mount to another";
+            let reason = "nothing can be moved from one shared folder to another";
             return Err(FileProblem::NotChanged(reason.into()));
         }
         if is_in(new.path.parent().unwrap_or(&new.path), &details) {
@@ -507,7 +507,7 @@ impl Serving {
         Ok((upload, target))
     }
 
-    /// Checked for every piece of an upload, so that `beam serve off` and `beam unmount` end it.
+    /// Checked for every piece of an upload, so that `beam share pause` and `beam share remove` end it.
     pub fn check_upload(&self, upload: &Upload) -> Result<(), FileProblem> {
         self.check_access(&upload.peer)?;
         writable(&self.current(&upload.peer, &upload.mount)?)

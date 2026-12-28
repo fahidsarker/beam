@@ -1,4 +1,4 @@
-//! `beam mount`, `beam serve` and `beam fetch`.
+//! `beam share` and `beam fetch`.
 
 use std::fs;
 use std::future::pending;
@@ -16,7 +16,7 @@ use super::requests::Forged;
 use super::transfers::{large, write};
 use super::{TestDevice, describe};
 use crate::cli::send::Progress;
-use crate::cli::{fetch, mount};
+use crate::cli::{fetch, share};
 use crate::client::{CallError, Folder};
 use crate::config::{Config, Mount};
 use crate::content::files::contents;
@@ -27,7 +27,7 @@ use crate::health::Access;
 use crate::protocol::*;
 
 impl TestDevice {
-    /// Runs `beam mount` for `b`.
+    /// Runs `beam share` for `b`.
     pub async fn mount(&self, name: &str, folder: &Path, options: &str) {
         self.mount_for("b", name, folder, options).await;
     }
@@ -38,21 +38,21 @@ impl TestDevice {
     }
 
     pub async fn try_mount(&self, peer: &str, mount: &str) -> Result<()> {
-        let to = mount::To {
+        let to = share::To {
             to: Some(vec![peer.into()]),
             all_peers: false,
         };
-        mount::add(&self.home, &[mount.into()], to, false).await
+        share::add(&self.home, &[mount.into()], to, false).await
     }
 
-    /// Runs `beam unmount`.
+    /// Runs `beam share remove`.
     pub async fn unmount(&self, peer: &str, names: &[&str]) -> Result<()> {
         let names: Vec<_> = names.iter().map(|name| name.to_string()).collect();
-        let from = mount::From {
+        let from = share::From {
             from: Some(vec![peer.into()]),
             all_peers: false,
         };
-        mount::remove(&self.home, &names, from, false).await
+        share::remove(&self.home, &names, from, false).await
     }
 
     pub fn serve_to(&self, peer: &str) {
@@ -111,8 +111,8 @@ pub async fn setup() -> Setup {
     let real = fs::canonicalize(temp.path()).unwrap();
     let [shared, output] = ["shared", "output"].map(|name| real.join(name));
     fs::create_dir(&shared).unwrap();
+    // The first one also gives access.
     a.mount("files", &shared, ":ro").await;
-    a.serve_to("b");
     Setup {
         a,
         b,
@@ -408,7 +408,7 @@ async fn only_served_peers_have_access_and_others_learn_nothing() {
         let error = device.fetch("files/a.txt", &setup.output, false).await;
         let error = error.err().unwrap();
         let error = fetch::explain(device.node(), &device.peer("a"), error).to_string();
-        let command = format!("beam serve on {}", device.node().config.name);
+        let command = format!("beam share resume {}", device.node().config.name);
         assert!(error.contains(&command), "{error}");
     };
     is_refused(&c).await;
@@ -748,7 +748,7 @@ async fn the_background_program_checks_every_mount() {
     let error = a.try_mount("b", "x:/no/such/folder").await;
     assert!(error.unwrap_err().to_string().contains("has to exist"));
     let error = a.unmount("b", &["usb", "x"]).await;
-    assert!(error.unwrap_err().to_string().contains("beam mount"));
+    assert!(error.unwrap_err().to_string().contains("beam share"));
     assert_eq!(Config::load(&a.home).unwrap().mounts.len(), 3);
 }
 
@@ -764,7 +764,8 @@ async fn each_peer_only_has_its_own_mounts() {
     write(&other, "c.txt", "for c");
     a.mount_for("c", "files", &other, "").await;
     a.mount_for("c", "secret", &other, ":ro").await;
-    // A mount alone gives no access.
+    // Without access, they are of no use.
+    a.node().db.stop_serving(&["c".into()]).unwrap();
     for path in ["", "files", "secret", "gone"] {
         assert_eq!(c.problem(path).await, FileProblem::NotServed);
     }
@@ -791,6 +792,72 @@ async fn each_peer_only_has_its_own_mounts() {
         let start = b.client().read_start(&at, path).await;
         assert_eq!(problem(start), FileProblem::NoMount, "{path}");
     }
+}
+
+#[tokio::test]
+async fn only_the_first_folder_of_a_peer_gives_access() {
+    let setup = setup().await;
+    let (a, b) = (&setup.a, &setup.b);
+    let c = TestDevice::start_plain("c", &[]).await;
+    a.pair_with(&c).await;
+    let served = || a.node().db.served().unwrap();
+    assert_eq!(served(), ["b"]);
+    let pause = |peer: &str| a.node().db.stop_serving(&[peer.into()]).unwrap();
+    let share = async |names: &[&str], peers: &[&str]| {
+        let folder = setup.shared.display();
+        let folders: Vec<_> = names.iter().map(|n| format!("{n}:{folder}:ro")).collect();
+        let to = share::To {
+            to: Some(peers.iter().map(ToString::to_string).collect()),
+            all_peers: false,
+        };
+        share::add(&a.home, &folders, to, false).await.unwrap();
+    };
+
+    // Neither another folder nor replacing the only one ends a pause.
+    pause("b");
+    a.mount("files", &setup.shared, "").await;
+    assert!(served().is_empty());
+    // One is new, and one is paused. All of the first folders can be used.
+    share(&["x", "y"], &["b", "c"]).await;
+    assert_eq!(served(), ["c"]);
+    assert_eq!(c.names("").await, ["x", "y"]);
+    assert_eq!(b.problem("files").await, FileProblem::NotServed);
+
+    // With access, the next folder can be used at once, also if there was none left.
+    share(&["z"], &["c"]).await;
+    a.unmount("c", &["x", "y", "z"]).await.unwrap();
+    assert!(c.names("").await.is_empty());
+    share(&["x"], &["c"]).await;
+    assert_eq!(c.names("").await, ["x"]);
+}
+
+#[tokio::test]
+async fn sharing_gives_no_access_if_it_would_not_work() {
+    let a = TestDevice::start_plain("a", &[]).await;
+    let b = TestDevice::start_plain("b", &[]).await;
+    a.pair_with(&b).await;
+    let temp = tempdir().unwrap();
+    let folders = [format!("x:{}", temp.path().display())];
+    let to = || share::To {
+        to: Some(vec!["b".into()]),
+        all_peers: false,
+    };
+    let served = || a.node().db.served().unwrap();
+
+    // The running beam uses another settings file, which it can't be told about.
+    let other = a.home.dir().join("other.toml");
+    let home = a.home.clone().with_config(&other).unwrap();
+    let error = share::add(&home, &folders, to(), false).await;
+    let error = error.unwrap_err().to_string();
+    assert!(error.contains("Nothing was changed"), "{error}");
+    share::add(&home, &folders, to(), true).await.unwrap();
+    assert_eq!(Config::load(&home).unwrap().mounts.len(), 1);
+    assert!(served().is_empty());
+
+    Config::set(&a.home, "encryption", "off").unwrap();
+    share::add(&a.home, &folders, to(), false).await.unwrap();
+    assert_eq!(Config::load(&a.home).unwrap().mounts.len(), 1);
+    assert!(served().is_empty());
 }
 
 #[tokio::test]

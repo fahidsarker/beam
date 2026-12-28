@@ -1,4 +1,4 @@
-//! Sends into a folder in a mount of a peer.
+//! Sends into a shared folder of a peer.
 
 use std::fs;
 use std::io::{IsTerminal, stdin, stdout};
@@ -11,7 +11,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use super::{Progress, in_thread, pack, show_until_stopped, title};
 use crate::cli::browse;
-use crate::cli::fetch::{self, plain};
+use crate::cli::fetch;
 use crate::cli::receive::describe;
 use crate::cli::screen::clean;
 use crate::client::{CallError, Client, Payload};
@@ -21,20 +21,20 @@ use crate::node::Node;
 use crate::protocol::{FileProblem, MAX_UPLOADS, Part, UploadItem, UploadOffer};
 use crate::util::random;
 
-/// With an empty `path`, the user chooses the folder in the terminal.
+/// Without a folder, the user chooses it in the terminal.
 pub async fn run(
     node: Arc<Node>,
     peer: Peer,
-    path: &str,
+    folder: Option<String>,
     paths: Vec<PathBuf>,
     force: bool,
 ) -> Result<()> {
-    let mut folder = plain(path)?;
     let client = Arc::new(Client::new(node.clone())?);
-    let is_picked = folder.is_empty();
-    if is_picked {
-        folder = pick(&node, &client, &peer, &paths).await?;
-    }
+    let is_picked = folder.is_none();
+    let folder = match folder {
+        Some(folder) => folder,
+        None => pick(&node, &client, &peer, &paths).await?,
+    };
     let progress = Progress::default();
     let mut stop = pin!(show_until_stopped(&progress));
     // Only now, because files that change after this are refused.
@@ -70,16 +70,16 @@ async fn pick(
     ensure!(
         stdin().is_terminal() && stdout().is_terminal(),
         "choosing a folder needs a terminal. Name the folder too, like --to {name}:videos. See \
-         what {name} has with: beam fetch {name}:"
+         what {name} has with: beam ls {name}"
     );
-    let mounts = client.list_folder(peer, "").await;
-    let mounts = mounts.map_err(|error| explain(node, peer, error))?;
+    let shared = client.list_folder(peer, "").await;
+    let shared = shared.map_err(|error| explain(node, peer, error))?;
     ensure!(
-        !mounts.entries.is_empty(),
-        "{name} has no mounts for this device to send into. Add one on it, like this:\n  beam mount \
+        !shared.entries.is_empty(),
+        "{name} shares no folders with this device. Share one on it, like this:\n  beam share \
          videos:~/Movies --to {}\n{}",
         node.config.name,
-        or_inbox(name)
+        or_device(name)
     );
     let picked = browse::pick(node.clone(), client.clone(), peer.clone(), title(paths)).await?;
     picked.context("no folder was chosen, so nothing was sent")
@@ -94,14 +94,17 @@ fn explain(node: &Node, peer: &Peer, error: impl Into<anyhow::Error>) -> anyhow:
     );
     let error = fetch::explain(node, peer, error);
     if is_not_served {
-        return anyhow!("{error}\n{}", or_inbox(&peer.name));
+        return anyhow!("{error}\n{}", or_device(&peer.name));
     }
     error
 }
 
-/// What works without any mount.
-fn or_inbox(name: &str) -> String {
-    format!("Or use --to {name} --inbox, which works while {name} runs `beam receive <folder>`")
+/// What works without any shared folder.
+fn or_device(name: &str) -> String {
+    format!(
+        "Or send to {name} itself, with only --to {name}. That works while it runs `beam receive \
+         <folder>`"
+    )
 }
 
 pub struct Uploaded {

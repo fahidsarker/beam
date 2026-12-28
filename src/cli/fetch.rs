@@ -5,26 +5,26 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Result, anyhow, bail, ensure};
 use clap::Args;
 
-use super::mount::example;
+use super::count;
 use super::receive::describe;
 use super::screen::clean;
 use super::send::{Progress, show_until_stopped};
-use super::{ago, count, readable_size};
-use crate::client::{CallError, Client, Folder, TOO_OLD};
+use super::share::example;
+use crate::client::{CallError, Client, TOO_OLD};
 use crate::config::Home;
 use crate::content::files::{ADD_FORCE, check_name_is_free, save_as};
 use crate::content::pipe::pipe;
 use crate::db::Peer;
 use crate::node::Node;
-use crate::protocol::{EntryKind, FileProblem};
+use crate::protocol::FileProblem;
 
 #[derive(Args)]
 pub struct Fetch {
-    /// The peer and what to download, like laptop:images/2026/photo.jpg. With a / at the end, or
-    /// only laptop: it lists what is there
+    /// The peer and the file or folder, like laptop:images/2026/photo.jpg. `beam ls` lists what is
+    /// there
     #[arg(value_name = "PEER:PATH")]
     from: String,
     /// Where to save it, instead of the current folder. It is created if it is missing
@@ -40,28 +40,27 @@ pub async fn run(home: &Home, fetch: Fetch) -> Result<()> {
         folder,
         force,
     } = fetch;
-    let (name, path) = split(&from, "laptop:images/photo.jpg")?;
     let node = Arc::new(Node::open(home)?);
-    let peer = node.db.peer_named(name)?;
-    let client = Client::new(node.clone())?;
-    let plain = plain(path)?;
-    if plain.is_empty() || path.ends_with('/') {
-        ensure!(
-            folder.is_none() && !force,
-            "with a / at the end or without a path, fetch only lists what is there. To download \
-             a folder, leave out the / at the end"
-        );
-        let listed = client.list_folder(&peer, &plain).await;
-        let listed = listed.map_err(|error| explain(&node, &peer, error))?;
-        if plain.is_empty() && listed.entries.is_empty() {
-            println!(
-                "{name} has no mounts for this device. Share a folder on it with:\n  {}",
-                example(&node.config.name)
-            );
-            return Ok(());
+    let (name, path) = from.split_once(':').unwrap_or((&from, ""));
+    let peer = match node.db.peer_named(name) {
+        Err(_) if !from.contains(':') => {
+            bail!("\"{from}\" has no peer in it. Write it like laptop:images/photo.jpg")
         }
-        return print_folder(&from, plain.is_empty(), listed);
+        peer => peer?,
+    };
+    let plain = plain(path)?;
+    if plain.is_empty() {
+        bail!(
+            "say what to download, like {name}:images/photo.jpg. To list what {name} shares, run: \
+             beam ls {name}"
+        );
     }
+    ensure!(
+        !path.ends_with('/'),
+        "leave out the / at the end to download the folder: beam fetch {name}:{plain}\nTo list \
+         what is in it, run: beam ls {name}:{plain}"
+    );
+    let client = Client::new(node.clone())?;
     let folder = std::path::absolute(folder.unwrap_or(".".into()))?;
     let progress = Progress::default();
     let stop = show_until_stopped(&progress);
@@ -78,13 +77,6 @@ pub async fn run(home: &Home, fetch: Fetch) -> Result<()> {
         );
     }
     Ok(())
-}
-
-/// Splits `peer:path`.
-pub fn split<'a>(place: &'a str, example: &str) -> Result<(&'a str, &'a str)> {
-    place
-        .split_once(':')
-        .with_context(|| format!("\"{place}\" has no peer in it. Write it like {example}"))
 }
 
 /// Leaves out what doesn't change where a path leads, like a second `/`.
@@ -153,43 +145,6 @@ pub async fn download(
     })
 }
 
-fn print_folder(place: &str, has_mounts: bool, listed: Folder) -> Result<()> {
-    let Folder {
-        mut entries, cut, ..
-    } = listed;
-    if entries.is_empty() {
-        println!("There is nothing in {place}");
-        return Ok(());
-    }
-    entries.sort_by(|a, b| a.name.cmp(&b.name));
-    for entry in entries {
-        let (size, mark) = match entry.kind {
-            EntryKind::Folder => (String::new(), "/"),
-            EntryKind::File => (readable_size(entry.size), ""),
-            EntryKind::Link => ("link".into(), ""),
-            EntryKind::Other => (String::new(), ""),
-        };
-        let note = match (entry.can_open, entry.read_only) {
-            (false, _) if has_mounts => " (unavailable, because its folder is gone)",
-            (false, _) => " (can't be opened)",
-            (true, true) => " (read-only)",
-            (true, false) => "",
-        };
-        let modified = match entry.modified {
-            0 => String::new(),
-            time => ago(Some(time)),
-        };
-        println!(
-            "{size:>8}  {modified:<16}  {}{mark}{note}",
-            clean(&entry.name)
-        );
-    }
-    if cut {
-        println!("There is more, but it is too much to list.");
-    }
-    Ok(())
-}
-
 /// Says what to do if a peer didn't do what was asked.
 pub fn explain(node: &Node, peer: &Peer, error: impl Into<anyhow::Error>) -> anyhow::Error {
     let error = match error.into().downcast() {
@@ -198,16 +153,18 @@ pub fn explain(node: &Node, peer: &Peer, error: impl Into<anyhow::Error>) -> any
     };
     let name = &peer.name;
     match error {
-        CallError::Files(FileProblem::NotServed) => anyhow!(
-            "{name} doesn't give this device access to its files. Run this on it, then try \
-             again:\n  beam serve on {}",
-            node.config.name
-        ),
-        CallError::Files(FileProblem::NoMount) => {
+        CallError::Files(FileProblem::NotServed) => {
+            let own = &node.config.name;
             anyhow!(
-                "{name} has no such mount for this device. See what it has with: beam fetch {name}:"
+                "{name} doesn't give this device access to its files. Run this on it, then try \
+                 again:\n  beam share resume {own}\nOr this, if it shares no folder with this \
+                 device yet:\n  {}",
+                example(own)
             )
         }
+        CallError::Files(FileProblem::NoMount) => anyhow!(
+            "{name} has no such shared folder for this device. See what it has with: beam ls {name}"
+        ),
         CallError::Files(problem @ FileProblem::Exists(_)) => {
             anyhow!("{name}: {}. {ADD_FORCE}", clean(&problem.to_string()))
         }

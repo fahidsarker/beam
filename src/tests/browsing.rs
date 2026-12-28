@@ -238,7 +238,7 @@ async fn read_only_and_missing_mounts_are_marked() {
     view.select("out").await;
     view.shows("Leads to /etc/hosts").await;
     view.press("d");
-    view.shows("This mount is read-only").await;
+    view.shows("This shared folder is read-only").await;
 }
 
 #[tokio::test]
@@ -276,7 +276,7 @@ async fn the_view_survives_changes_and_a_peer_that_goes_away() {
 
     view.setup.a.node().db.stop_serving(&["b".into()]).unwrap();
     refresh(&mut view);
-    view.shows("beam serve on b").await;
+    view.shows("beam share resume b").await;
 }
 
 #[tokio::test]
