@@ -207,7 +207,7 @@ impl Server {
     }
 
     /// Finds out what can take something sent by hand, or else what to answer. The user is waiting
-    /// for it, so the battery and `beam clipboard pause` don't matter.
+    /// for it, so the battery and `beam clip pause` don't matter.
     fn choose_place(&self, peer: &Peer, offer: &Offer) -> Result<Result<Place, Answer>, Refusal> {
         let deny = |reason: &str| {
             Ok(Err(Answer::Deny {

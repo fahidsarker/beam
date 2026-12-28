@@ -120,7 +120,7 @@ const HISTORY_SIZE: u64 = 250_000_000;
 pub struct Switches {
     /// Whether what is copied here is synced.
     pub clipboard: bool,
-    /// Set by `beam clipboard pause`.
+    /// Set by `beam clip pause`.
     pub paused: bool,
     pub history: bool,
     /// The most content the history may hold, in bytes.

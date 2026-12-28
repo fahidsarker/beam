@@ -13,7 +13,7 @@ use crate::clipboard::Content;
 use crate::control::{Ask, Checked};
 
 impl TestDevice {
-    /// Runs `beam clipboard on` or `off`.
+    /// Runs `beam clip on` or `off`.
     async fn switch(&self, on: bool) {
         assert!(
             clipboard::switch(&self.home, self.node(), on)

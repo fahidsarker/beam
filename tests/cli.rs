@@ -39,7 +39,7 @@ fn reading_works_while_beam_is_stopped() {
     assert_eq!(succeeds(home, &["config", "get", "unsent_days"]), "7\n");
     // Both are off until the user turns them on.
     let status = succeeds(home, &["status"]);
-    assert!(status.contains("not synced. Turn that on with: beam clipboard on"));
+    assert!(status.contains("not synced. Turn that on with: beam clip on"));
     assert!(status.contains("History:    off\n"), "{status}");
 }
 
@@ -87,22 +87,22 @@ fn clipboard_sync_can_be_changed_while_beam_is_stopped() {
     let temp = tempfile::tempdir().unwrap();
     let home = &temp.path().join("home");
     for command in ["pause", "sync"] {
-        assert!(fails(home, &["clipboard", command]).contains("beam clipboard on"));
+        assert!(fails(home, &["clip", command]).contains("beam clip on"));
     }
-    assert!(succeeds(home, &["clipboard", "on"]).contains("beam start"));
-    assert!(succeeds(home, &["clipboard"]).contains("Clipboard:  synced"));
-    assert!(fails(home, &["clipboard", "sync", "nobody"]).contains("beam peers"));
-    assert!(fails(home, &["clipboard", "sync"]).contains("beam start"));
+    assert!(succeeds(home, &["clip", "on"]).contains("beam start"));
+    assert!(succeeds(home, &["clip"]).contains("Clipboard:  synced"));
+    assert!(fails(home, &["clip", "sync", "nobody"]).contains("beam peers"));
+    assert!(fails(home, &["clip", "sync"]).contains("beam start"));
 
-    assert!(succeeds(home, &["clipboard", "pause"]).contains("not sent later either"));
+    assert!(succeeds(home, &["clip", "pause"]).contains("not sent later either"));
     assert!(succeeds(home, &["status"]).contains("paused"));
-    assert!(fails(home, &["clipboard", "sync"]).contains("beam clipboard resume"));
-    assert!(succeeds(home, &["clipboard", "resume"]).contains("Syncing again"));
+    assert!(fails(home, &["clip", "sync"]).contains("beam clip resume"));
+    assert!(succeeds(home, &["clip", "resume"]).contains("Syncing again"));
     assert!(!succeeds(home, &["status"]).contains("paused"));
-    assert!(fails(home, &["clipboard", "resume"]).contains("isn't paused"));
-    succeeds(home, &["history", "on"]);
-    assert!(succeeds(home, &["clipboard", "pause"]).contains("sent afterwards"));
-    assert!(succeeds(home, &["clipboard", "off"]).contains("isn't synced any more"));
+    assert!(fails(home, &["clip", "resume"]).contains("isn't paused"));
+    succeeds(home, &["clip", "history", "on"]);
+    assert!(succeeds(home, &["clip", "pause"]).contains("sent afterwards"));
+    assert!(succeeds(home, &["clip", "off"]).contains("isn't synced any more"));
 
     std::fs::write(home.join("content/stray"), "left over").unwrap();
     assert!(succeeds(home, &["cleanup"]).contains("removed 1 stray file."));
@@ -113,19 +113,28 @@ fn clipboard_sync_can_be_changed_while_beam_is_stopped() {
 fn the_history_can_be_changed_while_beam_is_stopped() {
     let temp = tempfile::tempdir().unwrap();
     let home = &temp.path().join("home");
-    assert!(succeeds(home, &["history"]).contains("beam history on"));
-    assert!(succeeds(home, &["history", "on"]).contains("up to 250MB"));
-    assert!(succeeds(home, &["history"]).contains("Nothing to show yet"));
-    assert!(succeeds(home, &["history", "--status", "waiting"]).contains("Nothing to show yet"));
-    assert!(fails(home, &["history", "--peer", "nobody"]).contains("beam peers"));
-    assert!(succeeds(home, &["history", "on", "--size", "1GB"]).contains("up to 1GB"));
+    assert!(succeeds(home, &["clip", "history"]).contains("beam clip history on"));
+    assert!(succeeds(home, &["clip", "history", "on"]).contains("up to 250MB"));
+    assert!(succeeds(home, &["clip", "history"]).contains("Nothing to show yet"));
+    assert!(
+        succeeds(home, &["clip", "history", "--status", "waiting"]).contains("Nothing to show yet")
+    );
+    assert!(fails(home, &["clip", "history", "--peer", "nobody"]).contains("beam peers"));
+    assert!(succeeds(home, &["clip", "history", "on", "--size", "1GB"]).contains("up to 1GB"));
     // Turning it on again keeps the size.
-    assert!(succeeds(home, &["history", "on"]).contains("up to 1GB"));
-    assert!(fails(home, &["history", "on", "--size", "0B"]).contains("beam history off"));
+    assert!(succeeds(home, &["clip", "history", "on"]).contains("up to 1GB"));
+    assert!(
+        fails(home, &["clip", "history", "on", "--size", "0B"]).contains("beam clip history off")
+    );
     assert!(succeeds(home, &["status"]).contains("on, 0 entries, 0B of 1GB"));
-    assert!(fails(home, &["history", "clear"]).contains("--yes"));
-    assert!(succeeds(home, &["history", "clear", "--yes"]).contains("Deleted 0 entries"));
-    assert!(succeeds(home, &["history", "off"]).contains("Nothing new is kept"));
+    // The options are only for listing.
+    let error = fails(home, &["clip", "history", "on", "--peer", "x"]);
+    assert!(error.contains("unexpected argument '--peer'"), "{error}");
+    let error = fails(home, &["clip", "history", "--peer", "x", "on"]);
+    assert!(error.contains("cannot be used"), "{error}");
+    assert!(fails(home, &["clip", "history", "clear"]).contains("--yes"));
+    assert!(succeeds(home, &["clip", "history", "clear", "--yes"]).contains("Deleted 0 entries"));
+    assert!(succeeds(home, &["clip", "history", "off"]).contains("Nothing new is kept"));
 }
 
 #[test]
@@ -190,7 +199,7 @@ fn lists_can_be_printed_as_json() {
     assert!(status["running"].is_null() && status["peers"].as_array().unwrap().is_empty());
     assert_eq!(json(&["config", "--json"])["port"], 7568);
     assert_eq!(json(&["peers", "--json"]), serde_json::json!([]));
-    assert_eq!(json(&["history", "--json"]), serde_json::json!([]));
+    assert_eq!(json(&["clip", "history", "--json"]), serde_json::json!([]));
     let approvals = json(&["receive", "--list", "--json"]);
     assert_eq!(approvals, serde_json::json!([]));
 
@@ -263,12 +272,30 @@ fn sending_and_receiving_explain_what_is_missing() {
         let error = fails(home, arguments);
         assert!(error.contains(expected), "{arguments:?}: {error}");
     }
-    // It is part of `send` now, and nothing else is meant.
-    let error = fails(home, &["upload", "photo.jpg", "x:docs"]);
-    assert!(
-        error.contains("no command or peer called \"upload\"") && !error.contains("Did you mean"),
-        "{error}"
-    );
+}
+
+#[test]
+fn commands_that_moved_are_gone() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = &temp.path().join("home");
+    for (arguments, suggestion) in [
+        (&["upload", "photo.jpg", "x:docs"][..], None),
+        (&["history"], None),
+        (&["history", "on"], None),
+        (&["clipboard", "on"], Some("Did you mean `beam clip`?")),
+    ] {
+        let error = fails(home, arguments);
+        let gone = format!("no command or peer called \"{}\"", arguments[0]);
+        assert!(error.contains(&gone), "{arguments:?}: {error}");
+        match suggestion {
+            Some(suggestion) => assert!(error.contains(suggestion), "{arguments:?}: {error}"),
+            None => assert!(!error.contains("Did you mean"), "{arguments:?}: {error}"),
+        }
+    }
+    // None of them turned anything on.
+    let status = succeeds(home, &["status"]);
+    assert!(status.contains("not synced"), "{status}");
+    assert!(status.contains("History:    off\n"), "{status}");
 }
 
 #[test]

@@ -617,7 +617,7 @@ max_item_size = "{max_item_size}"
 max_concurrent_peers = {max_concurrent_peers}
 
 # When to try again after failing to send a copy. After the last one it is dropped, unless
-# `beam history` is on: then the device gets it once it is back.
+# `beam clip history` is on: then the device gets it once it is back.
 retry_delays_seconds = {retry_delays_seconds:?}
 
 # When to try again after a device declined an item, if it doesn't say sooner that it is ready.
@@ -636,7 +636,7 @@ poll_interval_ms = {poll_interval_ms}
 replay_interval_ms = {replay_interval_ms}
 replay_pause_seconds = {replay_pause_seconds}
 
-# With `beam history` on, how long to keep copies for a device that is away.
+# With `beam clip history` on, how long to keep copies for a device that is away.
 unsent_days = {unsent_days}
 "#,
         name = config.name,

@@ -1,8 +1,9 @@
-//! `clipboard`: syncing what is copied, which is off until the user turns it on.
+//! `clip`: syncing what is copied, which is off until the user turns it on.
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::Subcommand;
 
+use super::history::{self, History};
 use crate::clipboard::{Clipboard, SystemClipboard};
 use crate::config::Home;
 use crate::control::{Ask, Connection, Contacted};
@@ -22,8 +23,10 @@ pub enum Action {
     },
     /// Stop syncing for now
     Pause,
-    /// Continue after `beam clipboard pause`
+    /// Continue after `beam clip pause`
     Resume,
+    /// Choose something from the history to copy it again
+    History(History),
 }
 
 const NOT_RUNNING: &str = "beam isn't running. Start it with: beam start";
@@ -37,14 +40,15 @@ pub async fn run(home: &Home, action: Option<Action>) -> Result<()> {
         Some(Action::Sync { peer }) => sync(home, &node, peer).await,
         Some(Action::Pause) => pause(&node),
         Some(Action::Resume) => resume(home, &node).await,
+        Some(Action::History(history)) => history::run(home, &node, history).await,
     }
 }
 
 pub fn state(switches: &Switches) -> &'static str {
     match (switches.clipboard, switches.paused) {
-        (false, _) => "not synced. Turn that on with: beam clipboard on",
+        (false, _) => "not synced. Turn that on with: beam clip on",
         (true, false) => "synced",
-        (true, true) => "sync is paused. Continue with: beam clipboard resume",
+        (true, true) => "sync is paused. Continue with: beam clip resume",
     }
 }
 
@@ -71,7 +75,7 @@ fn show_peers(peers: &[Peer]) {
         println!("With:       {on}");
     }
     if !off.is_empty() {
-        println!("Not with:   {off}. To change that, run there: beam clipboard on");
+        println!("Not with:   {off}. To change that, run there: beam clip on");
     }
 }
 
@@ -113,7 +117,7 @@ async fn turn(home: &Home, node: &Node, on: bool) -> Result<()> {
     println!("What you copy from now on is synced.");
     show_peers(&node.db.peers()?);
     if node.db.switches()?.paused {
-        println!("It is paused though. Continue with: beam clipboard resume");
+        println!("It is paused though. Continue with: beam clip resume");
     }
     if !is_running {
         println!("{NOT_RUNNING}");
@@ -124,7 +128,7 @@ async fn turn(home: &Home, node: &Node, on: bool) -> Result<()> {
 fn ensure_on(switches: &Switches) -> Result<()> {
     ensure!(
         switches.clipboard,
-        "the clipboard isn't synced. Turn that on with: beam clipboard on"
+        "the clipboard isn't synced. Turn that on with: beam clip on"
     );
     Ok(())
 }
@@ -138,7 +142,7 @@ async fn sync(home: &Home, node: &Node, peer: Option<String>) -> Result<()> {
     ensure_on(&switches)?;
     ensure!(
         !switches.paused,
-        "syncing is paused. Continue with: beam clipboard resume"
+        "syncing is paused. Continue with: beam clip resume"
     );
     let contacted = contact(home, peer).await?.context(NOT_RUNNING)?;
     if contacted.is_empty() {
@@ -157,7 +161,7 @@ fn pause(node: &Node) -> Result<()> {
     let switches = node.db.switches()?;
     ensure_on(&switches)?;
     node.db.set_paused(true)?;
-    println!("Paused. Nothing you copy is synced until you run: beam clipboard resume");
+    println!("Paused. Nothing you copy is synced until you run: beam clip resume");
     if switches.history {
         println!("What you copy until then is sent afterwards.");
     } else {

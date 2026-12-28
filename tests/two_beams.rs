@@ -216,17 +216,20 @@ fn two_beams_on_one_computer_send_to_each_other() {
 
     // Also after a restart, now with a history.
     b.stop();
-    b.succeeds(&["history", "on"]);
+    b.succeeds(&["clip", "history", "on"]);
     b.run();
     a.succeeds(&["send", "--text", "some secret words", "--to", "b"]);
     assert_eq!(
         fs::read(inbox.join("text.txt")).unwrap(),
         b"some secret words"
     );
-    let history = b.succeeds(&["history"]);
+    let history = b.succeeds(&["clip", "history"]);
     assert!(history.contains("from a"), "{history}");
     assert!(history.contains("some secret words"), "{history}");
-    assert!(a.succeeds(&["history"]).contains("There is no history"));
+    assert!(
+        a.succeeds(&["clip", "history"])
+            .contains("There is no history")
+    );
 
     let status: serde_json::Value =
         serde_json::from_str(&b.succeeds(&["status", "--json"])).unwrap();
@@ -1123,7 +1126,7 @@ mod linux {
 
         let reason = "no desktop session is running here";
         for command in [
-            &["clipboard", "on"][..],
+            &["clip", "on"][..],
             &["receive", "--clipboard"],
             &["receive", "--clipboard", "--auto-approve-from=a"],
             &["send", "--to", "a"],
@@ -1235,11 +1238,11 @@ mod linux {
         assert_eq!(fs::read(inbox.join("text.txt")).unwrap(), b"copied before");
         b.succeeds(&["receive", "--stop-from", "a"]);
         for beam in [&a, &b] {
-            beam.succeeds(&["clipboard", "on"]);
+            beam.succeeds(&["clip", "on"]);
         }
         for (beam, peer) in [(&a, "b"), (&b, "a")] {
             until("answer from the peer", || {
-                let shown = beam.succeeds(&["clipboard"]);
+                let shown = beam.succeeds(&["clip"]);
                 shown.contains(&format!("With:       {peer}"))
             });
         }

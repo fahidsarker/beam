@@ -123,13 +123,11 @@ enum Command {
     Fetch(fetch::Fetch),
     /// Look around in the mounts of a peer, and move files both ways. `beam <peer>` does the same
     Browse(browse::Browse),
-    /// Sync what you copy with your peers. Shows whether that is on
-    Clipboard {
+    /// Sync what you copy with your peers, and keep a history. Shows whether syncing is on
+    Clip {
         #[command(subcommand)]
         action: Option<clipboard::Action>,
     },
-    /// Choose something from the history to copy it again
-    History(history::History),
     /// Remove expired items and unneeded files now. This also happens every day
     Cleanup,
     /// List and change settings
@@ -218,8 +216,7 @@ pub fn run() -> Result<()> {
             Command::Serve { action } => serve::run(&home, action).await,
             Command::Fetch(fetch) => fetch::run(&home, fetch).await,
             Command::Browse(browse) => browse::run(&home, browse).await,
-            Command::Clipboard { action } => clipboard::run(&home, action).await,
-            Command::History(history) => history::run(&home, history).await,
+            Command::Clip { action } => clipboard::run(&home, action).await,
             Command::Cleanup => history::cleanup(&home),
             Command::Config { action, json } => config::run(&home, action, json, chosen).await,
             Command::Completions { .. } | Command::Peer(_) => unreachable!("handled above"),
@@ -413,8 +410,9 @@ mod tests {
         assert_eq!(similar("fetc").as_deref(), Some("fetch"));
         assert_eq!(similar("brows").as_deref(), Some("browse"));
         assert_eq!(similar("Statsu").as_deref(), Some("status"));
-        // `clipboard` has many of the same letters.
-        for word in ["xyz", "upload", ""] {
+        assert_eq!(similar("clipboard").as_deref(), Some("clip"));
+        // `stop` has many of the letters of `history`.
+        for word in ["xyz", "upload", "history", ""] {
             assert_eq!(similar(word), None, "{word}");
         }
     }

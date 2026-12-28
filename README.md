@@ -334,15 +334,15 @@ Copy on one device, paste on the others. This is off until you turn it on, on ea
 should take part:
 
 ```sh
-beam clipboard on
+beam clip on
 ```
 
 | | |
 |---|---|
-| `beam clipboard` | Shows whether it is on |
-| `beam clipboard off` | Stops it. beam no longer looks at the clipboard |
-| `beam clipboard sync`, `beam clipboard sync laptop` | Contacts all peers, or one, now and sends what they missed |
-| `beam clipboard pause`, `beam clipboard resume` | Stops syncing for a while |
+| `beam clip` | Shows whether it is on |
+| `beam clip off` | Stops it. beam no longer looks at the clipboard |
+| `beam clip sync`, `beam clip sync laptop` | Contacts all peers, or one, now and sends what they missed |
+| `beam clip pause`, `beam clip resume` | Stops syncing for a while |
 
 - **Text** is synced with its formatting (HTML and RTF), and **images** as PNG.
 - **Files** are synced up to the size limit, as they were when you copied them.
@@ -359,12 +359,12 @@ it. Allow it, then copy the files again.
 ## Keep a history
 
 ```sh
-beam history on                        # holds up to 250MB
-beam history on --size 1GB             # or as much as you like
+beam clip history on                   # holds up to 250MB
+beam clip history on --size 1GB        # or as much as you like
 ```
 
-Then `beam history` lists the newest items. Choose one with the arrow keys and press Enter to copy
-it again. Esc leaves.
+Then `beam clip history` lists the newest items. Choose one with the arrow keys and press Enter to
+copy it again. Esc leaves.
 
 The history keeps what you copy while clipboard sync is on, what arrives from other devices, and
 text and images you send by hand. Of files that you send or receive by hand it only keeps where they
@@ -372,11 +372,11 @@ are. When it is full, the oldest items go first.
 
 | | |
 |---|---|
-| `beam history --peer laptop` | Prints what was sent to and received from `laptop` |
-| `beam history --status failed` | Prints what didn't arrive, and why |
-| `beam history -n 50` | Prints the last 50 items |
-| `beam history off` | Stops keeping new items. What is there stays |
-| `beam history clear` | Deletes everything in it |
+| `beam clip history --peer laptop` | Prints what was sent to and received from `laptop` |
+| `beam clip history --status failed` | Prints what didn't arrive, and why |
+| `beam clip history -n 50` | Prints the last 50 items |
+| `beam clip history off` | Stops keeping new items. What is there stays |
+| `beam clip history clear` | Deletes everything in it |
 
 While the history is off, beam keeps no record of what was sent and received.
 
@@ -443,14 +443,14 @@ restart.
 | `mount`, `unmount`, `serve` | [Shares folders](#share-folders) with the peers you choose |
 | `fetch <peer>:<mount>/<path>` | Downloads a file or folder from a mount of a peer, or lists what is there |
 | `<peer>`, `browse <peer>` | [Shows the mounts of a peer](#browse-a-device) in the terminal, to move files both ways |
-| `clipboard` | [Syncs the clipboard](#sync-the-clipboard) |
-| `history` | [Shows the history](#keep-a-history) |
+| `clip` | [Syncs the clipboard](#sync-the-clipboard) |
+| `clip history` | [Shows the history](#keep-a-history) of what was synced, and of what was sent and received by hand |
 | `cleanup` | Removes expired items and unneeded files now, instead of once a day |
 | `config`, `config get`, `config set` | Shows and changes settings |
 | `completions <shell>` | Prints a script for completing commands |
 | `uninstall` | Stops beam and deletes its data |
 
-`status`, `peers`, `receive --list`, `history`, `config` and `doctor` print JSON with `--json`.
+`status`, `peers`, `receive --list`, `clip history`, `config` and `doctor` print JSON with `--json`.
 Every command has `--help`.
 
 ## Settings
@@ -547,8 +547,8 @@ sudo firewall-cmd --permanent --add-port=7568/tcp && sudo firewall-cmd --reload 
 background programs use the clipboard. See [Linux](#linux).
 
 **Copies don't arrive.** Check with `beam status` that beam is running and clipboard sync is on, on
-both devices. To see the reason for each item, run `beam history on`, copy something again and run
-`beam history --status waiting`.
+both devices. To see the reason for each item, run `beam clip history on`, copy something again and
+run `beam clip history --status waiting`.
 
 **Copied files don't arrive, but text does.** On a Mac, macOS doesn't let beam read that folder. Allow
 it in System Settings > Privacy & Security > Files & Folders, or send the files with `beam send`.

@@ -222,7 +222,8 @@ pub async fn status(home: &Home, json: bool) -> Result<()> {
         match (switches.history, entries) {
             (true, _) => format!("on, {kept}, {used} of {}", Size(switches.history_size)),
             (false, 0) => "off".into(),
-            (false, _) => format!("off, but {kept} ({used}) are still there. See: beam history"),
+            (false, _) =>
+                format!("off, but {kept} ({used}) are still there. See: beam clip history"),
         }
     );
     for (n, approval) in approvals.iter().enumerate() {

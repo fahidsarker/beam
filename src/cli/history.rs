@@ -1,4 +1,4 @@
-//! `history` and `cleanup`.
+//! `clip history` and `cleanup`.
 
 use std::io::{IsTerminal, stdin, stdout};
 use std::time::Duration;
@@ -53,21 +53,20 @@ enum Action {
     },
 }
 
-pub async fn run(home: &Home, history: History) -> Result<()> {
-    let node = Node::open(home)?;
+pub async fn run(home: &Home, node: &Node, history: History) -> Result<()> {
     match history.action {
-        Some(Action::On { size }) => turn_on(home, &node, size),
-        Some(Action::Off) => turn_off(&node),
-        Some(Action::Clear { yes }) => clear(&node, yes),
+        Some(Action::On { size }) => turn_on(home, node, size),
+        Some(Action::Off) => turn_off(node),
+        Some(Action::Clear { yes }) => clear(node, yes),
         None => {
             let is_plain = history.json
                 || history.peer.is_some()
                 || history.status.is_some()
                 || history.lines.is_some();
             if is_plain || !stdin().is_terminal() || !stdout().is_terminal() {
-                list(&node, &history)
+                list(node, &history)
             } else {
-                choose(home, &node).await
+                choose(home, node).await
             }
         }
     }
@@ -76,7 +75,7 @@ pub async fn run(home: &Home, history: History) -> Result<()> {
 fn turn_on(home: &Home, node: &Node, size: Option<Size>) -> Result<()> {
     ensure!(
         size != Some(Size(0)),
-        "a history needs some space. To stop keeping one, run: beam history off"
+        "a history needs some space. To stop keeping one, run: beam clip history off"
     );
     let (before, _) = node.store.history_use()?;
     let switches = node.store.start_history(size.map(|size| size.0))?;
@@ -103,7 +102,7 @@ fn turn_off(node: &Node) -> Result<()> {
     let (entries, used) = node.store.history_use()?;
     if entries > 0 {
         println!(
-            "{} ({}) are still there. Delete them with: beam history clear",
+            "{} ({}) are still there. Delete them with: beam clip history clear",
             count(entries as usize, "entry", "entries"),
             readable_size(used)
         );
@@ -131,7 +130,7 @@ fn explain_empty(node: &Node) -> Result<()> {
     if node.db.switches()?.history {
         println!("Nothing to show yet.");
     } else {
-        println!("There is no history. Start one with: beam history on");
+        println!("There is no history. Start one with: beam clip history on");
     }
     Ok(())
 }
