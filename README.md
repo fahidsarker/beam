@@ -23,6 +23,7 @@ beam send ./dir photo.jpg --to work-mac --inbox    # on the other
 ![The shared folders of another device in the terminal, with a preview of a file](screenshots/browse.png)
 
 - [Install](#install)
+- [Update](#update)
 - [Set up](#set-up)
 - [Send and receive](#send-and-receive)
 - [Always receive from a device](#always-receive-from-a-device)
@@ -43,14 +44,30 @@ beam send ./dir photo.jpg --to work-mac --inbox    # on the other
 
 ## Install
 
-beam runs on macOS and Linux. To build it, you need [Rust](https://rustup.rs) 1.90 or newer, and on
-Linux also a C compiler, like the package `build-essential` or `gcc`.
+beam runs on macOS and Linux. Install it on every device you want to use:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/fahidsarker/beam/main/install.sh | sh
+```
+
+This downloads the latest [release](https://github.com/fahidsarker/beam/releases) and puts `beam` in
+`~/.local/bin`. If that folder isn't in your `PATH`, it is added to `~/.zshrc`, or on Linux to
+`~/.bashrc` if you use bash. To choose another folder:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/fahidsarker/beam/main/install.sh | BEAM_INSTALL_DIR=/usr/local/bin sh
+```
+
+There are downloads for arm64 and x86_64. On Linux, they need glibc 2.28 or newer, which Debian 10,
+Ubuntu 20.04, Fedora 29 and later versions have.
+
+**To build it yourself**, for example on Alpine Linux, you need [Rust](https://rustup.rs) 1.90 or
+newer, and on Linux also a C compiler, like the package `build-essential` or `gcc`. This puts `beam`
+in `~/.cargo/bin`:
 
 ```sh
 cargo install --git https://github.com/fahidsarker/beam --locked
 ```
-
-This puts `beam` in `~/.cargo/bin`. Install it on every device you want to use.
 
 To complete commands with the Tab key, add this to `~/.zshrc`, after `compinit`, or to
 `~/.bashrc` with `bash` instead of `zsh`:
@@ -60,6 +77,16 @@ source <(beam completions zsh)
 ```
 
 `fish`, `elvish` and `powershell` work too.
+
+## Update
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/fahidsarker/beam/main/update.sh | sh
+```
+
+This replaces `beam` where it is installed, if there is a newer release, and restarts it if it is
+running. Your settings, paired devices and history stay. If `beam` isn't in your `PATH` or in
+`~/.local/bin`, set `BEAM_INSTALL_DIR` to its folder, as above.
 
 ## Set up
 
@@ -595,7 +622,14 @@ beam uninstall
 ```
 
 This stops beam and deletes its settings, paired devices and history. A settings file outside
-`~/.config/beam` is left alone. Then delete the program with `cargo uninstall beam`.
+`~/.config/beam` is left alone. Then delete the program, which is in `~/.local/bin` if you didn't
+choose another folder:
+
+```sh
+rm ~/.local/bin/beam
+```
+
+If you built it with `cargo install`, run `cargo uninstall beam` instead.
 
 ## Development
 
@@ -614,6 +648,11 @@ cargo clippy --all-targets --locked -- -D warnings
 ```
 
 On Linux, the clipboard tests need a few more packages, which are listed in the CI file.
+
+To release a new version, change `version` in `Cargo.toml`, run `cargo check` to update `Cargo.lock`,
+and push both. Then [create a release](https://github.com/fahidsarker/beam/releases/new) with the
+version as its tag, like `v0.2.0`. The [release workflow](.github/workflows/release.yml) builds beam
+for every system and adds the programs to the release, which takes a few minutes.
 
 ## Support
 
