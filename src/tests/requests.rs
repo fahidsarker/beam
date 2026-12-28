@@ -22,17 +22,21 @@ pub struct Forged {
     nonce: Nonce,
     signed_path: String,
     pub path: String,
+    pub mode: Mode,
+    pub reply_mode: Mode,
     body: Vec<u8>,
 }
 
 impl Forged {
-    fn new(path: &str) -> Self {
+    pub fn new(path: &str) -> Self {
         Self {
             method: Method::POST,
             time: now_ms(),
             nonce: random(),
             signed_path: path.into(),
             path: path.into(),
+            mode: Mode::Encrypted,
+            reply_mode: Mode::Encrypted,
             body: Vec::new(),
         }
     }
@@ -52,7 +56,7 @@ impl Forged {
             .channel(&to.node().device.public)
             .unwrap();
         let key = channel.sending_key(Purpose::Request, &self.nonce);
-        self.body = seal(&key, Mode::Encrypted, body);
+        self.body = seal(&key, self.mode, body);
         self
     }
 
@@ -78,8 +82,8 @@ impl Forged {
             path: &self.signed_path,
             time: self.time,
             nonce: self.nonce,
-            mode: Mode::Encrypted,
-            reply_mode: Mode::Encrypted,
+            mode: self.mode,
+            reply_mode: self.reply_mode,
         });
         let response = plain_http()
             .request(
@@ -89,8 +93,8 @@ impl Forged {
             .header(DEVICE_HEADER, hex::encode(from.node().device.public))
             .header(TIME_HEADER, self.time)
             .header(NONCE_HEADER, hex::encode(self.nonce))
-            .header(MODE_HEADER, "encrypted")
-            .header(REPLY_MODE_HEADER, "encrypted")
+            .header(MODE_HEADER, self.mode.name())
+            .header(REPLY_MODE_HEADER, self.reply_mode.name())
             .header(SIGNATURE_HEADER, signature)
             .body(self.body.clone())
             .send()
@@ -100,7 +104,7 @@ impl Forged {
             return Err(response.status());
         }
         let key = channel.receiving_key(Purpose::Reply, &self.nonce);
-        let reply = open(&key, Mode::Encrypted, &response.bytes().await.unwrap()).unwrap();
+        let reply = open(&key, self.reply_mode, &response.bytes().await.unwrap()).unwrap();
         let reply: Reply<serde_json::Value> = serde_json::from_slice(&reply).unwrap();
         Ok(reply.result)
     }

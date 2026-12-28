@@ -23,6 +23,7 @@ mod protocol;
 mod receiving;
 mod server;
 mod service;
+mod serving;
 mod store;
 #[cfg(test)]
 mod tests;

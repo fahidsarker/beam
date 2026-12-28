@@ -18,7 +18,7 @@ use tokio::net::{UnixListener, UnixStream};
 
 use crate::clipboard::Board;
 use crate::clipboard::replay::Replay;
-use crate::config::Home;
+use crate::config::{Home, Mount};
 use crate::content::pipe::Interrupted;
 use crate::crypto::pairing::CODE_LIFETIME;
 use crate::db::Saved;
@@ -29,6 +29,7 @@ use crate::node::Node;
 use crate::protocol::Part;
 use crate::receiving::{Arrived, Inbox, Incoming, Options, Transfer};
 use crate::server::Server;
+use crate::serving::Serving;
 
 #[derive(Serialize, Deserialize)]
 pub enum Ask {
@@ -49,6 +50,10 @@ pub enum Ask {
     Switched,
     /// Finds out whether the background program can save something in this folder.
     TryFolder(PathBuf),
+    /// Uses the mounts in the settings file from now on.
+    Reload,
+    /// Finds out whether peers can use a mount, with the background program's permissions.
+    TryMount(Mount),
     /// Puts something from the history on the clipboard.
     Pick {
         id: String,
@@ -76,6 +81,7 @@ pub struct Checked {
     pub clipboard: Option<ClipboardChecked>,
     /// The folders where files from approved peers are saved.
     pub approved: Vec<(PathBuf, Access)>,
+    pub mounts: Vec<(Mount, Access)>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -223,6 +229,7 @@ pub struct Parts {
     pub board: Arc<Board>,
     pub health: Arc<Health>,
     pub inbox: Arc<Inbox>,
+    pub serving: Arc<Serving>,
 }
 
 pub async fn serve(listener: UnixListener, parts: Parts) -> Result<()> {
@@ -330,6 +337,16 @@ async fn answer(mut connection: Connection, parts: &Parts) -> Result<()> {
             let access = parts.health.can_write(folder, USER_ANSWER).await;
             connection.send(&access).await
         }
+        Ask::Reload => {
+            let serving = parts.serving.clone();
+            let reloaded = tokio::task::spawn_blocking(move || serving.reload()).await?;
+            let reloaded = reloaded.map_err(|error| format!("{error:#}"));
+            connection.send(&reloaded).await
+        }
+        Ask::TryMount(mount) => {
+            let access = parts.health.can_use(&mount, USER_ANSWER).await;
+            connection.send(&access).await
+        }
         Ask::Pick { id } => {
             let (node, board) = (node.clone(), parts.board.clone());
             let copy = move || {
@@ -380,9 +397,15 @@ async fn check(parts: &Parts) -> Result<Checked> {
             approved.push((folder, access));
         }
     }
+    let mut mounts = Vec::new();
+    for mount in parts.serving.mounts() {
+        let access = health.can_use(&mount, ACCESS_ANSWER).await;
+        mounts.push((mount, access));
+    }
     Ok(Checked {
         clipboard,
         approved,
+        mounts,
     })
 }
 

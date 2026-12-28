@@ -3,26 +3,29 @@
 //! An address is `host:port` or a URL. What goes to a URL passes through a proxy or tunnel that beam
 //! doesn't know, so it is always encrypted.
 
+mod files;
+
 use std::convert::Infallible;
 use std::error::Error;
+use std::fmt;
+use std::io::Write;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
-use std::{fmt, io};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use bytes::Bytes;
-use futures_util::stream;
+use futures_util::{TryStreamExt, stream};
 use reqwest::header::CONTENT_TYPE;
 use reqwest::{Body, ClientBuilder, Method, Response, StatusCode, redirect};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use tokio::sync::mpsc;
+use tokio::time::timeout;
 
 use crate::content::archive::Archive;
 use crate::crypto::pairing::Join;
-use crate::crypto::stream::{Mode, SealedWriter, Sealer, open};
+use crate::crypto::stream::{Mode, Opener, Sealer, sealed_body};
 use crate::crypto::{Channel, Head, Purpose};
 use crate::db::{Peer, Saved};
 use crate::net::{base_url, is_url};
@@ -30,11 +33,16 @@ use crate::node::Node;
 use crate::protocol::*;
 use crate::util::{now_ms, random};
 
+pub use files::{ENCRYPTION_OFF, Folder};
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 /// The slowest connection worth waiting for while sending content, in bytes per second.
 const SLOWEST: u64 = 250_000;
 const KEEPALIVE: Duration = Duration::from_secs(20);
+/// How long the content of a reply may pause.
+const SILENCE: Duration = Duration::from_secs(30);
+/// Without its content.
 const MAX_REPLY: usize = 64 * 1024;
 
 /// The requests that deliver items. A fake one lets tests control the clock.
@@ -102,27 +110,14 @@ impl Payload {
             }
             Self::Files { archive, sent } => {
                 let (archive, sent) = (archive.clone(), sent.clone());
-                let (frames, mut receiver) = mpsc::channel(WAITING_FRAMES);
-                tokio::task::spawn_blocking(move || {
-                    let mut out = SealedWriter::new(sealer, |frame| {
-                        let result = frames.blocking_send(Ok(frame));
-                        result.map_err(|_| io::ErrorKind::BrokenPipe.into())
-                    });
-                    let result = archive.write(range, &mut out, &sent);
-                    let result = result.and_then(|()| Ok(out.finish()?));
-                    if let Err(error) = result {
-                        // Ends the request early, so the peer drops what it got.
-                        let _ = frames.blocking_send(Err(Unreadable(format!("{error:#}"))));
-                    }
-                });
-                Body::wrap_stream(stream::poll_fn(move |context| receiver.poll_recv(context)))
+                let write = move |out: &mut dyn Write| archive.write(range, out, &sent);
+                // An error ends the request early, so the peer drops what it got.
+                let body = sealed_body(sealer, write);
+                Body::wrap_stream(body.map_err(|error| Unreadable(format!("{error:#}"))))
             }
         }
     }
 }
-
-/// How many chunks of a file may wait to be sent. Limits the memory a transfer uses.
-const WAITING_FRAMES: usize = 8;
 
 /// A file could not be read while it was being sent.
 #[derive(Debug)]
@@ -142,6 +137,8 @@ pub enum CallError {
     /// None of its addresses worked. Says what happened at each one.
     Unreachable(String),
     Refused(Refusal),
+    /// It can't do what was asked with one of its mounts.
+    Files(FileProblem),
     /// Something went wrong on this device.
     Local(anyhow::Error),
 }
@@ -151,6 +148,7 @@ impl fmt::Display for CallError {
         match self {
             Self::Unreachable(tried) => write!(f, "can't reach it ({tried})"),
             Self::Refused(refusal) => write!(f, "it refused: {refusal}"),
+            Self::Files(problem) => problem.fmt(f),
             Self::Local(error) => write!(f, "{error:#}"),
         }
     }
@@ -163,10 +161,13 @@ impl CallError {
         match self {
             Self::Unreachable(_) => self.to_string(),
             Self::Refused(refusal) => format!("it refused: {}", refusal.for_log()),
+            Self::Files(problem) => problem.for_log().into(),
             Self::Local(_) => "its content could not be read".into(),
         }
     }
 }
+
+impl Error for CallError {}
 
 impl From<anyhow::Error> for CallError {
     fn from(error: anyhow::Error) -> Self {
@@ -187,6 +188,59 @@ struct Call<'a> {
     range: Range<u64>,
     /// `None` if only a broken connection ends it.
     timeout: Option<Duration>,
+    /// Set for requests about mounts: how long the start of the reply may take. They are encrypted in
+    /// both directions, whatever the settings and the address are.
+    private: Option<Duration>,
+}
+
+/// What comes after a reply, still on its way.
+struct Content {
+    response: Response,
+    opener: Opener,
+    /// Arrived together with the reply.
+    first: Vec<u8>,
+    /// Whether anything proved that the peer sends this.
+    is_proven: bool,
+}
+
+impl Content {
+    /// The next part, which was checked, or `None` once all of it arrived.
+    async fn next(&mut self) -> Result<Option<Vec<u8>>> {
+        let mut data = std::mem::take(&mut self.first);
+        while data.is_empty() {
+            let received = timeout(SILENCE, self.response.chunk()).await;
+            let received = received.map_err(|_| anyhow!(NO_ANSWER))??;
+            let opened = match &received {
+                Some(received) => self.opener.push(received, &mut data),
+                None => self.opener.finish(),
+            };
+            if !self.is_proven {
+                opened.context("another device is using it")?;
+            } else {
+                opened?;
+            }
+            if received.is_none() {
+                return Ok(None);
+            }
+            self.is_proven |= !data.is_empty();
+        }
+        Ok(Some(data))
+    }
+
+    /// Reads the reply itself, which ends with the first line break or with the body.
+    async fn reply<T: DeserializeOwned>(&mut self) -> Result<Reply<T>> {
+        let mut head = Vec::new();
+        while let Some(data) = self.next().await? {
+            let end = data.iter().position(|byte| *byte == b'\n');
+            head.extend_from_slice(&data[..end.unwrap_or(data.len())]);
+            ensure!(head.len() <= MAX_REPLY, TOO_LONG);
+            if let Some(end) = end {
+                self.first = data[end + 1..].to_vec();
+                break;
+            }
+        }
+        Ok(serde_json::from_slice(&head)?)
+    }
 }
 
 impl Client {
@@ -229,6 +283,18 @@ impl Client {
         path: &str,
         message: &impl Serialize,
     ) -> Result<(T, String), CallError> {
+        let (reply, _, address) = self.ask(peer, path, message, None).await?;
+        Ok((reply, address))
+    }
+
+    /// Like `post`, but the reply can have content. `private` is explained at [`Call`].
+    async fn ask<T: DeserializeOwned>(
+        &self,
+        peer: &Peer,
+        path: &str,
+        message: &impl Serialize,
+        private: Option<Duration>,
+    ) -> Result<(T, Content, String), CallError> {
         let body = serde_json::to_vec(message).map_err(anyhow::Error::from)?;
         let body = Payload::from(Bytes::from(body));
         let mut unreachable = Vec::new();
@@ -238,11 +304,16 @@ impl Client {
                 path,
                 range: 0..body.length(),
                 body: &body,
-                timeout: Some(REPLY_TIMEOUT),
+                // Long content takes its time, but it may not pause.
+                timeout: private.is_none().then_some(REPLY_TIMEOUT),
+                private,
             };
             match self.call(peer, address, call).await {
                 Err(CallError::Unreachable(tried)) => unreachable.push(tried),
-                reply => return Ok((reply?, address.clone())),
+                reply => {
+                    let (reply, content) = reply?;
+                    return Ok((reply, content, address.clone()));
+                }
             }
         }
         Err(CallError::Unreachable(if unreachable.is_empty() {
@@ -258,15 +329,17 @@ impl Client {
         peer: &Peer,
         address: &str,
         call: Call<'_>,
-    ) -> Result<T, CallError> {
+    ) -> Result<(T, Content), CallError> {
         let channel = self.node.device.channel(&peer.key)?;
         // The peer may have turned encryption on since `peer` was read, even a moment ago in its
         // answer to an offer. When in doubt, encrypt.
         let known = self.node.db.peer(peer.id)?;
-        let mut mode = Mode::wanted_by(known.is_none_or(|peer| peer.encryption) || is_url(address));
+        let encrypt =
+            call.private.is_some() || is_url(address) || known.is_none_or(|peer| peer.encryption);
+        let mut mode = Mode::wanted_by(encrypt);
         loop {
             match self.attempt(&channel, address, &call, mode).await {
-                Ok(reply) => {
+                Ok((reply, content)) => {
                     let now = now_ms();
                     let offset = reply.time.saturating_sub(now);
                     self.node.db.seen(peer.id, offset, now)?;
@@ -276,7 +349,10 @@ impl Client {
                         Err(Refusal::EncryptionRequired) if mode == Mode::Signed => {
                             mode = Mode::Encrypted;
                         }
-                        result => return result.map_err(CallError::Refused),
+                        result => {
+                            let reply = result.map_err(CallError::Refused)?;
+                            return Ok((reply, content));
+                        }
                     }
                 }
                 Err(error) => {
@@ -297,9 +373,9 @@ impl Client {
         address: &str,
         call: &Call<'_>,
         mode: Mode,
-    ) -> Result<Reply<T>> {
+    ) -> Result<(Reply<T>, Content)> {
         let nonce = random();
-        let reply_mode = if is_url(address) {
+        let reply_mode = if call.private.is_some() || is_url(address) {
             Mode::Encrypted
         } else {
             self.node.wanted_mode()
@@ -330,10 +406,22 @@ impl Client {
         if let Some(timeout) = call.timeout {
             request = request.timeout(timeout);
         }
-        let sealed = success(request.send().await?).await?;
         let key = channel.receiving_key(Purpose::Reply, &nonce);
-        let reply = open(&key, reply_mode, &sealed).context("another device is using it")?;
-        Ok(serde_json::from_slice(&reply)?)
+        let reply = async {
+            let mut content = Content {
+                response: accepted(request.send().await?).await?,
+                opener: Opener::new(&key, reply_mode),
+                first: Vec::new(),
+                is_proven: false,
+            };
+            Ok((content.reply().await?, content))
+        };
+        match call.private {
+            Some(patience) => timeout(patience, reply)
+                .await
+                .map_err(|_| anyhow!(NO_ANSWER))?,
+            None => reply.await,
+        }
     }
 
     /// Sends content in pieces, one after another. `slowest` is the slowest connection worth waiting
@@ -360,6 +448,7 @@ impl Client {
                     range: range.clone(),
                     timeout: slowest
                         .map(|slowest| REPLY_TIMEOUT + Duration::from_secs(size / slowest)),
+                    private: None,
                 };
                 self.call::<()>(peer, address, call)
             };
@@ -374,7 +463,7 @@ impl Client {
                     again => again.map_err(|_| CallError::Unreachable(problem))?,
                 },
                 result => result?,
-            }
+            };
         }
         Ok(())
     }
@@ -504,9 +593,22 @@ fn cause<T: Error + 'static>(error: &anyhow::Error) -> Option<&T> {
     error.chain().find_map(|cause| cause.downcast_ref())
 }
 
-/// The body of a successful response, or the reason it failed. Nothing here is proven to come
-/// from the peer yet.
-async fn success(mut response: Response) -> Result<Vec<u8>> {
+/// The body of a successful response, or the reason it failed.
+async fn success(response: Response) -> Result<Vec<u8>> {
+    read(&mut accepted(response).await?).await
+}
+
+async fn read(response: &mut Response) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        body.extend_from_slice(&chunk);
+        ensure!(body.len() <= MAX_REPLY, TOO_LONG);
+    }
+    Ok(body)
+}
+
+/// Fails unless the response is a successful one. Nothing here is proven to come from the peer yet.
+async fn accepted(mut response: Response) -> Result<Response> {
     let status = response.status();
     if let Some(problem) = proxy_problem(status) {
         bail!(problem);
@@ -520,13 +622,12 @@ async fn success(mut response: Response) -> Result<Vec<u8>> {
         );
         bail!(NOT_BEAM);
     }
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        body.extend_from_slice(&chunk);
-        ensure!(body.len() <= MAX_REPLY, "its reply is too long");
-    }
     if status != StatusCode::OK {
-        let text: String = String::from_utf8_lossy(&body)
+        ensure!(
+            status != StatusCode::NOT_FOUND || response.url().path() != FILES,
+            TOO_OLD
+        );
+        let text: String = String::from_utf8_lossy(&read(&mut response).await?)
             .chars()
             .filter(|c| !c.is_control())
             .take(300)
@@ -536,8 +637,13 @@ async fn success(mut response: Response) -> Result<Vec<u8>> {
         }
         bail!(text);
     }
-    Ok(body)
+    Ok(response)
 }
+
+const TOO_LONG: &str = "its reply is too long";
+const NO_ANSWER: &str = "no answer in time";
+/// What it means if a device knows nothing about mounts.
+pub const TOO_OLD: &str = "the beam there is too old for this. Update it on that device";
 
 const NOT_BEAM: &str = "a web page answered instead of beam, like a login page or a check for bots. \
                         Let requests to this address through without one";
@@ -561,7 +667,7 @@ fn proxy_problem(status: StatusCode) -> Option<&'static str> {
 /// `reqwest` hides the useful part of an error in its cause.
 fn describe(error: &anyhow::Error) -> String {
     match error.downcast_ref::<reqwest::Error>() {
-        Some(error) if error.is_timeout() => "no answer in time".into(),
+        Some(error) if error.is_timeout() => NO_ANSWER.into(),
         Some(error) => {
             let mut cause: &dyn Error = error;
             while let Some(next) = cause.source() {

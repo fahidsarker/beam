@@ -11,7 +11,7 @@ use crossterm::terminal::{self, Clear, ClearType};
 use crossterm::{cursor, execute, queue};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::{ago, confirm, count, print_json, readable_size};
+use super::{ago, clean, confirm, count, print_json, readable_size};
 use crate::config::{Home, Size};
 use crate::control::{Ask, Connection};
 use crate::db::Status;
@@ -215,14 +215,6 @@ fn status(entry: &Entry) -> String {
 fn title(entry: &Entry) -> String {
     let text = entry.preview.as_ref().or(entry.name.as_ref());
     clean(text.unwrap_or(&entry.kind))
-}
-
-/// Removes what could upset the terminal: control characters, and marks that change the direction
-/// of the text after them.
-fn clean(text: &str) -> String {
-    let is_mark = |c| matches!(c, '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
-    let clean = text.chars().filter(|c| !c.is_control() && !is_mark(*c));
-    clean.collect()
 }
 
 /// Cuts a text so that it is at most `width` columns wide.

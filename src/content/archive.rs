@@ -53,16 +53,13 @@ enum Kind {
     Link(PathBuf),
 }
 
+/// Says what in a folder nobody may know about.
+type IsHidden<'a> = &'a dyn Fn(&Path, &Metadata) -> bool;
+
 impl Archive {
     /// Lists these files and folders, with everything in the folders.
     pub fn of(paths: &[PathBuf]) -> Result<Self> {
-        let mut archive = Self {
-            entries: Vec::new(),
-            size: 0,
-            names: Vec::new(),
-            left_out: Vec::new(),
-            starts: Vec::new(),
-        };
+        let mut archive = Self::empty();
         // Without telling upper and lower case apart, because the other device may not.
         let mut taken = HashSet::new();
         for path in paths {
@@ -83,21 +80,56 @@ impl Archive {
                 .find(|name| taken.insert(name.to_string_lossy().to_lowercase()))
                 .expect("there are more numbers than files");
             let before = archive.entries.len();
-            archive.add(path, PathBuf::from(&name), &details)?;
+            archive.add(path, PathBuf::from(&name), &details, None)?;
             if archive.entries.len() > before {
                 archive.names.push(name);
             }
         }
-        let mut position = 0;
-        archive.starts.push(position);
-        for source in &archive.entries {
-            position += source.header()?.len() as u64 + source.size.next_multiple_of(BLOCK as u64);
-            archive.starts.push(position);
-        }
-        Ok(archive)
+        archive.complete()
     }
 
-    fn add(&mut self, path: &Path, name: PathBuf, details: &Metadata) -> Result<()> {
+    /// Lists one file or folder for a peer that asked for it. Links that lead out of the folder are
+    /// left out, because the peer can't do anything about them.
+    pub fn for_peer(path: &Path, name: OsString, is_hidden: IsHidden) -> Result<Self> {
+        let mut archive = Self::empty();
+        let details =
+            fs::metadata(path).with_context(|| format!("can't read {}", path.display()))?;
+        archive.add(path, PathBuf::from(&name), &details, Some(is_hidden))?;
+        archive.names.push(name);
+        archive.complete()
+    }
+
+    fn empty() -> Self {
+        Self {
+            entries: Vec::new(),
+            size: 0,
+            names: Vec::new(),
+            left_out: Vec::new(),
+            starts: Vec::new(),
+        }
+    }
+
+    /// Finds out where each entry goes in the stream.
+    fn complete(mut self) -> Result<Self> {
+        let mut position = 0;
+        self.starts.push(position);
+        for source in &self.entries {
+            position += source.header()?.len() as u64 + source.size.next_multiple_of(BLOCK as u64);
+            self.starts.push(position);
+        }
+        Ok(self)
+    }
+
+    fn add(
+        &mut self,
+        path: &Path,
+        name: PathBuf,
+        details: &Metadata,
+        for_peer: Option<IsHidden>,
+    ) -> Result<()> {
+        if for_peer.is_some_and(|is_hidden| is_hidden(path, details)) {
+            return Ok(());
+        }
         let kind = details.file_type();
         if kind.is_socket() || kind.is_fifo() || kind.is_block_device() || kind.is_char_device() {
             self.left_out.push(path.to_owned());
@@ -108,6 +140,10 @@ impl Archive {
             Kind::Folder
         } else if kind.is_symlink() {
             let target = fs::read_link(path).with_context(cant_read)?;
+            if for_peer.is_some() && !stays_inside(&name, &target) {
+                self.left_out.push(path.to_owned());
+                return Ok(());
+            }
             ensure!(
                 stays_inside(&name, &target),
                 "{} is a link to {}, which is outside of the folder. Remove the link, or send \
@@ -142,7 +178,7 @@ impl Archive {
                 let path = entry.path();
                 let details = fs::symlink_metadata(&path)
                     .with_context(|| format!("can't read {}", path.display()))?;
-                self.add(&path, name.join(entry.file_name()), &details)?;
+                self.add(&path, name.join(entry.file_name()), &details, for_peer)?;
             }
         }
         Ok(())
@@ -177,6 +213,17 @@ impl Archive {
     /// Writes this part of the stream. `sent` follows the position in the stream. Fails if a file
     /// is not the same any more.
     pub fn write(&self, range: Range<u64>, out: impl Write, sent: &AtomicU64) -> Result<()> {
+        self.write_with(range, out, sent, |path| File::open(path))
+    }
+
+    /// Like [`Archive::write`], but `open` opens the files.
+    pub fn write_with(
+        &self,
+        range: Range<u64>,
+        out: impl Write,
+        sent: &AtomicU64,
+        open: impl Fn(&Path) -> io::Result<File>,
+    ) -> Result<()> {
         sent.store(range.start, Ordering::Relaxed);
         // The last entry that starts before the range does.
         let first = self.starts.partition_point(|start| *start <= range.start) - 1;
@@ -193,7 +240,7 @@ impl Archive {
             out.position = *start;
             out.write(&source.header()?)?;
             if matches!(source.kind, Kind::File) {
-                source.write(&mut out)?;
+                source.write(&mut out, &open)?;
                 let padding = source.size.next_multiple_of(BLOCK as u64) - source.size;
                 out.write(&END[..padding as usize])?;
             }
@@ -259,7 +306,11 @@ impl Source {
     }
 
     /// Writes the content of a file, as far as it is wanted.
-    fn write(&self, out: &mut Window<impl Write>) -> Result<()> {
+    fn write(
+        &self,
+        out: &mut Window<impl Write>,
+        open: impl Fn(&Path) -> io::Result<File>,
+    ) -> Result<()> {
         let wanted = out.wanted(self.size);
         out.position += self.size;
         if wanted.is_empty() && self.size > 0 {
@@ -268,7 +319,7 @@ impl Source {
         let path = self.path.display();
         let cant_read = || format!("can't read {path}");
         let changed = || format!("{path} changed while it was being sent. Try again");
-        let mut file = File::open(&self.path).with_context(cant_read)?;
+        let mut file = open(&self.path).with_context(cant_read)?;
         ensure!(self.is_same(&file)?, changed());
         file.seek(SeekFrom::Start(wanted.start))?;
         let mut left = wanted.end - wanted.start;
@@ -371,12 +422,12 @@ impl Unpacked {
         }
     }
 
-    /// Sets the final permissions of a folder in `names` that is now at `path`, and of everything
-    /// in it.
-    pub fn finish(&self, name: &OsString, path: &Path) -> io::Result<()> {
+    /// Sets the final permissions of an unpacked folder that is now at `path`, and of everything in
+    /// it.
+    pub fn finish(&self, name: impl AsRef<Path>, path: &Path) -> io::Result<()> {
         // The innermost ones first, while the ones around them can still be entered.
         for folder in self.folders.iter().rev() {
-            if let Ok(inside) = folder.name.strip_prefix(name) {
+            if let Ok(inside) = folder.name.strip_prefix(&name) {
                 let path = path.join(inside);
                 File::open(&path)?.set_modified(folder.modified)?;
                 fs::set_permissions(&path, Permissions::from_mode(folder.mode))?;

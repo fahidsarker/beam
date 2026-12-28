@@ -11,6 +11,7 @@ mod pairing;
 mod pieces;
 mod proxy;
 mod requests;
+mod serving;
 mod syncing;
 mod transfers;
 mod urls;

@@ -15,6 +15,8 @@ mod macos {
                                  it, allow it, then copy it again. See: beam doctor";
     pub const TRYING_FOLDER: &str =
         "Checking that beam can save files there. macOS may ask you to allow it.";
+    pub const TRYING_MOUNT: &str =
+        "Checking that beam can use the folder. macOS may ask you to allow it.";
     pub const FOLDER_WAITING: &str = "macOS is asking whether beam may use this folder";
     pub const ANSWER_FOLDER: &str =
         "Click Allow in the window that macOS shows, then run `beam doctor` again.";
@@ -36,6 +38,7 @@ mod linux {
     pub const SLOW_FILE: &str = "it took too long to read. Check the disk or network share it is \
                                  on, then copy it again";
     pub const TRYING_FOLDER: &str = "Checking that beam can save files there.";
+    pub const TRYING_MOUNT: &str = "Checking that beam can use the folder.";
     pub const FOLDER_WAITING: &str = "the disk or network share with this folder doesn't answer";
     pub const ANSWER_FOLDER: &str = "Check that it is connected, then run `beam doctor` again.";
     pub const ALLOW_FOLDER: &str = "Give yourself access to the folder with chmod or chown";

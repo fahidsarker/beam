@@ -13,7 +13,7 @@ use tokio::time::sleep;
 use super::config::{is_same, other_file};
 use super::peers::as_json;
 use super::receive::describe_approval;
-use super::{ago, count, print_json, readable_size};
+use super::{ago, count, mount, print_json, readable_size, serve};
 use crate::config::{Config, Home, Size};
 use crate::control;
 use crate::db::Peer;
@@ -176,6 +176,7 @@ pub async fn status(home: &Home, json: bool) -> Result<()> {
     let switches = db.switches()?;
     let (entries, used) = node.store.history_use()?;
     let approvals = db.approvals()?;
+    let served = db.served()?;
     if json {
         let peers = db.peers()?;
         let peers: Result<Vec<_>> = peers.iter().map(|peer| as_json(db, peer)).collect();
@@ -192,6 +193,8 @@ pub async fn status(home: &Home, json: bool) -> Result<()> {
                 "bytes": used,
             },
             "approvals": approvals,
+            "mounts": config.mounts.iter().map(mount::as_json).collect::<Vec<_>>(),
+            "serving": { "on": config.encryption && !served.is_empty(), "peers": served },
             "peers": peers?,
         }));
     }
@@ -226,6 +229,11 @@ pub async fn status(home: &Home, json: bool) -> Result<()> {
         let label = if n == 0 { "Receiving:" } else { "" };
         println!("{label:<11} {}", describe_approval(approval));
     }
+    for (n, mount) in config.mounts.iter().enumerate() {
+        let label = if n == 0 { "Mounts:" } else { "" };
+        println!("{label:<11} {}", mount::describe(mount));
+    }
+    println!("Serving:    {}", serve::state(config, &served));
     let peers = db.peers()?;
     if peers.is_empty() {
         println!("Peers:      none yet. Add one with: beam pair");

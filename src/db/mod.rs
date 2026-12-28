@@ -5,6 +5,7 @@ mod approvals;
 mod deliveries;
 pub mod items;
 mod peers;
+mod served;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -23,7 +24,8 @@ use crate::config::Home;
 use crate::util;
 
 /// Each entry upgrades the database by one version.
-const MIGRATIONS: [&str; 1] = ["
+const MIGRATIONS: [&str; 2] = [
+    "
     CREATE TABLE peers (
         id              INTEGER PRIMARY KEY AUTOINCREMENT,
         public_key      TEXT    NOT NULL UNIQUE,
@@ -97,7 +99,14 @@ const MIGRATIONS: [&str; 1] = ["
         expires_at INTEGER NOT NULL
     ) STRICT;
     CREATE INDEX seen_requests_by_expiry ON seen_requests (expires_at);
-"];
+",
+    "
+    -- The peers that may use the mounts.
+    CREATE TABLE served (
+        peer_id INTEGER PRIMARY KEY REFERENCES peers ON DELETE CASCADE
+    ) STRICT;
+",
+];
 
 /// How long to wait while another program uses the database.
 const BUSY: Duration = Duration::from_secs(5);
@@ -284,6 +293,63 @@ mod tests {
         db.lock().execute("UPDATE meta SET value = 99", []).unwrap();
         let error = Db::open(&home).err().unwrap();
         assert!(format!("{error:#}").contains("newer version"));
+    }
+
+    #[test]
+    fn a_database_from_before_there_were_mounts_is_upgraded() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = Home::open(Some(temp.path().join("home"))).unwrap();
+        let old = Connection::open(home.database()).unwrap();
+        let meta = "CREATE TABLE meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL) STRICT";
+        old.execute(meta, []).unwrap();
+        old.execute_batch(MIGRATIONS[0]).unwrap();
+        write_meta(&old, "schema_version", 1).unwrap();
+        let add = "INSERT INTO peers (public_key, name, encryption, clipboard, max_item_size)
+                   VALUES (?1, 'laptop', 1, 0, 100)";
+        old.execute(add, [hex::encode([1; 32])]).unwrap();
+        drop(old);
+        for _ in 0..2 {
+            let db = Db::open(&home).unwrap();
+            assert_eq!(db.peers().unwrap()[0].name, "laptop");
+            db.serve_to(&["laptop".into()]).unwrap();
+            assert_eq!(db.served().unwrap(), ["laptop"]);
+        }
+    }
+
+    #[test]
+    fn access_is_given_to_all_or_none_and_goes_with_the_peer() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = Home::open(Some(temp.path().join("home"))).unwrap();
+        let db = Db::open(&home).unwrap();
+        let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let pair = |key, name| {
+            let new = NewPeer {
+                key: &[key; 32],
+                name,
+                encryption: true,
+                clipboard: false,
+                max_item_size: 1,
+                typed_address: None,
+                addresses: &[],
+            };
+            db.save_peer(&new).unwrap();
+        };
+        for (key, name) in [(1, "a"), (2, "b"), (3, "c")] {
+            pair(key, name);
+        }
+        let error = db.serve_to(&names(&["a", "nobody"])).unwrap_err();
+        assert!(error.to_string().contains("no peer named nobody"));
+        assert!(db.served().unwrap().is_empty());
+        db.serve_to(&names(&["b", "a", "c"])).unwrap();
+        assert!(db.stop_serving(&names(&["a", "nobody"])).is_err());
+        assert_eq!(db.served().unwrap(), ["a", "b", "c"]);
+        db.rename_peer("a", "z").unwrap();
+        assert_eq!(db.served().unwrap(), ["b", "c", "z"]);
+        db.remove_peer("z").unwrap();
+        pair(1, "a");
+        assert_eq!(db.stop_serving(&names(&["a", "b"])).unwrap(), ["b"]);
+        assert_eq!(db.stop_serving(&[]).unwrap(), ["c"]);
+        assert!(db.served().unwrap().is_empty());
     }
 
     #[test]

@@ -17,6 +17,8 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use tokio::time::{sleep, timeout};
 
+use crate::config::Mount;
+use crate::content::files::TEMPORARY;
 use crate::delivery::{Delivery, Event};
 use crate::node::Node;
 
@@ -147,11 +149,24 @@ impl Health {
     pub async fn folder_access(&self) -> Vec<(PathBuf, Access)> {
         let mut found = Vec::new();
         for folder in self.machine.protected_folders() {
-            let path = folder.clone();
-            let look = move || std::fs::read_dir(path).map(drop);
-            found.push((folder, access(look, ACCESS_ANSWER).await));
+            let access = self.can_read(folder.clone(), ACCESS_ANSWER).await;
+            found.push((folder, access));
         }
         found
+    }
+
+    async fn can_read(&self, folder: PathBuf, wait: Duration) -> Access {
+        access(move || std::fs::read_dir(folder).map(drop), wait).await
+    }
+
+    /// Finds out whether peers can use a mount, like [`Health::can_write`].
+    pub async fn can_use(&self, mount: &Mount, wait: Duration) -> Access {
+        let folder = mount.folder.clone();
+        if mount.writable {
+            self.can_write(folder, wait).await
+        } else {
+            self.can_read(folder, wait).await
+        }
     }
 
     /// Finds out whether beam can save something in a folder, by doing it. That can make the
@@ -159,7 +174,7 @@ impl Health {
     pub async fn can_write(&self, folder: PathBuf, wait: Duration) -> Access {
         let write = move || {
             let file = tempfile::Builder::new()
-                .prefix(".beam-")
+                .prefix(TEMPORARY)
                 .tempfile_in(folder)?;
             file.close()
         };

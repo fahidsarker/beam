@@ -251,6 +251,125 @@ fn two_beams_on_one_computer_send_to_each_other() {
 }
 
 #[test]
+fn a_served_peer_fetches_files_from_a_mount() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut a = Beam::new(temp.path(), "a", None);
+    let mut b = Beam::new(temp.path(), "b", None);
+    a.run();
+    b.run();
+    pair(&a, &b);
+    // Only the device with the mount needs its background program.
+    b.stop();
+    let pictures = temp.path().join("pictures");
+    fs::create_dir_all(pictures.join("2026")).unwrap();
+    fs::write(pictures.join("secret-photo.jpg"), vec![7; 300_000]).unwrap();
+    fs::write(pictures.join("2026/x.jpg"), "x").unwrap();
+    let output = temp.path().join("output");
+    let output = output.to_str().unwrap();
+
+    assert!(a.fails(&["serve", "on"]).contains("Your peers: b"));
+    let error = b.fails(&["fetch", "a:"]);
+    assert!(error.contains("beam serve on b"), "{error}");
+    let answer = a.succeeds(&["serve", "on", "b"]);
+    assert!(answer.contains("Serving: to b"), "{answer}");
+    assert!(answer.contains("There are no mounts yet"), "{answer}");
+    // It works without a restart.
+    let mount = format!("images:{}:ro", pictures.display());
+    let answer = a.succeeds(&["mount", &mount]);
+    assert!(answer.contains("It can use images."), "{answer}");
+    let listed = b.succeeds(&["fetch", "a:"]);
+    assert!(listed.contains("images/ (read-only)"), "{listed}");
+    assert_eq!(b.succeeds(&["fetch", "a:."]), listed);
+    let listed = b.succeeds(&["fetch", "a:images/"]);
+    assert!(
+        listed.contains("300.0KB") && listed.contains("2026/"),
+        "{listed}"
+    );
+
+    let answer = b.succeeds(&["fetch", "a:images/secret-photo.jpg", output]);
+    assert!(
+        answer.contains("Fetched secret-photo.jpg (300.0KB) from a"),
+        "{answer}"
+    );
+    let fetched = Path::new(output).join("secret-photo.jpg");
+    assert_eq!(fs::read(&fetched).unwrap(), vec![7; 300_000]);
+    let again = ["fetch", "a:images/secret-photo.jpg", output, "--force"];
+    assert!(b.fails(&again[..3]).contains("Add --force"));
+    fs::write(&fetched, "old").unwrap();
+    b.succeeds(&again);
+    assert_eq!(fs::read(&fetched).unwrap(), vec![7; 300_000]);
+    let error = b.fails(&["fetch", "a:images/2026/", output]);
+    assert!(error.contains("leave out the /"), "{error}");
+    // Into the current folder, if none is named.
+    let here = temp.path().join("here");
+    fs::create_dir(&here).unwrap();
+    let fetching = b
+        .command(&["fetch", "a:images/2026"])
+        .current_dir(&here)
+        .output();
+    assert!(fetching.unwrap().status.success());
+    assert_eq!(fs::read(here.join("2026/x.jpg")).unwrap(), b"x");
+    assert!(
+        b.fails(&["fetch", "a:images/gone"])
+            .contains("no such file")
+    );
+    assert!(b.fails(&["fetch", "a:music/x"]).contains("beam fetch a:"));
+
+    let log = a.log();
+    assert!(log.contains("b is downloading something"), "{log}");
+    for hidden in ["images", "photo", "x.jpg", "pictures"] {
+        assert!(!log.contains(hidden), "{log}");
+    }
+
+    // Its disk is unplugged.
+    let elsewhere = temp.path().join("elsewhere");
+    fs::rename(&pictures, &elsewhere).unwrap();
+    assert!(b.succeeds(&["fetch", "a:"]).contains("unavailable"));
+    assert!(!pictures.exists());
+    fs::rename(&elsewhere, &pictures).unwrap();
+
+    // It is still there after a restart, and ends at once.
+    a.stop();
+    a.run();
+    b.succeeds(&["fetch", "a:images/"]);
+    let answer = a.succeeds(&["serve", "off"]);
+    assert!(answer.contains("b can't use your mounts"), "{answer}");
+    assert!(b.fails(&["fetch", "a:images/"]).contains("beam serve on b"));
+}
+
+#[test]
+fn stopping_a_download_leaves_nothing_behind() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut a = Beam::new(temp.path(), "a", None);
+    let mut b = Beam::new(temp.path(), "b", None);
+    a.run();
+    b.run();
+    pair(&a, &b);
+    let shared = temp.path().join("shared");
+    fs::create_dir(&shared).unwrap();
+    let large = fs::File::create(shared.join("large")).unwrap();
+    large.set_len(50_000_000_000).unwrap();
+    a.succeeds(&["mount", &format!("files:{}:ro", shared.display())]);
+    a.succeeds(&["serve", "on", "b"]);
+    let output = temp.path().join("output");
+    let mut fetching = b.command(&["fetch", "a:files/large", output.to_str().unwrap()]);
+    let fetching = fetching.stderr(Stdio::piped()).spawn().unwrap();
+    let start = Instant::now();
+    while !output.exists() || fs::read_dir(&output).unwrap().count() == 0 {
+        assert!(start.elapsed() < Duration::from_secs(10), "it didn't start");
+        sleep(Duration::from_millis(20));
+    }
+    let id = fetching.id().to_string();
+    let stopped = Command::new("kill").args(["-INT", &id]).status().unwrap();
+    assert!(stopped.success());
+    let stopped = fetching.wait_with_output().unwrap();
+    assert!(!stopped.status.success());
+    let error = String::from_utf8(stopped.stderr).unwrap();
+    assert!(error.contains("Nothing was saved"), "{error}");
+    assert!(!output.exists());
+}
+
+#[test]
 fn forgetting_the_settings_file_of_a_running_beam_is_explained() {
     let temp = tempfile::tempdir().unwrap();
     let config = temp.path().join("other.toml");

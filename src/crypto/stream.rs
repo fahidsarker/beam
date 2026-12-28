@@ -8,7 +8,9 @@ use std::io::{self, Write};
 
 use anyhow::{Result, bail, ensure};
 use bytes::{Bytes, BytesMut};
+use futures_util::stream::{self, Stream};
 use ring::aead::{self, Aad, LessSafeKey, UnboundKey};
+use tokio::sync::mpsc;
 
 use super::Key;
 
@@ -157,6 +159,28 @@ impl<F: FnMut(Bytes) -> io::Result<()>> Write for SealedWriter<F> {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+/// How many chunks of a file may wait to be sent. Limits the memory a transfer uses.
+const WAITING: usize = 8;
+
+/// Protects a body while blocking code writes it. If `write` fails, the body ends early, so the other
+/// device drops what it got.
+pub fn sealed_body(
+    sealer: Sealer,
+    write: impl FnOnce(&mut dyn Write) -> Result<()> + Send + 'static,
+) -> impl Stream<Item = Result<Bytes>> + Send + 'static {
+    let (frames, mut receiver) = mpsc::channel(WAITING);
+    tokio::task::spawn_blocking(move || {
+        let mut out = SealedWriter::new(sealer, |frame| {
+            let result = frames.blocking_send(Ok(frame));
+            result.map_err(|_| io::ErrorKind::BrokenPipe.into())
+        });
+        if let Err(error) = write(&mut out).and_then(|()| Ok(out.finish()?)) {
+            let _ = frames.blocking_send(Err(error));
+        }
+    });
+    stream::poll_fn(move |context| receiver.poll_recv(context))
 }
 
 /// Checks and reads a protected body as it arrives.

@@ -10,6 +10,7 @@ devices you choose. If you like, beam also syncs the clipboard and keeps a histo
 - [Set up](#set-up)
 - [Send and receive](#send-and-receive)
 - [Always receive from a device](#always-receive-from-a-device)
+- [Share folders](#share-folders)
 - [Reach a device over the internet](#reach-a-device-over-the-internet)
 - [Sync the clipboard](#sync-the-clipboard)
 - [Keep a history](#keep-a-history)
@@ -118,6 +119,51 @@ beam receive --stop-from laptop        # ends it
 - If the folder is gone, for example because its disk is unplugged, transfers are declined. beam
   doesn't create it again.
 - On a Mac, folders like Desktop and Documents need your permission. macOS asks once.
+
+## Share folders
+
+Give a folder a name, and choose the peers that may use it. They can then get files from it whenever
+they like, while you do something else:
+
+```sh
+beam mount images:~/Pictures:ro            # on the device with the files
+beam serve on laptop
+
+beam fetch work-mac:images/2026/photo.jpg  # on laptop: saves it in the current folder
+beam fetch work-mac:images/2026 ./pictures # a whole folder, into another one
+```
+
+`:ro` means that peers can only read. Without it, a mount counts as writable, so add `:ro` unless you
+want your peers to change what is in the folder.
+
+| On the device with the files | |
+|---|---|
+| `beam mount` | Lists the mounts |
+| `beam mount images:/other/folder` | Changes a mount. Several can be named at once |
+| `beam unmount images` | Stops sharing a folder. The folder stays as it is |
+| `beam serve` | Shows who may use the mounts |
+| `beam serve on laptop phone` | Lets more peers use them. Each one can use every mount |
+| `beam serve off laptop`, `beam serve off` | Ends that for one peer, or for all |
+
+| On the other device | |
+|---|---|
+| `beam fetch work-mac:` | Lists the mounts |
+| `beam fetch work-mac:images/`, `beam fetch work-mac:images/2026/` | Lists a folder. The `/` at the end makes the difference |
+| `beam fetch work-mac:images/photo.jpg --force` | Replaces a file that is already there. A folder is merged: files with the same name are replaced, and the others stay |
+
+- All of this applies at once, also to downloads that are running, and survives restarts. Only changes
+  that you make in the settings file yourself need a `beam restart`.
+- Without `--force`, nothing is ever replaced.
+- If the connection breaks off, the download goes on where it was. If it can't, or if you press
+  Ctrl+C, nothing is left behind.
+- Links work if they stay inside the mount. In a folder that you fetch, links that lead out of that
+  folder are left out.
+- If the disk of a mount is unplugged, the mount is listed as unavailable.
+- It needs `encryption`, which is on by default. While it is off on either device, there is no access.
+
+**Think before you share your whole home folder.** It holds keys and passwords in hidden files, and
+with write access a peer could run programs on this device, for example through `~/.zshrc`. beam warns
+you about it.
 
 ## Reach a device over the internet
 
@@ -280,6 +326,8 @@ restart.
 | `peers addresses <name> <address>...` | Sets where to reach a peer, in order. `--auto` goes back to what it announces |
 | `peers remove <name>` | Unpairs a device |
 | `send`, `receive` | [Sends and receives](#send-and-receive) files, folders, text or the clipboard |
+| `mount`, `unmount`, `serve` | [Shares folders](#share-folders) with the peers you choose |
+| `fetch <peer>:<mount>/<path>` | Downloads a file or folder from a mount of a peer, or lists what is there |
 | `clipboard` | [Syncs the clipboard](#sync-the-clipboard) |
 | `history` | [Shows the history](#keep-a-history) |
 | `cleanup` | Removes expired items and unneeded files now, instead of once a day |
@@ -306,7 +354,8 @@ beam config set max_item_size 50MB
 | `listen` | `0.0.0.0` | The network address to listen on. This means all |
 | `addresses` | empty | Where others can reach this device. Found automatically if empty |
 | `public_urls` | empty | URLs of your [tunnel or proxy](#reach-a-device-over-the-internet), tried after the addresses |
-| `encryption` | `true` | Whether others have to encrypt what they send here |
+| `encryption` | `true` | Whether others have to encrypt what they send here. Needed to [share folders](#share-folders) |
+| `mounts` | empty | The shared folders, like `"images:/Users/me/Pictures:ro"`. Change them with `beam mount` |
 | `max_item_size` | `100MB` | The largest item to sync, or to receive on the clipboard. Several files count together |
 | `max_concurrent_peers` | `5` | How many devices to send to at the same time |
 | `retry_delays_seconds` | `2, 5, 15, 30, 60` | When to try again after failing to send a copy |
@@ -352,6 +401,11 @@ beam --home ~/.config/beam-2 status
 - Every request is signed, and items are encrypted with AES-256-GCM. Changed, repeated and incomplete
   data is rejected. If you turn `encryption` off, items sent to this device over plain addresses are
   not encrypted, but still signed.
+- Only the peers that you name with `beam serve on` can use your mounts, and nothing outside of them.
+  beam's own folder and its settings file can't be reached, even through a mount around them.
+- Requests about mounts are always encrypted, including the names of files and folders. Others on the
+  network can still see which devices talk to each other, when, and how much.
+- beam keeps no record of what peers do in your mounts. The log only says that they did something.
 - With a public URL, anyone can reach beam, but it only answers paired devices, and a new one while
   `beam pair` is open. After 3 wrong codes the code stops working.
 - `~/.config/beam` is only readable by you. What is stored there, including the history, is not
@@ -360,7 +414,7 @@ beam --home ~/.config/beam-2 status
 ## Troubleshooting
 
 Start with `beam doctor`. It checks the settings, permissions, the firewall, the port, the folders
-you receive into and the connection to every peer.
+you receive into, your mounts and the connection to every peer.
 
 **"No route to host", but the other device is online.** On a Mac, macOS doesn't let beam use the
 local network. Allow it in System Settings > Privacy & Security > Local Network. macOS may ask again

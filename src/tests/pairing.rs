@@ -9,6 +9,7 @@ use crate::db::Saved;
 use crate::delivery::Delivery;
 use crate::health::Health;
 use crate::server::Server;
+use crate::serving::Serving;
 
 fn wrong(code: &str) -> String {
     let first = if code.starts_with('1') { "2" } else { "1" };
@@ -81,6 +82,7 @@ async fn an_expired_code_fails() {
         Arc::new(Delivery::new(node.clone(), b.client().clone())),
         Arc::new(Replay::new(node.clone(), Arc::new(board))),
         Arc::default(),
+        Arc::new(Serving::new(&b.home, node.clone())),
     ));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();

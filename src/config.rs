@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
-use toml_edit::{Array, DocumentMut, Item, Value};
+use toml_edit::{Array, DocumentMut, Item, RawString, Value};
 
 use crate::{net, util, words};
 
@@ -26,8 +26,7 @@ pub struct Home {
 impl Home {
     /// Uses `dir`, or `~/.config/beam`, and creates it readable only by its owner.
     pub fn open(dir: Option<PathBuf>) -> Result<Self> {
-        let user = std::env::home_dir().context("can't find your home folder")?;
-        let usual = user.join(".config/beam");
+        let usual = user_folder()?.join(".config/beam");
         let dir = std::path::absolute(dir.unwrap_or_else(|| usual.clone()))?;
         if !dir.exists() {
             create_private(&dir)?;
@@ -155,6 +154,78 @@ impl From<Size> for String {
     }
 }
 
+/// A folder that peers may use, under a name. Written like `images:/Users/me/Pictures:ro`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Mount {
+    pub name: String,
+    pub folder: PathBuf,
+    /// Whether peers may change what is in it.
+    pub writable: bool,
+}
+
+const READ_ONLY: &str = ":ro";
+/// The default. Only needed for a folder whose own name ends in `:ro` or `:rw`.
+const WRITABLE: &str = ":rw";
+
+impl FromStr for Mount {
+    type Err = anyhow::Error;
+
+    fn from_str(text: &str) -> Result<Self> {
+        let example = || {
+            format!(
+                "\"{text}\" is not a mount. Write it like images:/path/to/folder, or with :ro at the end"
+            )
+        };
+        let (name, folder) = text.split_once(':').with_context(example)?;
+        check_name(name)?;
+        let (folder, writable) = match folder.strip_suffix(READ_ONLY) {
+            Some(folder) => (folder, false),
+            None => (folder.strip_suffix(WRITABLE).unwrap_or(folder), true),
+        };
+        ensure!(!folder.is_empty(), example());
+        // The shell leaves a `~` alone if it isn't at the start.
+        let folder = match folder.strip_prefix('~') {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+                user_folder()?.join(rest.trim_start_matches('/'))
+            }
+            _ => folder.into(),
+        };
+        Ok(Self {
+            name: name.into(),
+            folder,
+            writable,
+        })
+    }
+}
+
+impl TryFrom<String> for Mount {
+    type Error = anyhow::Error;
+
+    fn try_from(text: String) -> Result<Self> {
+        text.parse()
+    }
+}
+
+impl From<Mount> for String {
+    fn from(mount: Mount) -> Self {
+        let folder = mount.folder.display().to_string();
+        let ending = if !mount.writable {
+            READ_ONLY
+        } else if folder.ends_with(READ_ONLY) || folder.ends_with(WRITABLE) {
+            WRITABLE
+        } else {
+            ""
+        };
+        format!("{}:{folder}{ending}", mount.name)
+    }
+}
+
+/// The user's own folder, like `/Users/me`.
+pub fn user_folder() -> Result<PathBuf> {
+    std::env::home_dir().context("can't find your home folder")
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -164,6 +235,7 @@ pub struct Config {
     pub addresses: Vec<String>,
     pub public_urls: Vec<String>,
     pub encryption: bool,
+    pub mounts: Vec<Mount>,
     pub max_item_size: Size,
     pub max_concurrent_peers: usize,
     pub retry_delays_seconds: Vec<u64>,
@@ -185,6 +257,7 @@ impl Default for Config {
             addresses: Vec::new(),
             public_urls: Vec::new(),
             encryption: true,
+            mounts: Vec::new(),
             max_item_size: Size(100_000_000),
             max_concurrent_peers: 5,
             retry_delays_seconds: vec![2, 5, 15, 30, 60],
@@ -237,6 +310,16 @@ impl Config {
             ensure!(
                 net::is_url(&net::normalize(url, self.port)?),
                 "\"{url}\" is not a URL. Write it like https://beam.example.com"
+            );
+        }
+        for (n, Mount { name, folder, .. }) in self.mounts.iter().enumerate() {
+            ensure!(
+                self.mounts[..n].iter().all(|other| other.name != *name),
+                "there are two mounts called {name}"
+            );
+            ensure!(
+                folder.is_absolute(),
+                "the folder of the mount {name} needs its whole path, like /path/to/folder"
             );
         }
         ensure!(self.max_item_size.0 > 0, "max_item_size can't be 0");
@@ -292,6 +375,10 @@ impl Config {
 
     /// Changes one setting in the file, keeping the user's comments and layout.
     pub fn set(home: &Home, key: &str, value: &str) -> Result<()> {
+        ensure!(
+            key != MOUNTS,
+            "mounts are changed with `beam mount <name>:<folder>` and `beam unmount <name>`"
+        );
         let current = toml_edit::ser::to_document(&Self::load(home)?)?;
         let Some(old) = current.get(key).and_then(Item::as_value) else {
             let known: Vec<_> = current.iter().map(|(key, _)| key).collect();
@@ -326,9 +413,110 @@ impl Config {
             *new.decor_mut() = existing.decor().clone();
         }
         document[key] = Item::Value(new);
-        let text = document.to_string();
-        Self::parse(&text).with_context(|| format!("{key} was not changed"))?;
-        util::write_private(home.config(), text.as_bytes())
+        write(home, key, &document)
+    }
+
+    /// Adds mounts, or replaces those with the same name.
+    pub fn add_mounts(home: &Home, mounts: &[Mount]) -> Result<()> {
+        Self::change_mounts(home, |names, list| {
+            for mount in mounts {
+                let text = String::from(mount.clone());
+                match names.iter().position(|name| *name == mount.name) {
+                    Some(n) => drop(list.replace(n, text)),
+                    None => append(list, text),
+                }
+            }
+        })
+    }
+
+    pub fn remove_mounts(home: &Home, removed: &[String]) -> Result<()> {
+        Self::change_mounts(home, |names, list| {
+            for (n, _) in names
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|(_, name)| removed.contains(name))
+            {
+                remove(list, n);
+            }
+        })
+    }
+
+    /// `change` gets the names of the mounts, and the list in the file, which has the same order.
+    fn change_mounts(home: &Home, change: impl FnOnce(&[String], &mut Array)) -> Result<()> {
+        let mounts = Self::load(home)?.mounts;
+        let names: Vec<_> = mounts.into_iter().map(|mount| mount.name).collect();
+        let mut document: DocumentMut = read(home)?.parse()?;
+        let list = document
+            .entry(MOUNTS)
+            .or_insert(Item::Value(Array::new().into()));
+        change(&names, list.as_array_mut().context("mounts is not a list")?);
+        write(home, MOUNTS, &document)
+    }
+}
+
+const MOUNTS: &str = "mounts";
+
+/// Saves changed settings, unless they are not valid any more.
+fn write(home: &Home, key: &str, document: &DocumentMut) -> Result<()> {
+    let text = document.to_string();
+    Config::parse(&text).with_context(|| format!("{key} was not changed"))?;
+    util::write_private(home.config(), text.as_bytes())
+}
+
+fn raw(text: Option<&RawString>) -> &str {
+    text.and_then(RawString::as_str).unwrap_or_default()
+}
+
+/// Adds an entry to a list. If the list has one entry per line, the new one gets its own line too.
+fn append(list: &mut Array, text: String) {
+    let last = list.len().checked_sub(1).and_then(|n| list.get_mut(n));
+    let (mut indent, mut end) = ("    ".to_owned(), String::new());
+    if let Some(last) = last {
+        if let Some((_, spaces)) = raw(last.decor().prefix()).rsplit_once('\n') {
+            indent = spaces.to_owned();
+        }
+        end = raw(last.decor().suffix()).to_owned();
+        last.decor_mut().set_suffix("");
+    }
+    // Comments that belong to the last entry stay behind it.
+    end += raw(Some(list.trailing()));
+    let Some((_, closing)) = end.rsplit_once('\n') else {
+        return list.push(text);
+    };
+    let mut new = Value::from(text);
+    new.decor_mut()
+        .set_prefix(format!("{}\n{indent}", end.trim_end()));
+    list.push_formatted(new);
+    list.set_trailing(format!("\n{closing}"));
+    list.set_trailing_comma(true);
+}
+
+/// Removes an entry from a list, with the comments before and behind it.
+fn remove(list: &mut Array, n: usize) {
+    let removed = list.remove(n);
+    // What is on the line of the entry before this one.
+    let before = raw(removed.decor().prefix())
+        .split('\n')
+        .next()
+        .unwrap_or_default();
+    let next = list
+        .get(n)
+        .map(|next| raw(next.decor().prefix()).to_owned());
+    let after = next.unwrap_or_else(|| {
+        let suffix = raw(removed.decor().suffix());
+        format!("{suffix}{}", raw(Some(list.trailing())))
+    });
+    let is_comment = before.contains('#');
+    let space = match after.split_once('\n') {
+        Some((_, rest)) => format!("{}\n{rest}", before.trim_end()),
+        None if is_comment => format!("{before}\n"),
+        None if n < list.len() => before.to_owned(),
+        None => String::new(),
+    };
+    match list.get_mut(n) {
+        Some(next) => next.decor_mut().set_prefix(space),
+        None => list.set_trailing(space),
     }
 }
 
@@ -411,6 +599,10 @@ public_urls = []
 
 # Ask other devices to encrypt what they send here.
 encryption = {encryption}
+
+# Folders that peers can use, like "images:/path/to/folder:ro". Without :ro, they can also change
+# what is in them. `beam mount` changes this list, and `beam serve` chooses the peers.
+mounts = []
 
 # The largest item to sync, or to receive on the clipboard. Files sent into a folder have no limit.
 max_item_size = "{max_item_size}"
@@ -542,6 +734,106 @@ mod tests {
         assert!(relative.config().is_absolute());
         let error = home.clone().with_config(temp.path()).unwrap_err();
         assert!(error.to_string().contains("is a folder"), "{error}");
+    }
+
+    #[test]
+    fn mounts_are_read_and_written_the_same_way() {
+        for (text, folder, writable) in [
+            ("images:/a", "/a", true),
+            ("images:/a:ro", "/a", false),
+            ("images:/My Files: new:ro", "/My Files: new", false),
+            ("images:/a:ro:ro", "/a:ro", false),
+            ("images:/a:ro:rw", "/a:ro", true),
+            ("images:/a:rw:rw", "/a:rw", true),
+        ] {
+            let mount: Mount = text.parse().unwrap();
+            assert_eq!(mount.name, "images");
+            assert_eq!(
+                (mount.folder.to_str(), mount.writable),
+                (Some(folder), writable)
+            );
+            assert_eq!(String::from(mount), text);
+        }
+        assert_eq!("a:/x:rw".parse::<Mount>().unwrap(), "a:/x".parse().unwrap());
+        let user = user_folder().unwrap();
+        for (text, folder) in [
+            ("a:~", user.clone()),
+            ("a:~/x:ro", user.join("x")),
+            ("a:~x", "~x".into()),
+        ] {
+            assert_eq!(text.parse::<Mount>().unwrap().folder, folder);
+        }
+        for bad in [
+            "",
+            "images",
+            "images:",
+            "images::ro",
+            ":/a",
+            "My Files:/a",
+            "a/b:/c",
+        ] {
+            assert!(bad.parse::<Mount>().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn changing_mounts_keeps_comments_and_layout() {
+        let (_temp, home) = home();
+        let change = |before: &str, add: &[&str], removed: &[&str]| {
+            util::write_private(home.config(), before.as_bytes()).unwrap();
+            let add: Vec<Mount> = add.iter().map(|text| text.parse().unwrap()).collect();
+            Config::add_mounts(&home, &add).unwrap();
+            let removed: Vec<_> = removed.iter().map(|name| name.to_string()).collect();
+            Config::remove_mounts(&home, &removed).unwrap();
+            fs::read_to_string(home.config()).unwrap()
+        };
+        let old = "port = 7000 # mine\n";
+        assert_eq!(
+            change(old, &["a:/x"], &[]),
+            format!("{old}mounts = [\"a:/x\"]\n")
+        );
+        let line = "mounts = [\"a:/x\", \"b:/y\"] # two\nport = 7000\n";
+        let changed = change(line, &["a:/z:ro", "c:/c"], &[]);
+        assert!(changed.starts_with("mounts = [\"a:/z:ro\", \"b:/y\", \"c:/c\"] # two\nport"));
+        assert!(change(line, &[], &["a"]).starts_with("mounts = [\"b:/y\"] # two\n"));
+        assert!(change(line, &[], &["b"]).starts_with("mounts = [\"a:/x\"] # two\n"));
+        assert!(change(line, &[], &["a", "b"]).starts_with("mounts = [] # two\n"));
+
+        for comma in [",", ""] {
+            let lines = format!(
+                "mounts = [\n  # photos\n  \"a:/x\", # of a\n  # films\n  \"b:/y\"{comma} # of b\n]\n"
+            );
+            assert_eq!(
+                change(&lines, &["c:/c"], &[]),
+                "mounts = [\n  # photos\n  \"a:/x\", # of a\n  # films\n  \"b:/y\", # of b\n  \"c:/c\",\n]\n"
+            );
+            let first = change(&lines, &[], &["b"]);
+            let expected = format!("mounts = [\n  # photos\n  \"a:/x\"{comma} # of a\n]\n");
+            assert_eq!(first, expected);
+            let second = change(&lines, &[], &["a"]);
+            let expected = format!("mounts = [\n  # films\n  \"b:/y\"{comma} # of b\n]\n");
+            assert_eq!(second, expected);
+        }
+    }
+
+    #[test]
+    fn mounts_with_mistakes_are_refused() {
+        let (_temp, home) = home();
+        for (list, problem) in [
+            (r#"["a:/x", "a:/y"]"#, "two mounts called a"),
+            (r#"["a:x"]"#, "whole path"),
+            (r#"["A:/x"]"#, "can't be used as a name"),
+            (r#"["/x"]"#, "is not a mount"),
+        ] {
+            fs::write(home.config(), format!("mounts = {list}\n")).unwrap();
+            let error = format!("{:#}", Config::load(&home).unwrap_err());
+            assert!(error.contains(problem), "{error}");
+        }
+        // Its disk may be unplugged.
+        fs::write(home.config(), "mounts = [\"a:/no/such/folder\"]\n").unwrap();
+        assert_eq!(Config::load(&home).unwrap().mounts.len(), 1);
+        let error = Config::set(&home, "mounts", "a:/x").unwrap_err();
+        assert!(error.to_string().contains("beam mount"), "{error}");
     }
 
     #[test]

@@ -1,14 +1,16 @@
 //! Answers requests from other devices.
 
+mod files;
 mod uploads;
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use axum::Router;
-use axum::body::{BodyDataStream, Bytes};
+use axum::body::{Body, BodyDataStream, Bytes};
 use axum::extract::{DefaultBodyLimit, FromRequest, Json, Path, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -21,7 +23,7 @@ use tokio::time::timeout;
 
 use crate::clipboard::replay::Replay;
 use crate::crypto::pairing::{Host, Refused};
-use crate::crypto::stream::{Mode, Opener, seal};
+use crate::crypto::stream::{Mode, Opener, Sealer, seal, sealed_body};
 use crate::crypto::{Channel, Head, Nonce, Purpose, parse_key};
 use crate::db::{Peer, Saved};
 use crate::delivery::{Delivery, Event};
@@ -29,6 +31,7 @@ use crate::health::{Health, LOW_SPACE};
 use crate::node::Node;
 use crate::protocol::*;
 use crate::receiving::{Inbox, Place};
+use crate::serving::Serving;
 use crate::util::now_ms;
 use uploads::SharedUpload;
 
@@ -49,6 +52,7 @@ pub struct Server {
     delivery: Arc<Delivery>,
     replay: Arc<Replay>,
     inbox: Arc<Inbox>,
+    serving: Arc<Serving>,
     pairing: Mutex<Option<Pairing>>,
     items: Mutex<Items>,
 }
@@ -83,6 +87,7 @@ impl Server {
         delivery: Arc<Delivery>,
         replay: Arc<Replay>,
         inbox: Arc<Inbox>,
+        serving: Arc<Serving>,
     ) -> Self {
         Self {
             node,
@@ -90,6 +95,7 @@ impl Server {
             delivery,
             replay,
             inbox,
+            serving,
             pairing: Mutex::default(),
             items: Mutex::default(),
         }
@@ -103,6 +109,7 @@ impl Server {
             )
             .route(HELLO, post(hello))
             .route(CLIPS, post(clips))
+            .route(FILES, post(files::handle))
             .route(&format!("{CLIPS}/{{id}}/{{number}}/{{mark}}"), put(content))
             .with_state(self)
     }
@@ -367,15 +374,36 @@ impl Verified {
                 refusal.for_log()
             );
         }
-        let reply = Reply {
-            encryption: node.config.encryption,
-            time: now_ms(),
-            result,
-        };
-        let reply = serde_json::to_vec(&reply).expect("replies can always be written as JSON");
         let key = self.channel.sending_key(Purpose::Reply, &self.nonce);
-        Bytes::from(seal(&key, self.reply_mode, &reply)).into_response()
+        Bytes::from(seal(&key, self.reply_mode, &reply(node, result))).into_response()
     }
+
+    /// Replies with content, which blocking code writes while it is sent.
+    fn reply_with<T: Serialize>(
+        &self,
+        node: &Node,
+        result: T,
+        write: impl FnOnce(&mut dyn Write) -> Result<()> + Send + 'static,
+    ) -> Response {
+        let mut head = reply(node, Ok(result));
+        // JSON has no line breaks inside of texts, so this is the first one.
+        head.push(b'\n');
+        let key = self.channel.sending_key(Purpose::Reply, &self.nonce);
+        let body = sealed_body(Sealer::new(&key, self.reply_mode), move |out| {
+            out.write_all(&head)?;
+            write(out)
+        });
+        Body::from_stream(body).into_response()
+    }
+}
+
+fn reply<T: Serialize>(node: &Node, result: Result<T, Refusal>) -> Vec<u8> {
+    let reply = Reply {
+        encryption: node.config.encryption,
+        time: now_ms(),
+        result,
+    };
+    serde_json::to_vec(&reply).expect("replies can always be written as JSON")
 }
 
 struct SignedHeaders {

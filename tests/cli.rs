@@ -225,6 +225,86 @@ fn sending_and_receiving_explain_what_is_missing() {
 }
 
 #[test]
+fn folders_can_be_shared_while_beam_is_stopped() {
+    let temp = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(temp.path()).unwrap();
+    let home = &real.join("home");
+    let folder = real.join("My Pictures: new");
+    std::fs::create_dir(&folder).unwrap();
+    let mount = format!("images:{}", folder.display());
+    let read_only = format!("{mount}:ro");
+    assert!(succeeds(home, &["mount"]).contains("beam mount <name>:<folder>"));
+    let answer = succeeds(home, &["mount", &read_only]);
+    assert!(answer.contains("My Pictures: new (read-only)"), "{answer}");
+    assert!(answer.contains("beam serve on <peer>"), "{answer}");
+    assert!(answer.contains("beam start"), "{answer}");
+    let answer = succeeds(home, &["mount", &mount]);
+    assert!(answer.contains("Before, it was") && answer.contains("(read-only)"));
+    let list = succeeds(home, &["config", "get", "mounts"]);
+    assert_eq!(list, format!("{mount}\n"));
+
+    // The same files are reachable in two ways.
+    std::fs::create_dir(folder.join("inside")).unwrap();
+    let inside = format!("inside:{}/inside:ro", folder.display());
+    let answer = succeeds(home, &["mount", &inside]);
+    assert!(answer.contains("have files in common"), "{answer}");
+    let around = format!("all:{}", real.display());
+    let output = command(home, &["mount", &around])
+        .env("HOME", &folder)
+        .output();
+    let answer = String::from_utf8(output.unwrap().stdout).unwrap();
+    assert!(
+        answer.contains("whole home folder") && answer.contains(".zshrc"),
+        "{answer}"
+    );
+
+    let status = succeeds(home, &["status"]);
+    assert!(status.contains("Mounts:     images: "), "{status}");
+    assert!(status.contains("Serving:    off. Choose"), "{status}");
+    let status: serde_json::Value =
+        serde_json::from_str(&succeeds(home, &["status", "--json"])).unwrap();
+    assert_eq!(status["mounts"][1]["name"], "inside");
+    assert_eq!(status["mounts"][1]["read_only"], true);
+    let nobody = serde_json::json!({ "on": false, "peers": [] });
+    assert_eq!(status["serving"], nobody);
+
+    let before = std::fs::read_to_string(home.join("config.toml")).unwrap();
+    for (arguments, expected) in [
+        (&["mount", "images"][..], "Write it like"),
+        (&["mount", "x:/no/such/folder"], "has to exist"),
+        (&["mount", &mount, &read_only], "twice"),
+        (
+            &["mount", &format!("x:{}", home.display())],
+            "belongs to beam",
+        ),
+        (&["unmount", "images", "x"], "no mount called x"),
+        (&["unmount"], "NAME"),
+        (&["config", "set", "mounts", &mount], "beam mount"),
+        (&["serve", "on"], "beam pair"),
+        (&["serve", "on", "nobody"], "beam peers"),
+        (&["serve", "off", "nobody"], "beam peers"),
+        (&["fetch", "photo.jpg"], "laptop:images/photo.jpg"),
+        (&["fetch", "nobody:images"], "beam peers"),
+    ] {
+        let error = fails(home, arguments);
+        assert!(error.contains(expected), "{arguments:?}: {error}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(home.join("config.toml")).unwrap(),
+        before
+    );
+
+    succeeds(home, &["unmount", "all", "images"]);
+    assert!(succeeds(home, &["mount"]).starts_with("inside: "));
+    succeeds(home, &["config", "set", "encryption", "off"]);
+    assert!(fails(home, &["serve", "on", "nobody"]).contains("beam config set encryption on"));
+    for command in ["status", "serve", "mount"] {
+        let answer = succeeds(home, &[command]);
+        assert!(answer.contains("File access needs encryption"), "{answer}");
+    }
+}
+
+#[test]
 fn completions_know_the_commands() {
     let temp = tempfile::tempdir().unwrap();
     let home = &temp.path().join("home");

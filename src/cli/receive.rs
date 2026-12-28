@@ -190,7 +190,8 @@ fn open_folder(folder: &Path) -> Result<PathBuf> {
         .with_context(|| format!("can't use {} as a folder", folder.display()))
 }
 
-async fn interrupted() -> Result<()> {
+/// Returns when the user wants to stop, for example with Ctrl+C.
+pub async fn interrupted() -> Result<()> {
     let mut hangup = signal(SignalKind::hangup())?;
     let mut terminate = signal(SignalKind::terminate())?;
     tokio::select! {

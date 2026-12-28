@@ -10,6 +10,8 @@ use crate::util::random;
 pub const PAIR: &str = "/v1/pair";
 pub const HELLO: &str = "/v1/hello";
 pub const CLIPS: &str = "/v1/clips";
+/// Everything about mounts. Paths can be read on the network, so names are only in the body.
+pub const FILES: &str = "/v1/files";
 
 pub const DEVICE_HEADER: &str = "x-beam-device";
 pub const TIME_HEADER: &str = "x-beam-time";
@@ -38,7 +40,8 @@ pub const LAST: &str = "last";
 pub const NOT_PAIRED: &str = "it isn't paired with this device, or one of them has a new key. Run \
                               `beam pair` to pair them again";
 
-/// Wraps every reply, so the asking device always learns the other's AES setting and clock.
+/// Wraps every reply, so the asking device always learns the other's AES setting and clock. If there
+/// is content too, it follows after a line break.
 #[derive(Serialize, Deserialize)]
 pub struct Reply<T> {
     pub encryption: bool,
@@ -265,6 +268,125 @@ pub enum Answer {
     Unsupported,
     /// Something copied, for a device whose clipboard sync is off.
     ClipboardOff,
+}
+
+/// What a peer can do with the mounts of this device. A path is like `images/2026/a.jpg`: the name of
+/// a mount, and a path in it.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileRequest {
+    /// Lists a folder, or the mounts if the path is empty. The reply is a [`Listing`], and its content
+    /// one [`Entry`] per line.
+    List { path: String },
+    /// Prepares the download of a file or folder. The reply is [`Opened`].
+    Open { path: String },
+    /// Up to [`PIECE`] bytes of an opened download from this position on, as the content of the reply.
+    Read { id: String, position: u64 },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Listing {
+    /// Whether there is more in the folder than was listed.
+    pub cut: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Entry {
+    pub name: String,
+    pub kind: EntryKind,
+    pub size: u64,
+    /// In milliseconds since 1970.
+    pub modified: i64,
+    /// The permissions, like in `chmod`.
+    pub mode: u32,
+    /// Not if it is a link that leads out of the mount, or a mount whose folder is gone.
+    pub can_open: bool,
+    /// Set for mounts in which peers can't change anything.
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryKind {
+    Folder,
+    File,
+    Link,
+    /// Something like a socket.
+    #[serde(other)]
+    Other,
+}
+
+/// A download that can be read now. Its content is an archive.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Opened {
+    pub id: String,
+    pub part: Part,
+    /// The length of the archive.
+    pub length: u64,
+    pub is_folder: bool,
+    /// How many things in the folder can't be downloaded, like links that lead out of it.
+    pub left_out: u64,
+}
+
+/// Why something could not be done with a mount.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileProblem {
+    /// Says nothing about whether other peers have access.
+    NotServed,
+    EncryptionOff,
+    NoMount,
+    NotFound,
+    /// The path leads out of the mount.
+    Outside,
+    FolderGone,
+    NotAFolder,
+    /// It is neither a file nor a folder.
+    Unsupported,
+    /// Something can't be read, or changed meanwhile. Says what, and why.
+    Unreadable(String),
+    /// The download isn't open any more.
+    Interrupted,
+    Failed,
+}
+
+impl FileProblem {
+    /// What to write in the log, without file names.
+    pub fn for_log(&self) -> &'static str {
+        match self {
+            Self::NotServed => "it has no access",
+            Self::EncryptionOff => "encryption is off on this device",
+            Self::NoMount | Self::NotFound => "there is no such file, folder or mount",
+            Self::Outside => "the path leads out of the mount",
+            Self::FolderGone => "the folder of the mount is gone",
+            Self::NotAFolder | Self::Unsupported => "that isn't possible with this kind of file",
+            Self::Unreadable(_) => "something can't be read or changed meanwhile",
+            Self::Interrupted => "the download isn't open any more",
+            Self::Failed => "something went wrong on this device",
+        }
+    }
+}
+
+impl fmt::Display for FileProblem {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            Self::NotServed => "it doesn't give this device access to its files",
+            Self::EncryptionOff => {
+                "file access needs encryption, which is off there. Turn it on there with `beam \
+                 config set encryption on`, then `beam restart`"
+            }
+            Self::NoMount => "it has no such mount",
+            Self::NotFound => "there is no such file or folder",
+            Self::Outside => "that leads out of the mount",
+            Self::FolderGone => "the folder of this mount is gone. Maybe its disk is unplugged",
+            Self::NotAFolder => "that isn't a folder",
+            Self::Unsupported => "that is neither a file nor a folder",
+            Self::Unreadable(reason) => reason,
+            Self::Interrupted => "the download was interrupted there. Start it again",
+            Self::Failed => "something went wrong there, see `beam logs` on it",
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize)]

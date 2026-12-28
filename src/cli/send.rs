@@ -190,8 +190,8 @@ fn prepare(content: Content) -> Result<Prepared> {
     }
 }
 
-/// Shows how much was sent until it is dropped.
-async fn show(progress: Option<(Arc<AtomicU64>, u64)>) {
+/// Shows how much was sent or received until it is dropped.
+pub async fn show(progress: Option<(Arc<AtomicU64>, u64)>) {
     let Some((sent, total)) = progress else {
         return std::future::pending().await;
     };

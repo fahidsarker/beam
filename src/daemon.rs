@@ -26,6 +26,7 @@ use crate::presence;
 use crate::protocol::Offer;
 use crate::receiving::Inbox;
 use crate::server::Server;
+use crate::serving::Serving;
 use crate::store::Keep;
 use crate::{util, words};
 
@@ -57,6 +58,7 @@ impl Daemon {
         let health = Arc::new(Health::new(node.clone(), machine));
         let delivery = Arc::new(Delivery::new(node.clone(), client));
         let inbox = Arc::new(Inbox::default());
+        let serving = Arc::new(Serving::new(home, node.clone()));
         node.store.recover()?;
         let server = Arc::new(Server::new(
             node.clone(),
@@ -64,6 +66,7 @@ impl Daemon {
             delivery.clone(),
             replay.clone(),
             inbox.clone(),
+            serving.clone(),
         ));
         let parts = control::Parts {
             config: home.config().to_owned(),
@@ -74,6 +77,7 @@ impl Daemon {
             board: board.clone(),
             health: health.clone(),
             inbox,
+            serving: serving.clone(),
         };
 
         let mut tasks = JoinSet::new();
@@ -90,6 +94,7 @@ impl Daemon {
         tasks.spawn(replay.run());
         tasks.spawn(health.watch(delivery.clone()));
         tasks.spawn(presence::announce(delivery));
+        tasks.spawn(serving.close_old());
         tasks.spawn(cleanup::daily(node.clone()));
         tasks.spawn(cleanup::give_up(node.clone()));
         let is_on = node.db.switches()?.clipboard;

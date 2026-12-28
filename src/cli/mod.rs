@@ -4,11 +4,14 @@ mod background;
 pub(crate) mod clipboard;
 mod config;
 mod doctor;
+pub(crate) mod fetch;
 pub(crate) mod history;
+pub(crate) mod mount;
 mod pair;
 mod peers;
 pub(crate) mod receive;
 pub(crate) mod send;
+pub(crate) mod serve;
 mod setup;
 mod uninstall;
 
@@ -92,6 +95,25 @@ enum Command {
     Send(send::Send),
     /// Accept what your peers send with `beam send`, until Ctrl+C or always
     Receive(receive::Receive),
+    /// Share a folder under a name, or list the shared ones. `beam serve` chooses who may use them
+    Mount {
+        /// Like images:/path/to/folder. Add :ro to let peers only read it
+        #[arg(value_name = "NAME:FOLDER")]
+        mounts: Vec<String>,
+    },
+    /// Stop sharing folders. The folders themselves stay as they are
+    Unmount {
+        /// The names of the mounts
+        #[arg(required = true, value_name = "NAME")]
+        names: Vec<String>,
+    },
+    /// Choose the peers that may use your mounts. Shows who may do that now
+    Serve {
+        #[command(subcommand)]
+        action: Option<serve::Action>,
+    },
+    /// Download a file or folder from a mount of a peer, or list what is there
+    Fetch(fetch::Fetch),
     /// Sync what you copy with your peers. Shows whether that is on
     Clipboard {
         #[command(subcommand)]
@@ -176,6 +198,10 @@ pub fn run() -> Result<()> {
             Command::Peers { action, json } => peers::run(&home, action, json).await,
             Command::Send(send) => send::run(&home, send).await,
             Command::Receive(receive) => receive::run(&home, receive).await,
+            Command::Mount { mounts } => mount::add(&home, &mounts, chosen).await,
+            Command::Unmount { names } => mount::remove(&home, &names, chosen).await,
+            Command::Serve { action } => serve::run(&home, action).await,
+            Command::Fetch(fetch) => fetch::run(&home, fetch).await,
             Command::Clipboard { action } => clipboard::run(&home, action).await,
             Command::History(history) => history::run(&home, history).await,
             Command::Cleanup => history::cleanup(&home),
@@ -195,7 +221,10 @@ impl Command {
     fn uses_settings(&self) -> bool {
         match self {
             Self::Config { action, .. } => !matches!(action, Some(config::Action::Set { .. })),
+            Self::Mount { mounts } => mounts.is_empty(),
             Self::Status { .. }
+            | Self::Serve { .. }
+            | Self::Fetch(_)
             | Self::Pair { .. }
             | Self::Peers { .. }
             | Self::Send(_)
@@ -220,6 +249,14 @@ fn confirm() -> Result<bool> {
         println!("Nothing was changed.");
     }
     Ok(yes)
+}
+
+/// Removes what could upset the terminal: control characters, and marks that change the direction
+/// of the text after them.
+fn clean(text: &str) -> String {
+    let is_mark = |c| matches!(c, '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
+    let clean = text.chars().filter(|c| !c.is_control() && !is_mark(*c));
+    clean.collect()
 }
 
 /// How long ago something happened, like `5 minutes ago`.

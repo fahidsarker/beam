@@ -48,13 +48,8 @@ pub async fn run(home: &Home, action: Option<Action>, json: bool, chosen: bool) 
             refuse_other_file(home, chosen).await?;
             Config::set(home, &setting, &value.join(" "))?;
             print!("Saved.");
-            if let Some(used) = other_file(home).await? {
-                let file = home.config().display();
-                print!(
-                    " The running beam uses {} though. To use {file} instead, run: \
-                     beam --config {file} restart",
-                    used.display()
-                );
+            if let Some(note) = unused(home).await? {
+                print!(" {note}");
             } else if control::status(home).await?.is_some() {
                 print!(" Use it now with: beam restart");
             }
@@ -70,6 +65,18 @@ pub async fn other_file(home: &Home) -> Result<Option<PathBuf>> {
     Ok(running
         .map(|running| running.config)
         .filter(|used| !is_same(used, home.config())))
+}
+
+/// Says so if the running program doesn't use the settings that were just changed.
+pub async fn unused(home: &Home) -> Result<Option<String>> {
+    let file = home.config().display();
+    Ok(other_file(home).await?.map(|used| {
+        format!(
+            "The running beam uses {} though. To use {file} instead, run: beam --config {file} \
+             restart",
+            used.display()
+        )
+    }))
 }
 
 pub fn is_same(a: &Path, b: &Path) -> bool {

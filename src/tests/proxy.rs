@@ -89,6 +89,43 @@ pub async fn lose_a_reply(target: String) -> (String, Arc<AtomicBool>) {
     (address, done)
 }
 
+/// Forwards connections to `target`, but breaks one off once `after` bytes of a reply went through.
+/// Then it calls `cut`.
+pub async fn cut_off(target: String, after: u64, cut: impl Fn() + Send + Sync + 'static) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let state = Arc::new((AtomicBool::new(false), cut));
+    tokio::spawn(async move {
+        while let Ok((mut from, _)) = listener.accept().await {
+            let mut to = TcpStream::connect(&target).await.unwrap();
+            let state = state.clone();
+            tokio::spawn(async move {
+                let (mut from_read, mut from_write) = from.split();
+                let (to_read, mut to_write) = to.split();
+                let (is_done, cut) = &*state;
+                let limit = if is_done.load(Ordering::SeqCst) {
+                    u64::MAX
+                } else {
+                    after
+                };
+                let mut reply = to_read.take(limit);
+                tokio::select! {
+                    // Ends without sending anything more if the limit was reached.
+                    _ = copy(&mut reply, &mut from_write) => {}
+                    _ = async {
+                        let _ = copy(&mut from_read, &mut to_write).await;
+                        std::future::pending::<()>().await;
+                    } => {}
+                }
+                if reply.limit() == 0 && !is_done.swap(true, Ordering::SeqCst) {
+                    cut();
+                }
+            });
+        }
+    });
+    address
+}
+
 /// Like nginx and Cloudflare: refuses requests with a body over `limit` bytes, whether or not it
 /// says so first.
 pub async fn limit_uploads(target: String, limit: u64) -> String {

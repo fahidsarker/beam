@@ -8,9 +8,9 @@ use serde::Serialize;
 
 use super::background::{SET_CLOCK, check_port, clock_warning};
 use super::config::is_same;
-use super::print_json;
+use super::{mount, print_json};
 use crate::client::Client;
-use crate::config::{Config, Home};
+use crate::config::{Config, Home, Mount};
 use crate::control::{self, Ask, Checked, ClipboardChecked, Connection, Contacted, Status};
 use crate::db::Peer;
 use crate::health::{Access, Firewall, firewall};
@@ -129,6 +129,7 @@ async fn examine(home: &Home) -> Result<Vec<Finding>> {
             findings.extend(permissions(clipboard));
         }
         findings.extend(checked.approved.into_iter().map(approved_folder));
+        findings.extend(checked.mounts.into_iter().map(mounted_folder));
         let contacted: Vec<Contacted> = ask(home, &Ask::Sync { peer: None }).await?;
         findings.extend(contacted.into_iter().map(connection));
     }
@@ -199,6 +200,27 @@ fn approved_folder((folder, access): (PathBuf, Access)) -> Finding {
             &check,
             "beam may not save files there",
             format!("{}, or choose another folder.", words::ALLOW_FOLDER),
+        ),
+        Access::Waiting => Finding::bad(&check, words::FOLDER_WAITING, words::ANSWER_FOLDER),
+    }
+}
+
+fn mounted_folder((mount, access): (Mount, Access)) -> Finding {
+    let check = format!("Mount {} in {}", mount.name, mount.folder.display());
+    match access {
+        Access::Allowed => Finding::good(&check, "works"),
+        Access::Missing => Finding::bad(
+            &check,
+            "the folder is gone, so peers can't use it",
+            format!(
+                "Connect the disk it is on, or run: beam unmount {}",
+                mount.name
+            ),
+        ),
+        Access::Denied => Finding::bad(
+            &check,
+            "beam may not use it",
+            format!("{}.", mount::how_to_allow(&mount)),
         ),
         Access::Waiting => Finding::bad(&check, words::FOLDER_WAITING, words::ANSWER_FOLDER),
     }

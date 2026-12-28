@@ -7,7 +7,8 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+use tempfile::TempDir;
 
 use super::archive::{Archive, Unpacked, label, unpack};
 use super::pipe::PipeReader;
@@ -152,13 +153,21 @@ pub fn numbered(name: &OsStr, number: u32) -> OsString {
     numbered
 }
 
+/// What the names of beam's temporary files and folders start with.
+pub const TEMPORARY: &str = ".beam-";
+
+/// A place for what is still arriving. It is in the same folder, so that moving something to its
+/// final place takes one step.
+fn temporary_in(folder: &Path) -> Result<TempDir> {
+    tempfile::Builder::new()
+        .prefix(TEMPORARY)
+        .tempdir_in(folder)
+        .with_context(|| format!("can't write to {}", folder.display()))
+}
+
 /// Saves something sent by hand in this folder, once it arrived completely. Returns where it is.
 pub fn save(mut stream: PipeReader, parts: &[Part], folder: &Path) -> Result<Vec<PathBuf>> {
-    // In the same folder, so that moving it to its place takes one step.
-    let temp = tempfile::Builder::new()
-        .prefix(".beam-")
-        .tempdir_in(folder)
-        .with_context(|| format!("can't write to {}", folder.display()))?;
+    let temp = temporary_in(folder)?;
     let unpacked = match files(parts) {
         Some(part) => unpack(stream, temp.path(), part)?,
         None => {
@@ -200,6 +209,132 @@ fn move_new(from: &Path, folder: &Path, name: &OsStr) -> Result<PathBuf> {
         }
     }
     bail!("there is no free name for it")
+}
+
+/// Saves files and folders under these names, once they arrived completely. The folder is created if
+/// it is missing. With `force`, files are replaced and folders merged. Returns where they are.
+pub fn save_as(
+    stream: PipeReader,
+    part: &Part,
+    names: &[OsString],
+    folder: &Path,
+    force: bool,
+) -> Result<Vec<PathBuf>> {
+    let created = create_folders(folder)?;
+    let save = || {
+        let temp = temporary_in(folder)?;
+        let unpacked = unpack(stream, temp.path(), part)?;
+        // Otherwise the other device could choose what it creates here.
+        ensure!(
+            unpacked.names == names,
+            "something else arrived than expected"
+        );
+        put(&unpacked, temp.path(), folder, force)
+    };
+    let saved = save();
+    if saved.is_err() {
+        for folder in created.iter().rev() {
+            // Stays if something else is in it by now.
+            let _ = fs::remove_dir(folder);
+        }
+    }
+    saved
+}
+
+/// Creates a folder and those around it. Returns those that were missing, the outermost first.
+fn create_folders(folder: &Path) -> Result<Vec<PathBuf>> {
+    let missing = folder.ancestors().take_while(|folder| !folder.exists());
+    let mut missing: Vec<_> = missing.map(Path::to_owned).collect();
+    missing.reverse();
+    fs::create_dir_all(folder)
+        .with_context(|| format!("can't use {} as a folder", folder.display()))?;
+    Ok(missing)
+}
+
+/// Moves everything that was unpacked to its place. Finds out first whether that works, so that
+/// nothing is changed if it doesn't.
+fn put(unpacked: &Unpacked, temp: &Path, folder: &Path, force: bool) -> Result<Vec<PathBuf>> {
+    let places = unpacked.names.iter().map(|name| folder.join(name));
+    let places: Vec<_> = places.collect();
+    for (name, place) in unpacked.names.iter().zip(&places) {
+        check_place(&temp.join(name), place, force)?;
+    }
+    let mut moved = 0;
+    for (name, place) in unpacked.names.iter().zip(&places) {
+        let result = merge(
+            unpacked,
+            &temp.join(name),
+            Path::new(name),
+            place,
+            force,
+            &mut moved,
+        );
+        result.with_context(|| match moved {
+            0 => "nothing was changed".to_owned(),
+            moved => format!("only a part of it was saved (moved so far: {moved})"),
+        })?;
+    }
+    Ok(places)
+}
+
+/// Whether something with this name can be saved here.
+pub fn check_name_is_free(place: &Path, is_folder: bool, force: bool) -> Result<()> {
+    let Ok(there) = place.symlink_metadata() else {
+        return Ok(());
+    };
+    let shown = place.display();
+    ensure!(force, "{shown} already exists. Add --force to replace it");
+    ensure!(
+        is_folder == there.is_dir(),
+        "{shown} is {}, so it can't be replaced. Move it away first",
+        if is_folder {
+            "not a folder here, but it is one there"
+        } else {
+            "a folder here, but not there"
+        }
+    );
+    Ok(())
+}
+
+/// Like [`check_name_is_free`], for everything in a folder too.
+fn check_place(from: &Path, to: &Path, force: bool) -> Result<()> {
+    let is_folder = from.symlink_metadata()?.is_dir();
+    check_name_is_free(to, is_folder, force)?;
+    if is_folder && to.exists() {
+        for path in contents(from)? {
+            check_place(&path, &to.join(path.file_name().unwrap_or_default()), force)?;
+        }
+    }
+    Ok(())
+}
+
+/// Moves a file or folder to a place that was checked. `name` is what it is called in the archive.
+/// Without `force`, what appeared there since the check is not touched.
+fn merge(
+    unpacked: &Unpacked,
+    from: &Path,
+    name: &Path,
+    to: &Path,
+    force: bool,
+    moved: &mut usize,
+) -> Result<()> {
+    let cant_write = || format!("can't write {}", to.display());
+    match to.symlink_metadata() {
+        Ok(there) if force && there.is_dir() => {
+            for path in contents(from)? {
+                let inside = path.file_name().unwrap_or_default();
+                let name = name.join(inside);
+                merge(unpacked, &path, &name, &to.join(inside), force, moved)?;
+            }
+            return Ok(());
+        }
+        // A folder that appeared since the check is not replaced by this either.
+        Ok(_) if force => fs::rename(from, to),
+        _ => rename_new(from, to),
+    }
+    .with_context(cant_write)?;
+    *moved += 1;
+    unpacked.finish(name, to).with_context(cant_write)
 }
 
 #[cfg(test)]
@@ -286,6 +421,179 @@ mod tests {
             try_with(&["private"]).1,
             format!("private: {}", words::CANT_READ_FILE)
         );
+    }
+
+    /// Everything in a folder, like `dir/a.txt=content`.
+    fn tree(folder: &Path) -> Vec<String> {
+        let mut found = Vec::new();
+        for path in contents(folder).unwrap() {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            if path.is_symlink() || path.is_file() {
+                let content = fs::read_to_string(&path).unwrap_or_default();
+                found.push(format!("{name}={content}"));
+            } else {
+                found.push(format!("{name}/"));
+                found.extend(tree(&path).iter().map(|inside| format!("{name}/{inside}")));
+            }
+        }
+        found
+    }
+
+    /// Creates files, like `dir/a.txt=content`, and folders, like `dir/`.
+    fn plant(folder: &Path, files: &[&str]) {
+        for file in files {
+            match file.split_once('=') {
+                Some((name, content)) => {
+                    fs::create_dir_all(folder.join(name).parent().unwrap()).unwrap();
+                    fs::write(folder.join(name), content).unwrap();
+                }
+                None => fs::create_dir_all(folder.join(file)).unwrap(),
+            }
+        }
+    }
+
+    /// Saves `new` in a folder that has `old` in it.
+    fn save_over(old: &[&str], new: &[&str], force: bool) -> (Result<Vec<PathBuf>>, Vec<String>) {
+        let temp = tempfile::tempdir().unwrap();
+        let [from, to] = ["from", "to"].map(|name| temp.path().join(name));
+        plant(temp.path(), &["from/", "to/"]);
+        plant(&from, new);
+        plant(&to, old);
+        let archive = Archive::of(&contents(&from).unwrap()).unwrap();
+        let mut stream = Vec::new();
+        let everything = 0..archive.length();
+        archive
+            .write(everything, &mut stream, &Default::default())
+            .unwrap();
+        let names: Vec<_> = contents(&from).unwrap();
+        let names: Vec<_> = names
+            .iter()
+            .map(|path| path.file_name().unwrap().into())
+            .collect();
+        let saved = save_as(stream.into(), &archive.part(), &names, &to, force);
+        (saved, tree(&to))
+    }
+
+    #[test]
+    fn only_force_replaces_files_and_merges_folders() {
+        let old = ["a=1", "dir/keep=1", "dir/sub/x=1"];
+        let new = ["b=2", "dir/new=2", "dir/sub/x=2", "dir/sub/y=2"];
+        let before = ["a=1", "dir/", "dir/keep=1", "dir/sub/", "dir/sub/x=1"];
+        let (result, after) = save_over(&old, &new, false);
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("dir already exists") && error.contains("--force"),
+            "{error}"
+        );
+        assert_eq!(after, before);
+
+        let (result, after) = save_over(&old, &new, true);
+        assert_eq!(result.unwrap().len(), 2);
+        let merged = [
+            "dir/",
+            "dir/keep=1",
+            "dir/new=2",
+            "dir/sub/",
+            "dir/sub/x=2",
+            "dir/sub/y=2",
+        ];
+        assert_eq!(after, [&["a=1", "b=2"], &merged[..]].concat());
+
+        // Nothing is changed if a part of it can't be.
+        for (old, new) in [
+            (["b/", "z=1"], ["a=2", "b=2"]),
+            (["b=1", "z=1"], ["a=2", "b/"]),
+            (["dir/b/x=1", "z=1"], ["dir/a=2", "dir/b=2"]),
+            (["dir/b=1", "z=1"], ["dir/a=2", "dir/b/x=2"]),
+        ] {
+            let (_, before) = save_over(&old, &[], true);
+            let (result, after) = save_over(&old, &new, true);
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("can't be replaced"), "{error}");
+            assert_eq!(after, before);
+        }
+    }
+
+    #[test]
+    fn what_appears_after_the_check_is_only_replaced_with_force() {
+        for (new, old) in [("a=2", "a=1"), ("a/x=2", "a/x=1"), ("a/x=2", "a/")] {
+            let temp = tempfile::tempdir().unwrap();
+            let (from, to) = (temp.path().join("from"), temp.path().join("to"));
+            plant(temp.path(), &["from/", "to/"]);
+            plant(&from, &[new]);
+            plant(&to, &[old]);
+            let unpacked = Unpacked::default();
+            let before = tree(&to);
+            let mut moved = 0;
+            let mut merge = |force| {
+                let (from, to) = (from.join("a"), to.join("a"));
+                merge(&unpacked, &from, Path::new("a"), &to, force, &mut moved)
+            };
+            let error = merge(false).unwrap_err();
+            let error = error.downcast_ref::<std::io::Error>().unwrap();
+            assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+            assert_eq!(tree(&to), before);
+            merge(true).unwrap();
+            assert!(tree(&to).contains(&new.to_owned()));
+            assert_eq!(moved, 1);
+        }
+    }
+
+    #[test]
+    fn what_was_not_asked_for_is_not_saved() {
+        let temp = tempfile::tempdir().unwrap();
+        plant(temp.path(), &["from/.zshrc=x"]);
+        let archive = Archive::of(&contents(&temp.path().join("from")).unwrap()).unwrap();
+        let mut stream = Vec::new();
+        let everything = 0..archive.length();
+        archive
+            .write(everything, &mut stream, &Default::default())
+            .unwrap();
+        let folder = temp.path().join("new/folder");
+        let save = |stream: &[u8], name: &str| {
+            let names = [name.into()];
+            save_as(
+                stream.to_vec().into(),
+                &archive.part(),
+                &names,
+                &folder,
+                false,
+            )
+        };
+        let error = save(&stream, "notes.txt").unwrap_err().to_string();
+        assert!(error.contains("something else"), "{error}");
+        save(&stream[..600], ".zshrc").unwrap_err();
+        // The folders were only created for this.
+        assert!(!temp.path().join("new").exists());
+        assert_eq!(save(&stream, ".zshrc").unwrap(), [folder.join(".zshrc")]);
+    }
+
+    #[test]
+    fn a_link_is_replaced_and_not_followed() {
+        let temp = tempfile::tempdir().unwrap();
+        plant(
+            temp.path(),
+            &["from/a=2", "from/dir/x=2", "to/", "other/x=1", "file=1"],
+        );
+        let to = temp.path().join("to");
+        symlink("../file", to.join("a")).unwrap();
+        symlink("../other", to.join("dir")).unwrap();
+        let save = |name: &str| {
+            let archive = Archive::of(&[temp.path().join("from").join(name)]).unwrap();
+            let mut stream = Vec::new();
+            let everything = 0..archive.length();
+            archive
+                .write(everything, &mut stream, &Default::default())
+                .unwrap();
+            save_as(stream.into(), &archive.part(), &[name.into()], &to, true)
+        };
+        save("a").unwrap();
+        save("dir").unwrap_err();
+        assert!(!to.join("a").is_symlink());
+        assert_eq!(fs::read(to.join("a")).unwrap(), b"2");
+        for (path, content) in [("file", b"1"), ("other/x", b"1")] {
+            assert_eq!(fs::read(temp.path().join(path)).unwrap(), content);
+        }
     }
 
     #[test]
