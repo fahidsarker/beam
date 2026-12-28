@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.90"
 description = "Beam any files anywhere"
+license = "MIT"
+repository = "https://github.com/fahidsarker/beam"
+readme = "README.md"
+keywords = ["file-transfer", "clipboard", "sync", "p2p", "cli"]
+categories = ["command-line-utilities"]
 
 [dependencies]
 anyhow = "1"

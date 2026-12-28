@@ -1,10 +1,26 @@
-# beam
+<p align="center">
+  <img src="logo.png" alt="Beam. Any files, anywhere." width="560">
+</p>
 
-Beam any files anywhere.
+<p align="center">
+  <a href="https://github.com/fahidsarker/beam/actions/workflows/ci.yml"><img src="https://github.com/fahidsarker/beam/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey.svg" alt="Platforms: macOS and Linux">
+  <a href="https://buymeacoffee.com/fahidsarker"><img src="https://img.shields.io/badge/buy%20me%20a%20coffee-FFDD00.svg?logo=buymeacoffee&logoColor=black" alt="Buy me a coffee"></a>
+</p>
+
+# beam
 
 beam sends files, folders and text directly between your own devices, at home or over the internet,
 without a server in between. A device can receive while you use it for something else, from the
 devices you choose. If you like, beam also syncs the clipboard and keeps a history of it.
+
+```sh
+beam receive ./inbox                   # on one device
+beam send work-mac ./dir photo.jpg     # on the other
+```
+
+![The shared folders of another device in the terminal, with a preview of a file](screenshots/browse.png)
 
 - [Install](#install)
 - [Set up](#set-up)
@@ -21,6 +37,9 @@ devices you choose. If you like, beam also syncs the clipboard and keeps a histo
 - [Security](#security)
 - [Troubleshooting](#troubleshooting)
 - [Uninstall](#uninstall)
+- [Development](#development)
+- [Support](#support)
+- [License](#license)
 
 ## Install
 
@@ -28,7 +47,7 @@ beam runs on macOS and Linux. To build it, you need [Rust](https://rustup.rs) 1.
 Linux also a C compiler, like the package `build-essential` or `gcc`.
 
 ```sh
-cargo install --path . --locked
+cargo install --git https://github.com/fahidsarker/beam --locked
 ```
 
 This puts `beam` in `~/.cargo/bin`. Install it on every device you want to use.
@@ -358,6 +377,13 @@ restart.
 
 ## Commands
 
+<details>
+<summary>The output of <code>beam --help</code></summary>
+
+![The list of commands that beam --help prints](screenshots/help.png)
+
+</details>
+
 | Command | What it does |
 |---|---|
 | `setup` | Sets up this device step by step |
@@ -507,3 +533,29 @@ beam uninstall
 
 This stops beam and deletes its settings, paired devices and history. A settings file outside
 `~/.config/beam` is left alone. Then delete the program with `cargo uninstall beam`.
+
+## Development
+
+```sh
+git clone https://github.com/fahidsarker/beam
+cd beam
+cargo test --locked
+cargo install --path . --locked        # installs your version
+```
+
+Before you open a pull request, also run what [CI](.github/workflows/ci.yml) checks:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets --locked -- -D warnings
+```
+
+On Linux, the clipboard tests need a few more packages, which are listed in the CI file.
+
+## Support
+
+If beam is useful to you, you can [buy me a coffee](https://buymeacoffee.com/fahidsarker).
+
+## License
+
+[MIT](LICENSE)
