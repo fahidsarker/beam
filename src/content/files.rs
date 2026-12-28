@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::fmt::Display;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -10,7 +11,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use tempfile::TempDir;
 
-use super::archive::{Archive, Unpacked, label, unpack};
+use super::archive::{Archive, IsHidden, Unpacked, label, unpack};
 use super::pipe::PipeReader;
 use super::system::{quarantine, rename_new, unlock};
 use crate::clipboard::Formats;
@@ -220,61 +221,92 @@ pub fn save_as(
     folder: &Path,
     force: bool,
 ) -> Result<Vec<PathBuf>> {
-    let created = create_folders(folder)?;
-    let save = || {
-        let temp = temporary_in(folder)?;
-        let unpacked = unpack(stream, temp.path(), part)?;
+    // A link that leads nowhere is there too, and can't be used.
+    let existing = folder.ancestors().find(|f| f.symlink_metadata().is_ok());
+    let existing = existing
+        .filter(|existing| existing.is_dir())
+        .with_context(|| cant_use(folder))?;
+    let arriving = Arriving::near(existing)?;
+    let arrived = arriving.receive(stream, part, names)?;
+    arrived.put(folder, force, &|_, _| false)
+}
+
+fn cant_use(folder: &Path) -> String {
+    format!("can't use {} as a folder", folder.display())
+}
+
+/// A place for files and folders until all of them arrived. Dropping it removes them.
+pub struct Arriving(TempDir);
+
+impl Arriving {
+    /// `folder` has to be on the same disk as the final place.
+    pub fn near(folder: &Path) -> Result<Self> {
+        temporary_in(folder).map(Self)
+    }
+
+    /// Unpacks a stream that has to have exactly these files and folders at its top level.
+    pub fn receive(self, stream: PipeReader, part: &Part, names: &[OsString]) -> Result<Arrived> {
+        let unpacked = unpack(stream, self.0.path(), part)?;
         // Otherwise the other device could choose what it creates here.
         ensure!(
             unpacked.names == names,
             "something else arrived than expected"
         );
-        put(&unpacked, temp.path(), folder, force)
-    };
-    let saved = save();
-    if saved.is_err() {
-        for folder in created.iter().rev() {
-            // Stays if something else is in it by now.
-            let _ = fs::remove_dir(folder);
-        }
-    }
-    saved
-}
-
-/// Creates a folder and those around it. Returns those that were missing, the outermost first.
-fn create_folders(folder: &Path) -> Result<Vec<PathBuf>> {
-    let missing = folder.ancestors().take_while(|folder| !folder.exists());
-    let mut missing: Vec<_> = missing.map(Path::to_owned).collect();
-    missing.reverse();
-    fs::create_dir_all(folder)
-        .with_context(|| format!("can't use {} as a folder", folder.display()))?;
-    Ok(missing)
-}
-
-/// Moves everything that was unpacked to its place. Finds out first whether that works, so that
-/// nothing is changed if it doesn't.
-fn put(unpacked: &Unpacked, temp: &Path, folder: &Path, force: bool) -> Result<Vec<PathBuf>> {
-    let places = unpacked.names.iter().map(|name| folder.join(name));
-    let places: Vec<_> = places.collect();
-    for (name, place) in unpacked.names.iter().zip(&places) {
-        check_place(&temp.join(name), place, force)?;
-    }
-    let mut moved = 0;
-    for (name, place) in unpacked.names.iter().zip(&places) {
-        let result = merge(
+        Ok(Arrived {
+            temp: self.0,
             unpacked,
-            &temp.join(name),
-            Path::new(name),
-            place,
-            force,
-            &mut moved,
-        );
-        result.with_context(|| match moved {
-            0 => "nothing was changed".to_owned(),
-            moved => format!("only a part of it was saved (moved so far: {moved})"),
-        })?;
+        })
     }
-    Ok(places)
+}
+
+/// Files and folders that arrived completely, but are not in their final place yet.
+pub struct Arrived {
+    temp: TempDir,
+    unpacked: Unpacked,
+}
+
+impl Arrived {
+    /// Moves them into a folder, which is created if it is missing. What `is_hidden` says is never
+    /// replaced or merged.
+    pub fn put(&self, folder: &Path, force: bool, is_hidden: IsHidden) -> Result<Vec<PathBuf>> {
+        let missing = folder.ancestors().take_while(|folder| !folder.exists());
+        let missing: Vec<_> = missing.collect();
+        let created = fs::create_dir_all(folder).with_context(|| cant_use(folder));
+        let moved = created.and_then(|()| self.move_into(folder, force, is_hidden));
+        if moved.is_err() {
+            for folder in missing {
+                // Stays if something else is in it by now.
+                let _ = fs::remove_dir(folder);
+            }
+        }
+        moved
+    }
+
+    /// Finds out first whether it works, so that nothing is changed if it doesn't.
+    fn move_into(&self, folder: &Path, force: bool, is_hidden: IsHidden) -> Result<Vec<PathBuf>> {
+        let Self { temp, unpacked } = self;
+        let places = unpacked.names.iter().map(|name| folder.join(name));
+        let places: Vec<_> = places.collect();
+        for (name, place) in unpacked.names.iter().zip(&places) {
+            check_place(&temp.path().join(name), place, force, is_hidden)?;
+        }
+        let mut moved = 0;
+        for (name, place) in unpacked.names.iter().zip(&places) {
+            let result = merge(
+                unpacked,
+                &temp.path().join(name),
+                Path::new(name),
+                place,
+                force,
+                &mut moved,
+            );
+            result.with_context(|| match moved {
+                0 => "nothing was changed".to_owned(),
+                moved => format!("only a part of it was saved (moved so far: {moved})"),
+            })?;
+        }
+        Ok(places)
+    }
 }
 
 /// Whether something with this name can be saved here.
@@ -286,23 +318,33 @@ pub fn check_name_is_free(place: &Path, is_folder: bool, force: bool) -> Result<
     ensure!(force, "{shown} already exists. Add --force to replace it");
     ensure!(
         is_folder == there.is_dir(),
-        "{shown} is {}, so it can't be replaced. Move it away first",
+        "{shown} {}, so it can't be replaced. Move it away first",
         if is_folder {
-            "not a folder here, but it is one there"
+            "isn't a folder, but the new one is"
         } else {
-            "a folder here, but not there"
+            "is a folder, but the new one isn't"
         }
     );
     Ok(())
 }
 
+/// Why something is not replaced, even with `force`.
+pub fn belongs_to_beam(shown: impl Display) -> String {
+    format!("{shown} belongs to beam itself, so it can't be replaced")
+}
+
 /// Like [`check_name_is_free`], for everything in a folder too.
-fn check_place(from: &Path, to: &Path, force: bool) -> Result<()> {
+fn check_place(from: &Path, to: &Path, force: bool, is_hidden: IsHidden) -> Result<()> {
     let is_folder = from.symlink_metadata()?.is_dir();
     check_name_is_free(to, is_folder, force)?;
-    if is_folder && to.exists() {
+    let Ok(there) = to.symlink_metadata() else {
+        return Ok(());
+    };
+    ensure!(!is_hidden(to, &there), belongs_to_beam(to.display()));
+    if is_folder {
         for path in contents(from)? {
-            check_place(&path, &to.join(path.file_name().unwrap_or_default()), force)?;
+            let to = to.join(path.file_name().unwrap_or_default());
+            check_place(&path, &to, force, is_hidden)?;
         }
     }
     Ok(())
@@ -563,6 +605,12 @@ mod tests {
         let error = save(&stream, "notes.txt").unwrap_err().to_string();
         assert!(error.contains("something else"), "{error}");
         save(&stream[..600], ".zshrc").unwrap_err();
+        // Nothing is read if the folder can't be used.
+        symlink("gone", temp.path().join("link")).unwrap();
+        let elsewhere = temp.path().join("link/folder");
+        let part = archive.part();
+        let error = save_as(Vec::new().into(), &part, &[], &elsewhere, false).unwrap_err();
+        assert!(error.to_string().contains("as a folder"), "{error}");
         // The folders were only created for this.
         assert!(!temp.path().join("new").exists());
         assert_eq!(save(&stream, ".zshrc").unwrap(), [folder.join(".zshrc")]);

@@ -14,6 +14,7 @@ mod requests;
 mod serving;
 mod syncing;
 mod transfers;
+mod uploading;
 mod urls;
 
 use std::fs;

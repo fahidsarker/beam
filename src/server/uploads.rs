@@ -10,7 +10,7 @@ use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
 
-use super::{ItemKey, OFFER_LIFETIME, Server, Verified, failed};
+use super::{Goal, ItemKey, OFFER_LIFETIME, Server, Verified, failed};
 use crate::clipboard::Formats;
 use crate::config::Size;
 use crate::content::archive::{Problem, unpack};
@@ -20,6 +20,7 @@ use crate::db::Peer;
 use crate::db::items::Origin;
 use crate::protocol::*;
 use crate::receiving::{Arrived, Incoming, Place, Transfer, Turn, stopped};
+use crate::serving;
 use crate::store::{Added, Keep};
 
 /// How long the sender may take to start with the next piece.
@@ -44,6 +45,8 @@ pub struct Upload {
     broken: Arc<OnceLock<Refusal>>,
     /// How it ended.
     result: Option<Result<(), Refusal>>,
+    /// What is uploaded, if it goes into a mount.
+    mount: Option<Arc<serving::Upload>>,
 }
 
 /// Handles one piece.
@@ -59,7 +62,7 @@ pub async fn receive(
         return Ok(());
     };
     let mut state = upload.clone().lock_owned().await;
-    let result = state.take(request, number, last).await;
+    let result = state.take(server, request, number, last).await;
     let next = state.next;
     drop(state);
     let server = server.clone();
@@ -109,11 +112,12 @@ impl Server {
                 Err(Refusal::NotOffered)
             };
         };
-        let turn = match accepted.place {
-            Some(place) => Some(self.begin(peer, &accepted.offer, place)?),
-            None => None,
+        let goal = match accepted.goal {
+            Goal::ByHand(place) => Goal::ByHand(self.begin(peer, &accepted.offer, place)?),
+            Goal::Clipboard => Goal::Clipboard,
+            Goal::Mount(upload) => Goal::Mount(upload),
         };
-        let upload = Upload::start(self.clone(), peer.clone(), accepted.offer, turn);
+        let upload = Upload::start(self.clone(), peer.clone(), accepted.offer, goal);
         let upload = Arc::new(AsyncMutex::new(upload));
         items.uploads.insert(key.clone(), upload.clone());
         Ok(Some(upload))
@@ -174,17 +178,28 @@ impl Server {
 }
 
 impl Upload {
-    fn start(server: Arc<Server>, peer: Peer, offer: Offer, turn: Option<Turn>) -> Self {
+    fn start(server: Arc<Server>, peer: Peer, offer: Offer, goal: Goal<Turn>) -> Self {
         let (writer, content) = pipe();
         let broken = Arc::new(OnceLock::new());
         let left = offer.max_length();
         let why = broken.clone();
-        let using = tokio::spawn(async move {
-            match turn {
-                Some(turn) => receive_by_hand(&server, peer, offer, turn, content, &why).await,
-                None => receive_to_store(&server, peer, offer, content).await,
+        let mut mount = None;
+        let using = match goal {
+            Goal::Clipboard => {
+                tokio::spawn(async move { receive_to_store(&server, peer, offer, content).await })
             }
-        });
+            Goal::ByHand(turn) => tokio::spawn(async move {
+                receive_by_hand(&server, peer, offer, turn, content, &why).await
+            }),
+            Goal::Mount(upload) => {
+                mount = Some(upload.clone());
+                // Not the server itself: it holds the other end of `content`, so neither would end when
+                // beam stops.
+                let serving = server.serving.clone();
+                let save = move || serving.save(&upload, content);
+                tokio::spawn(blocking(move || save().map_err(Refusal::Files)))
+            }
+        };
         Self {
             next: 0,
             previous: None,
@@ -193,15 +208,20 @@ impl Upload {
             using: Some(using),
             broken,
             result: None,
+            mount,
         }
     }
 
     async fn take(
         &mut self,
+        server: &Server,
         request: &mut Verified,
         number: u64,
         last: bool,
     ) -> Result<(), Refusal> {
+        if self.mount.is_some() && !request.is_private() {
+            return Err(Refusal::EncryptionRequired);
+        }
         if let Some(previous) = self.previous
             && number + 1 == self.next
         {
@@ -220,6 +240,11 @@ impl Upload {
         }
         if number != self.next {
             return Err(self.fail(invalid("a piece is missing")));
+        }
+        if let Some(upload) = &self.mount
+            && let Err(problem) = server.serving.check_upload(upload)
+        {
+            return Err(self.fail(Refusal::Files(problem)));
         }
         let Some(writer) = self.writer.take() else {
             return Err(Refusal::Interrupted);

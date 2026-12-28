@@ -285,6 +285,9 @@ fn folders_can_be_shared_while_beam_is_stopped() {
         (&["serve", "off", "nobody"], "beam peers"),
         (&["fetch", "photo.jpg"], "laptop:images/photo.jpg"),
         (&["fetch", "nobody:images"], "beam peers"),
+        (&["upload", "photo.jpg"], "PEER:FOLDER"),
+        (&["upload", "photo.jpg", "images"], "laptop:videos"),
+        (&["upload", "photo.jpg", "nobody:images"], "beam peers"),
     ] {
         let error = fails(home, arguments);
         assert!(error.contains(expected), "{arguments:?}: {error}");

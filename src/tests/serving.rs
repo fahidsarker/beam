@@ -26,12 +26,12 @@ use crate::protocol::*;
 
 impl TestDevice {
     /// Runs `beam mount`.
-    async fn mount(&self, name: &str, folder: &Path, options: &str) {
+    pub async fn mount(&self, name: &str, folder: &Path, options: &str) {
         let text = format!("{name}:{}{options}", folder.display());
         mount::add(&self.home, &[text], false).await.unwrap();
     }
 
-    fn serve_to(&self, peer: &str) {
+    pub fn serve_to(&self, peer: &str) {
         self.node().db.serve_to(&[peer.into()]).unwrap();
     }
 
@@ -59,7 +59,7 @@ impl TestDevice {
     }
 }
 
-fn problem<T>(result: Result<T, CallError>) -> FileProblem {
+pub fn problem<T>(result: Result<T, CallError>) -> FileProblem {
     match result {
         Err(CallError::Files(problem)) => problem,
         Err(error) => panic!("{error:?}"),
@@ -67,17 +67,17 @@ fn problem<T>(result: Result<T, CallError>) -> FileProblem {
     }
 }
 
-struct Setup {
+pub struct Setup {
     /// Shares the folder `shared` as `files` with `b`.
-    a: TestDevice,
-    b: TestDevice,
-    temp: TempDir,
-    shared: PathBuf,
+    pub a: TestDevice,
+    pub b: TestDevice,
+    pub temp: TempDir,
+    pub shared: PathBuf,
     /// Where `b` saves what it fetches.
     output: PathBuf,
 }
 
-async fn setup() -> Setup {
+pub async fn setup() -> Setup {
     let a = TestDevice::start_plain("a", &[]).await;
     let b = TestDevice::start_plain("b", &[]).await;
     a.pair_with(&b).await;
@@ -139,7 +139,7 @@ async fn files_and_folders_arrive_identical() {
     );
 }
 
-fn names(folder: &Path) -> Vec<String> {
+pub fn names(folder: &Path) -> Vec<String> {
     let paths = contents(folder).unwrap();
     let names = paths.iter().map(|path| path.file_name().unwrap());
     names
@@ -379,7 +379,7 @@ async fn only_served_peers_have_access_and_others_learn_nothing() {
             assert_eq!(device.problem(path).await, FileProblem::NotServed, "{path}");
         }
         let error = device.fetch("files/a.txt", &setup.output, false).await;
-        let error = error.err().unwrap().downcast().unwrap();
+        let error = error.err().unwrap();
         let error = fetch::explain(device.node(), &device.peer("a"), error).to_string();
         let command = format!("beam serve on {}", device.node().config.name);
         assert!(error.contains(&command), "{error}");
@@ -474,7 +474,7 @@ async fn without_encryption_there_is_no_access_and_both_sides_say_why() {
     write(&setup.shared, "a.txt", "x");
     let fetch = async |b: &TestDevice| {
         let error = b.fetch("files/a.txt", &setup.output, false).await;
-        let error = error.err().unwrap().downcast().unwrap();
+        let error = error.err().unwrap();
         fetch::explain(b.node(), &b.peer("a"), error).to_string()
     };
     setup.b.restart(&[("encryption", "off")]).await;
@@ -514,7 +514,7 @@ async fn without_encryption_there_is_no_access_and_both_sides_say_why() {
 }
 
 /// Not the same everywhere, so that a mistake in the order is noticed.
-fn pattern(size: u64) -> Vec<u8> {
+pub fn pattern(size: u64) -> Vec<u8> {
     (0..size).map(|n| (n % 251) as u8).collect()
 }
 
@@ -632,7 +632,12 @@ async fn existing_files_are_only_replaced_with_force() {
     fs::remove_file(output.join("a.txt")).unwrap();
     fs::create_dir(output.join("a.txt")).unwrap();
     let error = b.fetch("files/a.txt", output, true).await.err().unwrap();
-    assert!(error.to_string().contains("a folder here"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("is a folder, but the new one isn't"),
+        "{error}"
+    );
 }
 
 #[tokio::test]

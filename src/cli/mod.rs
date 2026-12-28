@@ -14,6 +14,7 @@ pub(crate) mod send;
 pub(crate) mod serve;
 mod setup;
 mod uninstall;
+pub(crate) mod upload;
 
 use std::io::{IsTerminal, Write, stdin, stdout};
 use std::path::PathBuf;
@@ -114,6 +115,8 @@ enum Command {
     },
     /// Download a file or folder from a mount of a peer, or list what is there
     Fetch(fetch::Fetch),
+    /// Upload files and folders into a mount of a peer
+    Upload(upload::Upload),
     /// Sync what you copy with your peers. Shows whether that is on
     Clipboard {
         #[command(subcommand)]
@@ -202,6 +205,7 @@ pub fn run() -> Result<()> {
             Command::Unmount { names } => mount::remove(&home, &names, chosen).await,
             Command::Serve { action } => serve::run(&home, action).await,
             Command::Fetch(fetch) => fetch::run(&home, fetch).await,
+            Command::Upload(upload) => upload::run(&home, upload).await,
             Command::Clipboard { action } => clipboard::run(&home, action).await,
             Command::History(history) => history::run(&home, history).await,
             Command::Cleanup => history::cleanup(&home),
@@ -225,6 +229,7 @@ impl Command {
             Self::Status { .. }
             | Self::Serve { .. }
             | Self::Fetch(_)
+            | Self::Upload(_)
             | Self::Pair { .. }
             | Self::Peers { .. }
             | Self::Send(_)

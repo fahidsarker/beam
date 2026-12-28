@@ -7,7 +7,7 @@ use anyhow::{anyhow, ensure};
 use serde::de::DeserializeOwned;
 use tokio::time::sleep;
 
-use super::{CallError, Client, Content, SILENCE, describe};
+use super::{CallError, Client, Content, Payload, SILENCE, describe};
 use crate::content::pipe::PipeWriter;
 use crate::db::Peer;
 use crate::protocol::*;
@@ -143,6 +143,22 @@ impl Client {
             return Err(failed(anyhow!("it sent less than it announced")));
         }
         Ok(())
+    }
+
+    /// Uploads something, if the peer lets this device do that. Returns the folder where it is there.
+    pub async fn upload(
+        &self,
+        peer: &Peer,
+        offer: UploadOffer,
+        content: &Payload,
+    ) -> Result<String, CallError> {
+        let id = offer.id.clone();
+        let request = FileRequest::Upload(offer);
+        let (accepted, _, address): (UploadAccepted, _, _) =
+            self.ask_files(peer, &request, SILENCE).await?;
+        self.send_pieces(peer, &address, &id, content, None, true)
+            .await?;
+        Ok(accepted.folder)
     }
 }
 

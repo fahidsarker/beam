@@ -7,9 +7,10 @@ use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
-use super::{Server, Verified, failed};
-use crate::crypto::stream::Mode;
+use super::{Goal, MAX_FILE_REQUEST, Server, Verified, check_id, failed};
+use crate::db::Peer;
 use crate::protocol::*;
+use crate::util::now_ms;
 
 pub async fn handle(State(server): State<Arc<Server>>, request: Request) -> Response {
     let node = &server.node;
@@ -17,11 +18,10 @@ pub async fn handle(State(server): State<Arc<Server>>, request: Request) -> Resp
         Ok(request) => request,
         Err(response) => return response,
     };
-    // Whatever the settings say: names and content never travel in a way that others can read.
-    if [request.mode, request.reply_mode] != [Mode::Encrypted; 2] {
+    if !request.is_private() {
         return request.reply_to::<()>(node, Err(Refusal::EncryptionRequired));
     }
-    let asked = match request.message().await {
+    let asked = match request.message(MAX_FILE_REQUEST).await {
         Ok(asked) => asked,
         Err(refusal) => return request.reply_to::<()>(node, Err(refusal)),
     };
@@ -61,9 +61,41 @@ impl Server {
                 }
                 Err(problem) => problem,
             },
+            FileRequest::Upload(offer) => match self.consider_upload(peer, offer) {
+                Ok(accepted) => {
+                    tracing::info!("{} is uploading something", peer.name);
+                    return request.reply_to(node, Ok(Answer::Ok(accepted)));
+                }
+                Err(Refusal::Files(problem)) => problem,
+                Err(refusal) => return request.reply_to::<()>(node, Err(refusal)),
+            },
         };
         let reason = problem.for_log();
         tracing::warn!("refused a file request from {}: {reason}", peer.name);
         request.reply_to(node, Ok(Answer::<()>::Err(problem)))
+    }
+
+    /// Accepts the content of an upload, if it can be saved.
+    fn consider_upload(&self, peer: &Peer, asked: UploadOffer) -> Result<UploadAccepted, Refusal> {
+        check_id(&asked.id)?;
+        let offer = Offer {
+            id: asked.id.clone(),
+            copied_at: now_ms(),
+            parts: vec![asked.part.clone()],
+            manual: true,
+        };
+        if files(&offer.parts).is_none_or(|part| part.entries == 0) {
+            return Err(Refusal::Invalid("there are no files in it".into()));
+        }
+        let considered = self.serving.consider(peer, asked);
+        let (upload, target) = considered.map_err(Refusal::Files)?;
+        let is_low = self.health.is_low_on_space(&target.existing, offer.size());
+        if is_low.map_err(failed)? {
+            return Err(Refusal::Files(FileProblem::LowSpace));
+        }
+        self.accept(peer, offer, Goal::Mount(Arc::new(upload)))?;
+        Ok(UploadAccepted {
+            folder: target.folder.to_string_lossy().into_owned(),
+        })
     }
 }

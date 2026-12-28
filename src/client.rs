@@ -169,6 +169,15 @@ impl CallError {
 
 impl Error for CallError {}
 
+impl From<Refusal> for CallError {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::Files(problem) => Self::Files(problem),
+            refusal => Self::Refused(refusal),
+        }
+    }
+}
+
 impl From<anyhow::Error> for CallError {
     fn from(error: anyhow::Error) -> Self {
         Self::Local(error)
@@ -188,9 +197,11 @@ struct Call<'a> {
     range: Range<u64>,
     /// `None` if only a broken connection ends it.
     timeout: Option<Duration>,
-    /// Set for requests about mounts: how long the start of the reply may take. They are encrypted in
-    /// both directions, whatever the settings and the address are.
-    private: Option<Duration>,
+    /// How long the start of the reply may take, if its content can take longer.
+    patience: Option<Duration>,
+    /// Set for everything about mounts, which is encrypted in both directions, whatever the settings
+    /// and the address are.
+    private: bool,
 }
 
 /// What comes after a reply, still on its way.
@@ -287,13 +298,14 @@ impl Client {
         Ok((reply, address))
     }
 
-    /// Like `post`, but the reply can have content. `private` is explained at [`Call`].
+    /// Like `post`, but the reply can have content. `patience` is only set for requests about mounts,
+    /// and is explained at [`Call`].
     async fn ask<T: DeserializeOwned>(
         &self,
         peer: &Peer,
         path: &str,
         message: &impl Serialize,
-        private: Option<Duration>,
+        patience: Option<Duration>,
     ) -> Result<(T, Content, String), CallError> {
         let body = serde_json::to_vec(message).map_err(anyhow::Error::from)?;
         let body = Payload::from(Bytes::from(body));
@@ -305,8 +317,9 @@ impl Client {
                 range: 0..body.length(),
                 body: &body,
                 // Long content takes its time, but it may not pause.
-                timeout: private.is_none().then_some(REPLY_TIMEOUT),
-                private,
+                timeout: patience.is_none().then_some(REPLY_TIMEOUT),
+                patience,
+                private: patience.is_some(),
             };
             match self.call(peer, address, call).await {
                 Err(CallError::Unreachable(tried)) => unreachable.push(tried),
@@ -334,8 +347,7 @@ impl Client {
         // The peer may have turned encryption on since `peer` was read, even a moment ago in its
         // answer to an offer. When in doubt, encrypt.
         let known = self.node.db.peer(peer.id)?;
-        let encrypt =
-            call.private.is_some() || is_url(address) || known.is_none_or(|peer| peer.encryption);
+        let encrypt = call.private || is_url(address) || known.is_none_or(|peer| peer.encryption);
         let mut mode = Mode::wanted_by(encrypt);
         loop {
             match self.attempt(&channel, address, &call, mode).await {
@@ -350,7 +362,7 @@ impl Client {
                             mode = Mode::Encrypted;
                         }
                         result => {
-                            let reply = result.map_err(CallError::Refused)?;
+                            let reply = result?;
                             return Ok((reply, content));
                         }
                     }
@@ -375,7 +387,7 @@ impl Client {
         mode: Mode,
     ) -> Result<(Reply<T>, Content)> {
         let nonce = random();
-        let reply_mode = if call.private.is_some() || is_url(address) {
+        let reply_mode = if call.private || is_url(address) {
             Mode::Encrypted
         } else {
             self.node.wanted_mode()
@@ -416,7 +428,7 @@ impl Client {
             };
             Ok((content.reply().await?, content))
         };
-        match call.private {
+        match call.patience {
             Some(patience) => timeout(patience, reply)
                 .await
                 .map_err(|_| anyhow!(NO_ANSWER))?,
@@ -425,7 +437,8 @@ impl Client {
     }
 
     /// Sends content in pieces, one after another. `slowest` is the slowest connection worth waiting
-    /// for, in bytes per second. Without it, only a broken connection ends the transfer.
+    /// for, in bytes per second. Without it, only a broken connection ends the transfer. `private` is
+    /// explained at [`Call`].
     async fn send_pieces(
         &self,
         peer: &Peer,
@@ -433,6 +446,7 @@ impl Client {
         id: &str,
         content: &Payload,
         slowest: Option<u64>,
+        private: bool,
     ) -> Result<(), CallError> {
         let length = content.length();
         let count = length.div_ceil(PIECE).max(1);
@@ -448,18 +462,18 @@ impl Client {
                     range: range.clone(),
                     timeout: slowest
                         .map(|slowest| REPLY_TIMEOUT + Duration::from_secs(size / slowest)),
-                    private: None,
+                    patience: None,
+                    private,
                 };
                 self.call::<()>(peer, address, call)
             };
             match send().await {
                 // Maybe only the reply was lost. Then the peer knows that it has this piece.
                 Err(CallError::Unreachable(problem)) => match send().await {
-                    Err(CallError::Refused(
-                        refusal @ (Refusal::Declined(_) | Refusal::Invalid(_)),
-                    )) => {
-                        return Err(CallError::Refused(refusal));
-                    }
+                    Err(
+                        error @ (CallError::Files(_)
+                        | CallError::Refused(Refusal::Declined(_) | Refusal::Invalid(_))),
+                    ) => return Err(error),
                     again => again.map_err(|_| CallError::Unreachable(problem))?,
                 },
                 result => result?,
@@ -480,7 +494,7 @@ impl Client {
         let (answer, address) = self.offer(peer, offer).await?;
         if answer == Answer::Accept {
             accepted();
-            self.send_pieces(peer, &address, &offer.id, &content, None)
+            self.send_pieces(peer, &address, &offer.id, &content, None, false)
                 .await?;
         }
         Ok(answer)
@@ -583,7 +597,7 @@ impl Link for Client {
         id: &str,
         content: Payload,
     ) -> Result<(), CallError> {
-        self.send_pieces(peer, address, id, &content, Some(SLOWEST))
+        self.send_pieces(peer, address, id, &content, Some(SLOWEST), false)
             .await
     }
 }

@@ -31,11 +31,13 @@ use crate::health::{Health, LOW_SPACE};
 use crate::node::Node;
 use crate::protocol::*;
 use crate::receiving::{Inbox, Place};
-use crate::serving::Serving;
+use crate::serving::{self, Serving};
 use crate::util::now_ms;
 use uploads::SharedUpload;
 
 const MAX_MESSAGE: u64 = 64 * 1024;
+/// Has room for the names of many files.
+const MAX_FILE_REQUEST: u64 = 1024 * 1024;
 /// How long a sender may go quiet in the middle of a body.
 const STALLED: Duration = Duration::from_secs(30);
 /// How long an accepted offer waits for its content.
@@ -75,9 +77,17 @@ struct Pairing {
 
 struct Accepted {
     offer: Offer,
-    /// For something sent by hand, what will take it.
-    place: Option<Place>,
+    goal: Goal<Place>,
     at: Instant,
+}
+
+/// Where the content of an item goes.
+enum Goal<T> {
+    /// To the clipboard, when it is its turn.
+    Clipboard,
+    /// To what takes things that are sent by hand.
+    ByHand(T),
+    Mount(Arc<serving::Upload>),
 }
 
 impl Server {
@@ -143,15 +153,7 @@ impl Server {
 
     /// Decides about an offer. May block.
     fn consider(&self, peer: &Peer, mut offer: Offer) -> Result<Answer, Refusal> {
-        let valid_id = (1..=64).contains(&offer.id.len())
-            // The ID can become a file name, where macOS doesn't tell "a" from "A".
-            && offer
-                .id
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
-        if !valid_id {
-            return Err(Refusal::Invalid("the item has no usable ID".into()));
-        }
+        check_id(&offer.id)?;
         offer.clean_names();
         if offer.manual {
             return self.consider_by_hand(peer, offer);
@@ -175,10 +177,10 @@ impl Server {
         }
         // With a clock that is ahead, it would count as the newest item for too long.
         offer.copied_at = offer.copied_at.min(now_ms());
-        self.accept(peer, offer, None)
+        self.accept(peer, offer, Goal::Clipboard)
     }
 
-    fn accept(&self, peer: &Peer, offer: Offer, place: Option<Place>) -> Result<Answer, Refusal> {
+    fn accept(&self, peer: &Peer, offer: Offer, goal: Goal<Place>) -> Result<Answer, Refusal> {
         let mut items = self.items();
         let Items { offers, uploads } = &mut *items;
         offers.retain(|_, accepted| accepted.at.elapsed() < OFFER_LIFETIME);
@@ -189,7 +191,7 @@ impl Server {
         // Left over from an earlier attempt.
         uploads.remove(&key);
         let at = Instant::now();
-        offers.insert(key, Accepted { offer, place, at });
+        offers.insert(key, Accepted { offer, goal, at });
         Ok(Answer::Accept)
     }
 
@@ -198,7 +200,7 @@ impl Server {
             Ok(place) => {
                 // It counts as copied when it arrives, whatever the clocks say.
                 offer.copied_at = now_ms();
-                self.accept(peer, offer, Some(place))
+                self.accept(peer, offer, Goal::ByHand(place))
             }
             Err(answer) => Ok(answer),
         }
@@ -243,6 +245,15 @@ impl Server {
         }
         Ok(Ok(place))
     }
+}
+
+fn check_id(id: &str) -> Result<(), Refusal> {
+    // The ID can become a file name, where macOS doesn't tell "a" from "A".
+    let is_valid = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    if (1..=64).contains(&id.len()) && id.bytes().all(is_valid) {
+        return Ok(());
+    }
+    Err(Refusal::Invalid("the item has no usable ID".into()))
 }
 
 fn failed(error: anyhow::Error) -> Refusal {
@@ -324,6 +335,12 @@ impl Verified {
         Ok(())
     }
 
+    /// Whether nobody else can read the request and the reply. That is needed for everything about
+    /// mounts, whatever the settings say.
+    fn is_private(&self) -> bool {
+        [self.mode, self.reply_mode] == [Mode::Encrypted; 2]
+    }
+
     /// The next part of the body, which was checked, or `None` once all of it arrived. Gives up as
     /// soon as the body is longer than `limit`.
     async fn next(&mut self, limit: u64) -> Result<Option<Vec<u8>>, Refusal> {
@@ -361,8 +378,8 @@ impl Verified {
         }));
     }
 
-    async fn message<T: DeserializeOwned>(&mut self) -> Result<T, Refusal> {
-        let body = self.read(MAX_MESSAGE).await?;
+    async fn message<T: DeserializeOwned>(&mut self, limit: u64) -> Result<T, Refusal> {
+        let body = self.read(limit).await?;
         serde_json::from_slice(&body).map_err(|error| Refusal::Invalid(error.to_string()))
     }
 
@@ -438,7 +455,7 @@ async fn hello(State(server): State<Arc<Server>>, request: Request) -> Response 
         Err(response) => return response,
     };
     let result = async {
-        let theirs: Hello = request.message().await?;
+        let theirs: Hello = request.message(MAX_MESSAGE).await?;
         node.heard_hello(&request.peer, &theirs).map_err(failed)?;
         server.delivery.tell(request.peer.id, Event::Online);
         tracing::info!("{} is online", request.peer.name);
@@ -453,7 +470,7 @@ async fn clips(State(server): State<Arc<Server>>, request: Request) -> Response 
         Ok(request) => request,
         Err(response) => return response,
     };
-    let result = match request.message().await {
+    let result = match request.message(MAX_MESSAGE).await {
         Ok(offer) => {
             let (server, peer) = (server.clone(), request.peer.clone());
             tokio::task::spawn_blocking(move || server.consider(&peer, offer))

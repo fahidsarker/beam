@@ -354,11 +354,7 @@ fn stopping_a_download_leaves_nothing_behind() {
     let output = temp.path().join("output");
     let mut fetching = b.command(&["fetch", "a:files/large", output.to_str().unwrap()]);
     let fetching = fetching.stderr(Stdio::piped()).spawn().unwrap();
-    let start = Instant::now();
-    while !output.exists() || fs::read_dir(&output).unwrap().count() == 0 {
-        assert!(start.elapsed() < Duration::from_secs(10), "it didn't start");
-        sleep(Duration::from_millis(20));
-    }
+    until_it_arrives(temp.path());
     let id = fetching.id().to_string();
     let stopped = Command::new("kill").args(["-INT", &id]).status().unwrap();
     assert!(stopped.success());
@@ -366,7 +362,136 @@ fn stopping_a_download_leaves_nothing_behind() {
     assert!(!stopped.status.success());
     let error = String::from_utf8(stopped.stderr).unwrap();
     assert!(error.contains("Nothing was saved"), "{error}");
-    assert!(!output.exists());
+    assert!(!output.exists() && !is_arriving(temp.path()));
+}
+
+/// Whether something in this folder is not complete yet.
+fn is_arriving(folder: &Path) -> bool {
+    let mut names = fs::read_dir(folder)
+        .unwrap()
+        .map(|e| e.unwrap().file_name());
+    names.any(|name| name.to_str().unwrap().starts_with(".beam-"))
+}
+
+fn until_it_arrives(folder: &Path) {
+    let start = Instant::now();
+    while !is_arriving(folder) {
+        assert!(start.elapsed() < Duration::from_secs(10), "it didn't start");
+        sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_served_peer_uploads_files_into_a_mount() {
+    let temp = tempfile::tempdir().unwrap();
+    let real = fs::canonicalize(temp.path()).unwrap();
+    let mut a = Beam::new(&real, "a", None);
+    let mut b = Beam::new(&real, "b", None);
+    a.run();
+    b.run();
+    pair(&a, &b);
+    // Only the device with the mount needs its background program, and no `beam receive`.
+    b.stop();
+    let [images, videos, docs, own] = ["images", "videos", "docs", "own"].map(|n| real.join(n));
+    for folder in [&images, &videos, &docs, &own] {
+        fs::create_dir(folder).unwrap();
+    }
+    fs::create_dir(docs.join("work")).unwrap();
+    fs::write(docs.join("work/doc.pdf"), "old").unwrap();
+    let [image, video, doc] = ["image2.jpg", "secret-video.mp4", "doc.pdf"].map(|name| {
+        fs::write(own.join(name), format!("new {name}")).unwrap();
+        own.join(name).to_str().unwrap().to_owned()
+    });
+    a.succeeds(&["serve", "on", "b"]);
+    let mounts = [
+        format!("images:{}:ro", images.display()),
+        format!("videos:{}", videos.display()),
+        format!("docs:{}", docs.display()),
+    ];
+    a.succeeds(&["mount", &mounts[0], &mounts[1], &mounts[2]]);
+
+    let error = b.fails(&["upload", &image, "a:images/path/to"]);
+    assert!(error.contains("read-only"), "{error}");
+    let answer = b.succeeds(&["upload", &video, "a:videos/path/to/"]);
+    let place = videos.join("path/to/secret-video.mp4");
+    let shown = format!("(20B) to a:\n  {}\n", place.display());
+    assert!(answer.contains(&shown), "{answer}");
+    assert_eq!(fs::read(&place).unwrap(), b"new secret-video.mp4");
+    let error = b.fails(&["upload", &doc, "a:docs/work"]);
+    assert!(
+        error.contains("docs/work/doc.pdf already exists. Add --force"),
+        "{error}"
+    );
+    assert_eq!(fs::read(docs.join("work/doc.pdf")).unwrap(), b"old");
+    b.succeeds(&["upload", &doc, "a:docs/work", "--force"]);
+    assert_eq!(fs::read(docs.join("work/doc.pdf")).unwrap(), b"new doc.pdf");
+    // Several at once, and folders.
+    let own = own.to_str().unwrap();
+    let answer = b.succeeds(&["upload", own, &image, "a:docs"]);
+    assert!(answer.contains(docs.join("image2.jpg").to_str().unwrap()));
+    assert_eq!(fs::read_dir(docs.join("own")).unwrap().count(), 3);
+    assert_eq!(fs::read_dir(&images).unwrap().count(), 0);
+
+    for (to, expected) in [
+        ("a:", "beam fetch a:"),
+        ("a:music", "beam fetch a:"),
+        ("a:docs/../x", ".."),
+        ("docs", "laptop:videos"),
+        ("c:docs", "beam peers"),
+    ] {
+        let error = b.fails(&["upload", &doc, to]);
+        assert!(error.contains(expected), "{to}: {error}");
+    }
+    let log = a.log();
+    assert!(log.contains("b is uploading something"), "{log}");
+    for hidden in ["docs", "videos", "secret", "doc.pdf"] {
+        assert!(!log.contains(hidden), "{log}");
+    }
+    a.succeeds(&["serve", "off"]);
+    let error = b.fails(&["upload", &image, "a:docs/new"]);
+    assert!(error.contains("beam serve on b"), "{error}");
+}
+
+#[test]
+fn stopping_an_upload_leaves_nothing_behind() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut a = Beam::new(temp.path(), "a", None);
+    let mut b = Beam::new(temp.path(), "b", None);
+    a.succeeds(&["config", "set", "min_free_space", "0B"]);
+    a.run();
+    b.run();
+    pair(&a, &b);
+    let shared = temp.path().join("shared");
+    fs::create_dir(&shared).unwrap();
+    // Too large to be done before it is stopped, but it takes no space here.
+    let file = temp.path().join("large");
+    let large = fs::File::create(&file).unwrap();
+    large.set_len(5_000_000_000).unwrap();
+    a.succeeds(&["mount", &format!("files:{}", shared.display())]);
+    a.succeeds(&["serve", "on", "b"]);
+    // First the command is stopped, then the device that it uploads to.
+    for stop_the_command in [true, false] {
+        let mut uploading = b.command(&["upload", file.to_str().unwrap(), "a:files/new"]);
+        let mut uploading = uploading.stderr(Stdio::null()).spawn().unwrap();
+        until_it_arrives(&shared);
+        let (signal, id) = match &a.running {
+            Some(running) if !stop_the_command => ("-TERM", running.id()),
+            _ => ("-INT", uploading.id()),
+        };
+        let id = id.to_string();
+        let stopped = Command::new("kill").args([signal, &id]).status().unwrap();
+        assert!(stopped.success());
+        assert!(!uploading.wait().unwrap().success());
+        let start = Instant::now();
+        let is_done = |a: &mut Beam| {
+            let has_ended = a.running.as_mut().unwrap().try_wait().unwrap().is_some();
+            fs::read_dir(&shared).unwrap().count() == 0 && has_ended != stop_the_command
+        };
+        while !is_done(&mut a) {
+            assert!(start.elapsed() < Duration::from_secs(10), "it goes on");
+            sleep(Duration::from_millis(50));
+        }
+    }
 }
 
 #[test]

@@ -54,7 +54,7 @@ enum Kind {
 }
 
 /// Says what in a folder nobody may know about.
-type IsHidden<'a> = &'a dyn Fn(&Path, &Metadata) -> bool;
+pub type IsHidden<'a> = &'a dyn Fn(&Path, &Metadata) -> bool;
 
 impl Archive {
     /// Lists these files and folders, with everything in the folders.
@@ -186,6 +186,13 @@ impl Archive {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// The names of the files and folders that were asked for, and whether each one is a folder.
+    pub fn top_level(&self) -> impl Iterator<Item = (&Path, bool)> {
+        let is_top = |source: &&Source| source.name.components().count() == 1;
+        let sources = self.entries.iter().filter(is_top);
+        sources.map(|source| (&*source.name, matches!(source.kind, Kind::Folder)))
     }
 
     /// What to announce to the other device.

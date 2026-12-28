@@ -1,6 +1,7 @@
 //! Mounts: folders that the peers chosen with `beam serve` may use.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::ops::Range;
@@ -8,7 +9,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard};
+use std::sync::{
+    Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::Result;
@@ -16,10 +19,13 @@ use tokio::time::sleep;
 
 use crate::config::{Config, Home, Mount};
 use crate::content::archive::Archive;
-use crate::content::files::TEMPORARY;
+use crate::content::files::{Arriving, TEMPORARY, belongs_to_beam, check_name_is_free};
+use crate::content::pipe::PipeReader;
 use crate::db::Peer;
 use crate::node::Node;
-use crate::protocol::{Entry, EntryKind, FileProblem, Listing, Opened, PIECE};
+use crate::protocol::{
+    Entry, EntryKind, FileProblem, Listing, MAX_UPLOADS, Opened, PIECE, UploadOffer,
+};
 use crate::util::random;
 
 /// The most entries of a folder that are listed, and how many bytes they may take.
@@ -67,6 +73,24 @@ impl Download {
     }
 }
 
+/// Something that a peer uploads, for as long as it may do that.
+pub struct Upload {
+    peer: Peer,
+    mount: Mount,
+    offer: UploadOffer,
+}
+
+/// The folder that something is uploaded to.
+pub struct Target {
+    mount: Mount,
+    /// The real folder of the mount.
+    root: PathBuf,
+    /// Where the folder really is, or will be.
+    pub folder: PathBuf,
+    /// The closest folder around it that exists, or the folder itself.
+    pub existing: PathBuf,
+}
+
 /// Something in a mount.
 struct Place {
     mount: Mount,
@@ -107,6 +131,10 @@ impl Serving {
         self.disk.read().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn changing(&self) -> RwLockWriteGuard<'_, ()> {
+        self.disk.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn downloads(&self) -> MutexGuard<'_, HashMap<String, Arc<Download>>> {
         self.downloads
             .lock()
@@ -128,7 +156,8 @@ impl Serving {
         }
     }
 
-    fn find(&self, own: &Own, path: &str) -> Result<Place, FileProblem> {
+    /// Splits a path into the mount, its real folder, and the path in it, which can't lead upwards.
+    fn locate<'a>(&self, path: &'a str) -> Result<(Mount, PathBuf, Option<&'a str>), FileProblem> {
         let (name, inside) = match path.split_once('/') {
             Some((name, inside)) => (name, Some(inside)),
             None => (path, None),
@@ -136,17 +165,15 @@ impl Serving {
         let mounts = self.mounts();
         let mount = mounts.into_iter().find(|mount| mount.name == name);
         let mount = mount.ok_or(FileProblem::NoMount)?;
-        let is_plain = |part| {
-            let mut parts = Path::new(part).components();
-            matches!(
-                (parts.next(), parts.next()),
-                (Some(Component::Normal(_)), None)
-            )
-        };
         if !inside.is_none_or(|inside| inside.split('/').all(is_plain)) {
             return Err(FileProblem::Outside);
         }
         let root = mount_root(&mount)?;
+        Ok((mount, root, inside))
+    }
+
+    fn find(&self, own: &Own, path: &str) -> Result<Place, FileProblem> {
+        let (mount, root, inside) = self.locate(path)?;
         // The last part, which can be the name of the mount.
         let name = path.rsplit('/').next().unwrap_or(path);
         let path =
@@ -276,12 +303,7 @@ impl Serving {
         let download = download
             .filter(|download| download.peer == peer.id)
             .ok_or(FileProblem::Interrupted)?;
-        let is_there = |mount: &Mount| {
-            (&mount.name, &mount.folder) == (&download.mount.name, &download.mount.folder)
-        };
-        if !self.locked_mounts().iter().any(is_there) {
-            return Err(FileProblem::NoMount);
-        }
+        self.current(&download.mount)?;
         if let Some(problem) = download.problem.get() {
             return Err(problem.clone());
         }
@@ -292,6 +314,122 @@ impl Serving {
             range: start..length.min(start.saturating_add(PIECE)),
             download,
             serving: self.clone(),
+        })
+    }
+
+    /// The settings of a mount now, if it is still the same folder.
+    fn current(&self, mount: &Mount) -> Result<Mount, FileProblem> {
+        let is_same = |now: &&Mount| (&now.name, &now.folder) == (&mount.name, &mount.folder);
+        let mounts = self.locked_mounts();
+        let now = mounts.iter().find(is_same).cloned();
+        now.ok_or(FileProblem::NoMount)
+    }
+
+    /// Finds out whether a peer may upload something, and where it would go. Changes nothing.
+    pub fn consider(
+        &self,
+        peer: &Peer,
+        offer: UploadOffer,
+    ) -> Result<(Upload, Target), FileProblem> {
+        self.check_access(peer)?;
+        let _reading = self.reading();
+        let target = self.find_target(&Own::of(&self.home), &offer)?;
+        let upload = Upload {
+            peer: peer.clone(),
+            mount: target.mount.clone(),
+            offer,
+        };
+        Ok((upload, target))
+    }
+
+    /// Checked for every piece of an upload, so that `beam serve off` and `beam unmount` end it.
+    pub fn check_upload(&self, upload: &Upload) -> Result<(), FileProblem> {
+        self.check_access(&upload.peer)?;
+        writable(&self.current(&upload.mount)?)
+    }
+
+    /// Saves an upload while it arrives. Until all of it is there, it stays in a temporary folder.
+    /// Has to be called from blocking code.
+    pub fn save(&self, upload: &Upload, stream: PipeReader) -> Result<(), FileProblem> {
+        let find = |own: &Own| {
+            self.check_upload(upload)?;
+            self.find_target(own, &upload.offer)
+        };
+        let (arriving, target) = {
+            let _changing = self.changing();
+            let target = find(&Own::of(&self.home))?;
+            (Arriving::near(&target.existing), target)
+        };
+        let not_saved = |target: &Target, error| {
+            FileProblem::NotSaved(explain(&target.mount, &target.root, &error))
+        };
+        let names = upload.offer.items.iter();
+        let names: Vec<_> = names.map(|item| OsString::from(&item.name)).collect();
+        let arrived = arriving
+            .and_then(|arriving| arriving.receive(stream, &upload.offer.part, &names))
+            .map_err(|error| not_saved(&target, error))?;
+        // Much may have changed since then, also which file has the settings.
+        let _changing = self.changing();
+        let own = Own::of(&self.home);
+        let target = find(&own)?;
+        let is_hidden = |path: &Path, details: &Metadata| own.hides(path, details);
+        let put = arrived.put(&target.folder, upload.offer.force, &is_hidden);
+        put.map(drop).map_err(|error| not_saved(&target, error))
+    }
+
+    /// Finds the folder for an upload, and makes sure that the names are free there.
+    fn find_target(&self, own: &Own, offer: &UploadOffer) -> Result<Target, FileProblem> {
+        let (mount, root, inside) = self.locate(&offer.folder)?;
+        writable(&mount)?;
+        let names = offer.items.iter().map(|item| &*item.name);
+        if offer.items.len() > MAX_UPLOADS || !names.clone().all(is_plain) {
+            return Err(FileProblem::NotSaved("the names are not valid".into()));
+        }
+        let mut folders = inside.into_iter().flat_map(|inside| inside.split('/'));
+        if folders
+            .clone()
+            .chain(names)
+            .any(|name| is_temporary(name.as_bytes()))
+        {
+            let reason = format!("names can't start with {TEMPORARY}, which beam uses itself");
+            return Err(FileProblem::NotSaved(reason));
+        }
+        let mut folder = check(own, &root, &root)?;
+        let mut existing = folder.clone();
+        for name in folders.by_ref() {
+            folder.push(name);
+            // A link that leads nowhere is there too, and is not followed.
+            let details = fs::symlink_metadata(&folder);
+            if details.is_err_and(|error| error.kind() == ErrorKind::NotFound) {
+                break;
+            }
+            folder = check(own, &root, &folder)?;
+            if !folder.is_dir() {
+                return Err(FileProblem::NotAFolder);
+            }
+            existing.clone_from(&folder);
+        }
+        // Nothing can be in a folder that is missing.
+        folder.extend(folders);
+        for item in &offer.items {
+            let place = folder.join(&item.name);
+            if let Ok(there) = place.symlink_metadata() {
+                let shown = format!("{}/{}", offer.folder, item.name);
+                if own.hides(&place, &there) {
+                    return Err(FileProblem::NotSaved(belongs_to_beam(shown)));
+                }
+                if !offer.force {
+                    return Err(FileProblem::Exists(shown));
+                }
+            }
+            check_name_is_free(&place, item.is_folder, offer.force)
+                .map_err(|error| FileProblem::NotSaved(explain(&mount, &root, &error)))?;
+        }
+        Ok(Target {
+            mount,
+            root,
+            folder,
+            existing,
         })
     }
 
@@ -364,7 +502,9 @@ struct Own(Vec<(u64, u64)>);
 impl Own {
     fn of(home: &Home) -> Self {
         let paths = [home.dir(), home.config()].into_iter();
-        let details = paths.filter_map(|path| fs::metadata(path).ok());
+        // The settings file can be a link, which nobody may replace either.
+        let details = paths.flat_map(|path| [fs::metadata(path), fs::symlink_metadata(path)]);
+        let details = details.flatten();
         Self(details.map(|details| identity(&details)).collect())
     }
 
@@ -384,6 +524,20 @@ impl Own {
 /// The same for all paths that lead to a file, however they are written.
 fn identity(details: &Metadata) -> (u64, u64) {
     (details.dev(), details.ino())
+}
+
+/// Whether this is the name of one file or folder, and not a path that leads somewhere else.
+fn is_plain(name: &str) -> bool {
+    let first = Path::new(name).components().next();
+    !name.contains('/') && matches!(first, Some(Component::Normal(_)))
+}
+
+fn writable(mount: &Mount) -> Result<(), FileProblem> {
+    if mount.writable {
+        Ok(())
+    } else {
+        Err(FileProblem::ReadOnly)
+    }
 }
 
 fn is_temporary(name: &[u8]) -> bool {
@@ -462,11 +616,15 @@ fn describe_mount(own: &Own, mount: Mount) -> Entry {
     }
 }
 
-/// Explains an error about a file, with its path in the mount instead of the one on this device.
 fn unreadable(mount: &Mount, root: &Path, error: &anyhow::Error) -> FileProblem {
+    FileProblem::Unreadable(explain(mount, root, error))
+}
+
+/// Explains an error about a file, with its path in the mount instead of the one on this device.
+fn explain(mount: &Mount, root: &Path, error: &anyhow::Error) -> String {
     let text = format!("{error:#}");
-    FileProblem::Unreadable(match root.to_str() {
+    match root.to_str() {
         None | Some("/") => text,
         Some(root) => text.replace(root, &mount.name),
-    })
+    }
 }

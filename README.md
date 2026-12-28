@@ -122,19 +122,20 @@ beam receive --stop-from laptop        # ends it
 
 ## Share folders
 
-Give a folder a name, and choose the peers that may use it. They can then get files from it whenever
-they like, while you do something else:
+Give a folder a name, and choose the peers that may use it. They can then get files from it, and put
+files into it, whenever they like, while you do something else:
 
 ```sh
-beam mount images:~/Pictures:ro            # on the device with the files
+beam mount images:~/Pictures:ro videos:~/Movies    # on the device with the files
 beam serve on laptop
 
 beam fetch work-mac:images/2026/photo.jpg  # on laptop: saves it in the current folder
 beam fetch work-mac:images/2026 ./pictures # a whole folder, into another one
+beam upload ./trip.mp4 work-mac:videos/new # creates the folder "new" if it is missing
 ```
 
-`:ro` means that peers can only read. Without it, a mount counts as writable, so add `:ro` unless you
-want your peers to change what is in the folder.
+`:ro` means that peers can only read. Without it, they can also add files and replace them, so add
+`:ro` unless you want that.
 
 | On the device with the files | |
 |---|---|
@@ -150,12 +151,18 @@ want your peers to change what is in the folder.
 | `beam fetch work-mac:` | Lists the mounts |
 | `beam fetch work-mac:images/`, `beam fetch work-mac:images/2026/` | Lists a folder. The `/` at the end makes the difference |
 | `beam fetch work-mac:images/photo.jpg --force` | Replaces a file that is already there. A folder is merged: files with the same name are replaced, and the others stay |
+| `beam upload a.jpg ./dir work-mac:videos/2026` | Uploads files and folders into a folder. It prints where they are on the other device |
+| `beam upload a.jpg work-mac:videos --force` | Replaces files that are already there, and merges folders, like `fetch` |
 
-- All of this applies at once, also to downloads that are running, and survives restarts. Only changes
-  that you make in the settings file yourself need a `beam restart`.
+- All of this applies at once, also to downloads and uploads that are running, and survives restarts.
+  Only changes that you make in the settings file yourself need a `beam restart`.
 - Without `--force`, nothing is ever replaced.
 - If the connection breaks off, the download goes on where it was. If it can't, or if you press
   Ctrl+C, nothing is left behind.
+- An upload that breaks off has to be started again. Nothing is saved until all of it arrived.
+- The last part of `beam upload` is always a folder. `work-mac:videos/new.mp4` creates a folder with
+  that name.
+- Uploads don't need `beam receive`, and are not in the history.
 - Links work if they stay inside the mount. In a folder that you fetch, links that lead out of that
   folder are left out.
 - If the disk of a mount is unplugged, the mount is listed as unavailable.
@@ -328,6 +335,7 @@ restart.
 | `send`, `receive` | [Sends and receives](#send-and-receive) files, folders, text or the clipboard |
 | `mount`, `unmount`, `serve` | [Shares folders](#share-folders) with the peers you choose |
 | `fetch <peer>:<mount>/<path>` | Downloads a file or folder from a mount of a peer, or lists what is there |
+| `upload <path>... <peer>:<mount>/<folder>` | Uploads files and folders into a mount of a peer |
 | `clipboard` | [Syncs the clipboard](#sync-the-clipboard) |
 | `history` | [Shows the history](#keep-a-history) |
 | `cleanup` | Removes expired items and unneeded files now, instead of once a day |
@@ -397,7 +405,8 @@ beam --home ~/.config/beam-2 status
 
 - Devices have to be paired once, with a code. After that, each one recognizes the other by its key.
 - Only paired devices can send, and only while `beam receive` is open, after you named them with
-  `--auto-approve-from`, or if both devices sync the clipboard.
+  `--auto-approve-from`, or if both devices sync the clipboard. Uploads into a mount are separate:
+  they only need `beam serve on`, and a mount without `:ro`.
 - Every request is signed, and items are encrypted with AES-256-GCM. Changed, repeated and incomplete
   data is rejected. If you turn `encryption` off, items sent to this device over plain addresses are
   not encrypted, but still signed.

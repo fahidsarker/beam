@@ -38,9 +38,7 @@ pub async fn run(home: &Home, fetch: Fetch) -> Result<()> {
         folder,
         force,
     } = fetch;
-    let (name, path) = from.split_once(':').with_context(|| {
-        format!("\"{from}\" has no peer in it. Write it like laptop:images/photo.jpg")
-    })?;
+    let (name, path) = split(&from, "laptop:images/photo.jpg")?;
     let node = Arc::new(Node::open(home)?);
     let peer = node.db.peer_named(name)?;
     let client = Client::new(node.clone())?;
@@ -57,10 +55,7 @@ pub async fn run(home: &Home, fetch: Fetch) -> Result<()> {
     }
     let folder = std::path::absolute(folder.unwrap_or(".".into()))?;
     let saved = download(&client, &peer, &plain, &folder, force);
-    let saved = saved.await.map_err(|error| match error.downcast() {
-        Ok(error) => explain(&node, &peer, error),
-        Err(error) => error,
-    })?;
+    let saved = saved.await.map_err(|error| explain(&node, &peer, error))?;
     println!("Fetched {} from {name}:", saved.what);
     for path in saved.paths {
         println!("  {}", path.display());
@@ -74,8 +69,15 @@ pub async fn run(home: &Home, fetch: Fetch) -> Result<()> {
     Ok(())
 }
 
+/// Splits `peer:path`.
+pub fn split<'a>(place: &'a str, example: &str) -> Result<(&'a str, &'a str)> {
+    place
+        .split_once(':')
+        .with_context(|| format!("\"{place}\" has no peer in it. Write it like {example}"))
+}
+
 /// Leaves out what doesn't change where a path leads, like a second `/`.
-fn plain(path: &str) -> Result<String> {
+pub fn plain(path: &str) -> Result<String> {
     let parts = path.split('/').filter(|part| !matches!(*part, "" | "."));
     let parts: Vec<_> = parts.collect();
     ensure!(!parts.contains(&".."), "the path can't have .. in it");
@@ -172,7 +174,11 @@ fn print_folder(place: &str, has_mounts: bool, Folder { mut entries, cut }: Fold
 }
 
 /// Says what to do if a peer didn't do what was asked.
-pub fn explain(node: &Node, peer: &Peer, error: CallError) -> anyhow::Error {
+pub fn explain(node: &Node, peer: &Peer, error: impl Into<anyhow::Error>) -> anyhow::Error {
+    let error = match error.into().downcast() {
+        Ok(error) => error,
+        Err(error) => return error,
+    };
     let name = &peer.name;
     match error {
         CallError::Files(FileProblem::NotServed) => anyhow!(
@@ -183,6 +189,10 @@ pub fn explain(node: &Node, peer: &Peer, error: CallError) -> anyhow::Error {
         CallError::Files(FileProblem::NoMount) => {
             anyhow!("{name} has no such mount. See what it has with: beam fetch {name}:")
         }
+        CallError::Files(problem @ FileProblem::Exists(_)) => anyhow!(
+            "{name}: {}. Add --force to replace it",
+            clean(&problem.to_string())
+        ),
         CallError::Files(problem) => anyhow!("{name}: {}", clean(&problem.to_string())),
         CallError::Unreachable(tried) if tried.contains(TOO_OLD) => anyhow!("{name}: {tried}"),
         CallError::Unreachable(tried) => anyhow!(

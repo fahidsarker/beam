@@ -172,14 +172,7 @@ fn prepare(content: Content) -> Result<Prepared> {
             })
         }
         Content::Files(paths) => {
-            let archive = Archive::of(&paths)?;
-            for path in &archive.left_out {
-                eprintln!(
-                    "Left out {}: it is not a file, folder or link",
-                    path.display()
-                );
-            }
-            ensure!(!archive.is_empty(), "there is nothing to send");
+            let archive = pack(&paths)?;
             let paths = paths.iter().map(std::path::absolute);
             Ok(Prepared {
                 parts: vec![archive.part()],
@@ -188,6 +181,19 @@ fn prepare(content: Content) -> Result<Prepared> {
             })
         }
     }
+}
+
+/// Lists what to send, and says what can't be sent.
+pub fn pack(paths: &[PathBuf]) -> Result<Archive> {
+    let archive = Archive::of(paths)?;
+    for path in &archive.left_out {
+        eprintln!(
+            "Left out {}: it is not a file, folder or link",
+            path.display()
+        );
+    }
+    ensure!(!archive.is_empty(), "there is nothing to send");
+    Ok(archive)
 }
 
 /// Shows how much was sent or received until it is dropped.

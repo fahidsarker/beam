@@ -5,6 +5,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::health::LOW_SPACE;
 use crate::util::random;
 
 pub const PAIR: &str = "/v1/pair";
@@ -63,6 +64,8 @@ pub enum Refusal {
     /// Something sent by hand could not be received. Says what the device did, like "stopped
     /// receiving".
     Declined(String),
+    /// An upload into a mount could not go on.
+    Files(FileProblem),
     Invalid(String),
     Failed,
 }
@@ -77,6 +80,7 @@ impl Refusal {
             Self::NotOffered => "it was not offered",
             Self::Interrupted => "the connection was interrupted",
             Self::Declined(_) => "it could not be received",
+            Self::Files(problem) => problem.for_log(),
             Self::Invalid(_) => "it was not valid",
             Self::Failed => "something went wrong on the receiving device",
         }
@@ -92,6 +96,7 @@ impl fmt::Display for Refusal {
             Self::NotOffered => f.write_str("it did not expect this item"),
             Self::Interrupted => f.write_str("the connection was interrupted"),
             Self::Declined(reason) => write!(f, "it {reason}"),
+            Self::Files(problem) => problem.fmt(f),
             Self::Invalid(reason) => write!(f, "the request was not valid: {reason}"),
             Self::Failed => f.write_str("something went wrong there, see `beam logs` on it"),
         }
@@ -282,6 +287,36 @@ pub enum FileRequest {
     Open { path: String },
     /// Up to [`PIECE`] bytes of an opened download from this position on, as the content of the reply.
     Read { id: String, position: u64 },
+    /// Asks whether something can be uploaded. The reply is [`UploadAccepted`], and the content follows
+    /// in pieces, like that of an [`Offer`].
+    Upload(UploadOffer),
+}
+
+/// The most files and folders that can be uploaded side by side. There can be any number in a folder.
+pub const MAX_UPLOADS: usize = 1000;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UploadOffer {
+    pub id: String,
+    /// Where to save it. This folder is created if it is missing.
+    pub folder: String,
+    pub part: Part,
+    /// What the archive has at its top level, in the same order.
+    pub items: Vec<UploadItem>,
+    /// Whether to replace files that are there, and merge folders.
+    pub force: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UploadItem {
+    pub name: String,
+    pub is_folder: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct UploadAccepted {
+    /// Where the folder really is on that device, so that the user notices a typo.
+    pub folder: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -346,6 +381,13 @@ pub enum FileProblem {
     Unsupported,
     /// Something can't be read, or changed meanwhile. Says what, and why.
     Unreadable(String),
+    /// Peers can't change anything in this mount.
+    ReadOnly,
+    /// There is something with this name already.
+    Exists(String),
+    LowSpace,
+    /// Something could not be saved. Says what, and why.
+    NotSaved(String),
     /// The download isn't open any more.
     Interrupted,
     Failed,
@@ -362,6 +404,10 @@ impl FileProblem {
             Self::FolderGone => "the folder of the mount is gone",
             Self::NotAFolder | Self::Unsupported => "that isn't possible with this kind of file",
             Self::Unreadable(_) => "something can't be read or changed meanwhile",
+            Self::ReadOnly => "the mount is read-only",
+            Self::Exists(_) => "there is something with this name already",
+            Self::LowSpace => LOW_SPACE,
+            Self::NotSaved(_) => "it could not be saved",
             Self::Interrupted => "the download isn't open any more",
             Self::Failed => "something went wrong on this device",
         }
@@ -382,7 +428,10 @@ impl fmt::Display for FileProblem {
             Self::FolderGone => "the folder of this mount is gone. Maybe its disk is unplugged",
             Self::NotAFolder => "that isn't a folder",
             Self::Unsupported => "that is neither a file nor a folder",
-            Self::Unreadable(reason) => reason,
+            Self::Unreadable(reason) | Self::NotSaved(reason) => reason,
+            Self::ReadOnly => "this mount is read-only, so nothing in it can be changed from here",
+            Self::Exists(path) => return write!(f, "{path} already exists"),
+            Self::LowSpace => LOW_SPACE,
             Self::Interrupted => "the download was interrupted there. Start it again",
             Self::Failed => "something went wrong there, see `beam logs` on it",
         })
