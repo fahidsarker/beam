@@ -11,6 +11,7 @@ devices you choose. If you like, beam also syncs the clipboard and keeps a histo
 - [Send and receive](#send-and-receive)
 - [Always receive from a device](#always-receive-from-a-device)
 - [Share folders](#share-folders)
+- [Browse a device](#browse-a-device)
 - [Reach a device over the internet](#reach-a-device-over-the-internet)
 - [Sync the clipboard](#sync-the-clipboard)
 - [Keep a history](#keep-a-history)
@@ -134,8 +135,8 @@ beam fetch work-mac:images/2026 ./pictures # a whole folder, into another one
 beam upload ./trip.mp4 work-mac:videos/new # creates the folder "new" if it is missing
 ```
 
-`:ro` means that peers can only read. Without it, they can also add files and replace them, so add
-`:ro` unless you want that.
+`:ro` means that peers can only read. Without it, they can also add, replace, move and delete files, so
+add `:ro` unless you want that. What a peer deletes is gone for good.
 
 | On the device with the files | |
 |---|---|
@@ -171,6 +172,45 @@ beam upload ./trip.mp4 work-mac:videos/new # creates the folder "new" if it is m
 **Think before you share your whole home folder.** It holds keys and passwords in hidden files, and
 with write access a peer could run programs on this device, for example through `~/.zshrc`. beam warns
 you about it.
+
+## Browse a device
+
+`beam work-mac` shows the mounts of a device in your terminal, with the layout and the keys of
+[yazi](https://yazi-rs.github.io): the folder around the open one, the open folder, and a preview.
+`beam work-mac:images/2026` starts in that folder.
+
+Tab `1` is the other device, and tab `2` this one, starting in the current folder. To download, press
+`y` on a file or folder, then `2`, then `p`. To upload, do the same the other way round.
+
+| Key | |
+|---|---|
+| `h` `j` `k` `l`, arrows | Move. `l` opens a folder, `h` leaves it |
+| `gg`, `G` | Go to the first or last one |
+| Page Up/Down, Ctrl+B/F, Ctrl+U/D | Move by a page, or half a page |
+| `J`, `K` | Move the preview |
+| Enter | Opens a folder, or downloads a file into the folder that is open in tab `2` |
+| `1`, `2`, Tab | Switches between the two devices |
+| Space, `v`, Ctrl+A, Ctrl+R | Marks one, a range, all, or the ones that are not marked. Esc removes the marks, and then the filter |
+| `y`, then `p` in the other tab | Copies |
+| `x`, then `p` in another folder of the same mount | Moves, on the other device |
+| `P` | Like `p`, but replaces files with the same name, and merges folders. Moving never replaces anything |
+| `Y`, `X` | Forgets what `y` or `x` was pressed on |
+| `d`, `D` | Deletes for good, after a question that says how many files that are |
+| `a`, `r` | Creates a folder, renames |
+| `/`, then `n` and `N` | Finds a name in the open folder |
+| `f` | Only shows names with this text |
+| `.` | Shows or hides names that start with a dot |
+| `,`, then `a` `m` `s` `e` | Sorts by name, time, size or extension. Upper case reverses it |
+| F5 | Loads everything again, for example once the other device is back |
+| `w` | Shows the transfers. There, `x` stops one |
+| `~`, F1 | Shows the keys |
+| `q`, Ctrl+C | Leaves. That stops what is still running, so `q` asks first |
+
+- Transfers run one after another, while you go on.
+- Files of this device can't be changed here, only uploaded.
+- A link is moved, renamed or deleted itself, and not what it leads to.
+- A folder that has beam's own files somewhere in it can't be moved or deleted.
+- If a peer is called like a command, use `beam browse <peer>`.
 
 ## Reach a device over the internet
 
@@ -336,6 +376,7 @@ restart.
 | `mount`, `unmount`, `serve` | [Shares folders](#share-folders) with the peers you choose |
 | `fetch <peer>:<mount>/<path>` | Downloads a file or folder from a mount of a peer, or lists what is there |
 | `upload <path>... <peer>:<mount>/<folder>` | Uploads files and folders into a mount of a peer |
+| `<peer>`, `browse <peer>` | [Shows the mounts of a peer](#browse-a-device) in the terminal, to move files both ways |
 | `clipboard` | [Syncs the clipboard](#sync-the-clipboard) |
 | `history` | [Shows the history](#keep-a-history) |
 | `cleanup` | Removes expired items and unneeded files now, instead of once a day |

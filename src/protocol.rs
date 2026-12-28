@@ -282,14 +282,41 @@ pub enum Answer {
 pub enum FileRequest {
     /// Lists a folder, or the mounts if the path is empty. The reply is a [`Listing`], and its content
     /// one [`Entry`] per line.
-    List { path: String },
+    List {
+        path: String,
+    },
     /// Prepares the download of a file or folder. The reply is [`Opened`].
-    Open { path: String },
+    Open {
+        path: String,
+    },
     /// Up to [`PIECE`] bytes of an opened download from this position on, as the content of the reply.
-    Read { id: String, position: u64 },
+    Read {
+        id: String,
+        position: u64,
+    },
     /// Asks whether something can be uploaded. The reply is [`UploadAccepted`], and the content follows
     /// in pieces, like that of an [`Offer`].
     Upload(UploadOffer),
+    /// Counts what is in a file or folder. The reply is [`Counted`].
+    Count {
+        path: String,
+    },
+    /// Reads the start of a file. The reply says whether it is text. If so, that is its content.
+    Start {
+        path: String,
+    },
+    /// Moves or renames something within its mount, but never onto something else.
+    Move {
+        from: String,
+        to: String,
+    },
+    CreateFolder {
+        path: String,
+    },
+    /// Deletes a file, a folder with everything in it, or a link, but not what the link leads to.
+    Delete {
+        path: String,
+    },
 }
 
 /// The most files and folders that can be uploaded side by side. There can be any number in a folder.
@@ -323,6 +350,18 @@ pub struct UploadAccepted {
 pub struct Listing {
     /// Whether there is more in the folder than was listed.
     pub cut: bool,
+    /// Whether peers can't change anything in it.
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Counted {
+    /// How many files, and other things that aren't folders.
+    pub files: u64,
+    pub size: u64,
+    /// Whether there is more, because counting took too long or a folder can't be read.
+    pub more: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -339,6 +378,16 @@ pub struct Entry {
     /// Set for mounts in which peers can't change anything.
     #[serde(default)]
     pub read_only: bool,
+    /// Set for links.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<Link>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Link {
+    pub target: String,
+    /// Whether it can be opened, and leads to a folder.
+    pub is_folder: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -388,6 +437,8 @@ pub enum FileProblem {
     LowSpace,
     /// Something could not be saved. Says what, and why.
     NotSaved(String),
+    /// Something could not be moved, created or deleted. Says what, and why.
+    NotChanged(String),
     /// The download isn't open any more.
     Interrupted,
     Failed,
@@ -408,6 +459,7 @@ impl FileProblem {
             Self::Exists(_) => "there is something with this name already",
             Self::LowSpace => LOW_SPACE,
             Self::NotSaved(_) => "it could not be saved",
+            Self::NotChanged(_) => "it could not be changed",
             Self::Interrupted => "the download isn't open any more",
             Self::Failed => "something went wrong on this device",
         }
@@ -428,7 +480,7 @@ impl fmt::Display for FileProblem {
             Self::FolderGone => "the folder of this mount is gone. Maybe its disk is unplugged",
             Self::NotAFolder => "that isn't a folder",
             Self::Unsupported => "that is neither a file nor a folder",
-            Self::Unreadable(reason) | Self::NotSaved(reason) => reason,
+            Self::Unreadable(reason) | Self::NotSaved(reason) | Self::NotChanged(reason) => reason,
             Self::ReadOnly => "this mount is read-only, so nothing in it can be changed from here",
             Self::Exists(path) => return write!(f, "{path} already exists"),
             Self::LowSpace => LOW_SPACE,

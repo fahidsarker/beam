@@ -1,6 +1,7 @@
 //! `beam mount`, `beam serve` and `beam fetch`.
 
 use std::fs;
+use std::future::pending;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,6 +15,7 @@ use super::proxy::{contains, cut_off, record_traffic};
 use super::requests::Forged;
 use super::transfers::{large, write};
 use super::{TestDevice, describe};
+use crate::cli::send::Progress;
 use crate::cli::{fetch, mount};
 use crate::client::{CallError, Folder};
 use crate::config::Config;
@@ -37,7 +39,9 @@ impl TestDevice {
 
     /// Runs `beam fetch a:<path> <folder>`.
     async fn fetch(&self, path: &str, folder: &Path, force: bool) -> Result<fetch::Saved> {
-        fetch::download(self.client(), &self.peer("a"), path, folder, force).await
+        let (client, peer) = (self.client(), self.peer("a"));
+        let (progress, stop) = (Progress::default(), pending());
+        fetch::download(client, &peer, path, folder, force, &progress, stop).await
     }
 
     async fn list(&self, path: &str) -> Result<Folder, CallError> {

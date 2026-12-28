@@ -2,7 +2,9 @@
 
 mod add_ons;
 mod always_receiving;
+mod browsing;
 mod catching_up;
+mod changing;
 mod memory;
 mod mirrors;
 mod names;

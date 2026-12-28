@@ -1,6 +1,7 @@
 //! `beam upload`.
 
 use std::fs::{self, Permissions};
+use std::future::pending;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,6 +15,7 @@ use super::requests::Forged;
 use super::serving::{Setup, names, pattern, problem, setup};
 use super::transfers::{large, write};
 use super::{TestDevice, describe, eventually};
+use crate::cli::send::Progress;
 use crate::cli::{fetch, mount, upload};
 use crate::client::CallError;
 use crate::config::Config;
@@ -31,8 +33,10 @@ impl TestDevice {
     async fn upload(&self, paths: &[&Path], folder: &str, force: bool) -> Result<Vec<String>> {
         let paths: Vec<PathBuf> = paths.iter().map(|path| path.into()).collect();
         let archive = Archive::of(&paths)?;
-        let uploaded = upload::send(self.client(), &self.peer("a"), archive, folder, force).await?;
-        Ok(uploaded.paths)
+        let (client, peer) = (self.client(), self.peer("a"));
+        let (progress, stop) = (Progress::default(), pending());
+        let uploaded = upload::send(client, &peer, archive, folder, force, &progress, stop);
+        Ok(uploaded.await?.paths)
     }
 
     async fn upload_problem(&self, path: &Path, folder: &str, force: bool) -> FileProblem {
@@ -42,7 +46,7 @@ impl TestDevice {
 }
 
 /// Like `setup`, but `b` can change what is in the mount. Also returns a folder with files of `b`.
-async fn writable() -> (Setup, PathBuf) {
+pub async fn writable() -> (Setup, PathBuf) {
     let setup = setup().await;
     setup.a.mount("files", &setup.shared, "").await;
     let own = setup.temp.path().join("own");
@@ -51,14 +55,14 @@ async fn writable() -> (Setup, PathBuf) {
 }
 
 /// An upload whose requests are sent one by one.
-struct Slow<'a> {
+pub struct Slow<'a> {
     setup: &'a Setup,
     offer: UploadOffer,
     stream: Vec<u8>,
 }
 
 impl<'a> Slow<'a> {
-    fn new(setup: &'a Setup, path: &Path, folder: &str) -> Self {
+    pub fn new(setup: &'a Setup, path: &Path, folder: &str) -> Self {
         let archive = Archive::of(&[path.into()]).unwrap();
         let mut stream = Vec::new();
         let everything = 0..archive.length();
@@ -90,13 +94,13 @@ impl<'a> Slow<'a> {
         request.ask(b, a).await.unwrap()
     }
 
-    async fn is_accepted(&self) {
+    pub async fn is_accepted(&self) {
         let answer = self.ask().await.unwrap();
         assert!(answer["Ok"]["folder"].is_string(), "{answer}");
     }
 
     /// Sends the first half as piece 0, or the second half as piece 1.
-    async fn half(&self, number: u64) -> Result<(), Refusal> {
+    pub async fn half(&self, number: u64) -> Result<(), Refusal> {
         self.half_in(number, [Mode::Encrypted; 2]).await
     }
 
@@ -112,7 +116,7 @@ impl<'a> Slow<'a> {
 }
 
 /// Waits until this file is being written in the temporary folder that is in `folder`, which it returns.
-async fn arriving(folder: &Path, file: &str) -> PathBuf {
+pub async fn arriving(folder: &Path, file: &str) -> PathBuf {
     let is_there = || {
         let mut inside = contents(folder).unwrap().into_iter();
         inside.find(|path| path.join(file).exists())

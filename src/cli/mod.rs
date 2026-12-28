@@ -1,6 +1,7 @@
 //! The `beam` command.
 
 mod background;
+pub(crate) mod browse;
 pub(crate) mod clipboard;
 mod config;
 mod doctor;
@@ -10,21 +11,27 @@ pub(crate) mod mount;
 mod pair;
 mod peers;
 pub(crate) mod receive;
+mod screen;
 pub(crate) mod send;
 pub(crate) mod serve;
 mod setup;
 mod uninstall;
 pub(crate) mod upload;
 
+use std::env::args_os;
+use std::ffi::OsString;
 use std::io::{IsTerminal, Write, stdin, stdout};
 use std::path::PathBuf;
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, anyhow, ensure};
+use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
 use serde::Serialize;
 
+use self::screen::clean;
 use crate::config::Home;
+use crate::db::Db;
 use crate::util::now_ms;
 use crate::{daemon, service};
 
@@ -117,6 +124,8 @@ enum Command {
     Fetch(fetch::Fetch),
     /// Upload files and folders into a mount of a peer
     Upload(upload::Upload),
+    /// Look around in the mounts of a peer, and move files both ways. `beam <peer>` does the same
+    Browse(browse::Browse),
     /// Sync what you copy with your peers. Shows whether that is on
     Clipboard {
         #[command(subcommand)]
@@ -146,6 +155,9 @@ enum Command {
     /// The background program itself. `beam start` runs this
     #[command(hide = true)]
     Daemon,
+    /// The name of a peer, to browse it.
+    #[command(external_subcommand)]
+    Peer(Vec<OsString>),
 }
 
 #[derive(Args)]
@@ -156,7 +168,10 @@ struct Port {
 }
 
 pub fn run() -> Result<()> {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    if let Command::Peer(words) = &cli.command {
+        cli = as_browse(&args_os().collect::<Vec<_>>(), words, &cli)?;
+    }
     if let Command::Completions { shell } = cli.command {
         clap_complete::generate(shell, &mut Cli::command(), "beam", &mut stdout());
         return Ok(());
@@ -206,17 +221,63 @@ pub fn run() -> Result<()> {
             Command::Serve { action } => serve::run(&home, action).await,
             Command::Fetch(fetch) => fetch::run(&home, fetch).await,
             Command::Upload(upload) => upload::run(&home, upload).await,
+            Command::Browse(browse) => browse::run(&home, browse).await,
             Command::Clipboard { action } => clipboard::run(&home, action).await,
             Command::History(history) => history::run(&home, history).await,
             Command::Cleanup => history::cleanup(&home),
             Command::Config { action, json } => config::run(&home, action, json, chosen).await,
-            Command::Completions { .. } => unreachable!("handled above"),
+            Command::Completions { .. } | Command::Peer(_) => unreachable!("handled above"),
             Command::Uninstall { yes } => {
                 uninstall::run(&home, &service::for_home(&home)?, yes).await
             }
             Command::Daemon => daemon::run(&home).await,
         }
     })
+}
+
+/// Reads `beam <peer>` as `beam browse <peer>`, if there is such a peer. `words` is the unknown
+/// command with everything after it.
+fn as_browse(arguments: &[OsString], words: &[OsString], cli: &Cli) -> Result<Cli> {
+    let mut longer = arguments.to_vec();
+    longer.insert(arguments.len() - words.len(), "browse".into());
+    let browse = Cli::try_parse_from(longer);
+    if let Err(error) = &browse
+        && error.kind() == ErrorKind::DisplayHelp
+    {
+        error.exit();
+    }
+    // The option can also be after the name.
+    let home = Home::at(browse.as_ref().unwrap_or(cli).home.clone())?;
+    let word = words[0].to_string_lossy();
+    let name = word.split(':').next().unwrap_or_default();
+    // A typo must not set anything up.
+    if home.database().exists() && Db::open(&home)?.peer_named(name).is_ok() {
+        return browse.or_else(|error| error.exit());
+    }
+    Err(anyhow!(
+        "there is no command or peer called \"{}\".{} See your peers with `beam peers`, and all \
+         commands with `beam --help`",
+        clean(name),
+        similar(name).map_or_else(String::new, |command| format!(
+            " Did you mean `beam {command}`?"
+        ))
+    ))
+}
+
+/// The command that this was probably meant to be.
+fn similar(word: &str) -> Option<String> {
+    let known = Cli::command();
+    let known = known
+        .get_subcommands()
+        .filter(|command| !command.is_hide_set());
+    // Without the one for peers, which takes every word.
+    let commands = clap::Command::new("beam").subcommands(known.cloned());
+    let error = commands.try_get_matches_from(["beam", word]).err()?;
+    match error.get(ContextKind::SuggestedSubcommand)? {
+        // The best one is the last.
+        ContextValue::Strings(similar) => similar.last().cloned(),
+        _ => None,
+    }
 }
 
 impl Command {
@@ -230,6 +291,7 @@ impl Command {
             | Self::Serve { .. }
             | Self::Fetch(_)
             | Self::Upload(_)
+            | Self::Browse(_)
             | Self::Pair { .. }
             | Self::Peers { .. }
             | Self::Send(_)
@@ -254,14 +316,6 @@ fn confirm() -> Result<bool> {
         println!("Nothing was changed.");
     }
     Ok(yes)
-}
-
-/// Removes what could upset the terminal: control characters, and marks that change the direction
-/// of the text after them.
-fn clean(text: &str) -> String {
-    let is_mark = |c| matches!(c, '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
-    let clean = text.chars().filter(|c| !c.is_control() && !is_mark(*c));
-    clean.collect()
 }
 
 /// How long ago something happened, like `5 minutes ago`.
@@ -318,6 +372,13 @@ mod tests {
             assert!(port("1") && port("65535"));
             assert!(!port("0") && !port("65536") && !port("x"));
         }
+    }
+
+    #[test]
+    fn a_typo_gets_a_suggestion() {
+        assert_eq!(similar("fetc").as_deref(), Some("fetch"));
+        assert_eq!(similar("brows").as_deref(), Some("browse"));
+        assert_eq!(similar("xyz"), None);
     }
 
     #[test]

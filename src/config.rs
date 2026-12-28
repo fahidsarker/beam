@@ -26,11 +26,17 @@ pub struct Home {
 impl Home {
     /// Uses `dir`, or `~/.config/beam`, and creates it readable only by its owner.
     pub fn open(dir: Option<PathBuf>) -> Result<Self> {
+        let home = Self::at(dir)?;
+        if !home.dir.exists() {
+            create_private(&home.dir)?;
+        }
+        Ok(home)
+    }
+
+    /// The same, but creates nothing.
+    pub fn at(dir: Option<PathBuf>) -> Result<Self> {
         let usual = user_folder()?.join(".config/beam");
         let dir = std::path::absolute(dir.unwrap_or_else(|| usual.clone()))?;
-        if !dir.exists() {
-            create_private(&dir)?;
-        }
         Ok(Self {
             custom: dir != usual,
             config: dir.join(CONFIG),

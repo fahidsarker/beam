@@ -309,13 +309,15 @@ impl Arrived {
     }
 }
 
+pub const ADD_FORCE: &str = "Add --force to replace it";
+
 /// Whether something with this name can be saved here.
 pub fn check_name_is_free(place: &Path, is_folder: bool, force: bool) -> Result<()> {
     let Ok(there) = place.symlink_metadata() else {
         return Ok(());
     };
     let shown = place.display();
-    ensure!(force, "{shown} already exists. Add --force to replace it");
+    ensure!(force, "{shown} already exists. {ADD_FORCE}");
     ensure!(
         is_folder == there.is_dir(),
         "{shown} {}, so it can't be replaced. Move it away first",

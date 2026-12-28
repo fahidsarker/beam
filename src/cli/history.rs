@@ -1,17 +1,14 @@
 //! `history` and `cleanup`.
 
-use std::io::{IsTerminal, Write, stdin, stdout};
+use std::io::{IsTerminal, stdin, stdout};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, poll, read};
-use crossterm::style::{Attribute, Print, SetAttribute};
-use crossterm::terminal::{self, Clear, ClearType};
-use crossterm::{cursor, execute, queue};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::{ago, clean, confirm, count, print_json, readable_size};
+use super::screen::{Screen, Span, Style, clean, cut, fit, scroll};
+use super::{ago, confirm, count, print_json, readable_size};
 use crate::config::{Home, Size};
 use crate::control::{Ask, Connection};
 use crate::db::Status;
@@ -217,27 +214,6 @@ fn title(entry: &Entry) -> String {
     clean(text.unwrap_or(&entry.kind))
 }
 
-/// Cuts a text so that it is at most `width` columns wide.
-fn cut(text: &str, width: usize) -> String {
-    if text.width() <= width {
-        return text.to_owned();
-    }
-    let mut left = width.saturating_sub(1);
-    let mut cut = String::new();
-    for c in text.chars() {
-        let size = c.width().unwrap_or(0);
-        if size > left {
-            break;
-        }
-        left -= size;
-        cut.push(c);
-    }
-    if width > 0 {
-        cut.push('…');
-    }
-    cut
-}
-
 /// The list to choose from. Doesn't know about the terminal, so that it can be tested.
 struct Picker {
     entries: Vec<Entry>,
@@ -315,9 +291,7 @@ impl Picker {
         // The last line is for help and problems, if there is space.
         let has_footer = height > 1;
         self.rows = (height - usize::from(has_footer)).max(1);
-        let lowest = (self.selected + 1).saturating_sub(self.rows);
-        let most = self.entries.len().saturating_sub(self.rows);
-        self.top = self.top.clamp(lowest, self.selected).min(most.max(lowest));
+        self.top = scroll(self.top, self.selected, self.entries.len(), self.rows);
         let shown = self.entries.iter().skip(self.top).take(self.rows);
         let shown: Vec<_> = shown.collect();
         let peers_width = shown.iter().map(|entry| peers(entry).len()).max();
@@ -351,53 +325,20 @@ fn line(entry: &Entry, width: usize, peers_width: usize) -> String {
     )
 }
 
-/// The terminal while it shows the picker. Dropping it brings back what was there before.
-struct Screen;
-
-impl Screen {
-    fn open() -> Result<Self> {
-        terminal::enable_raw_mode().context("can't use this terminal")?;
-        let screen = Self;
-        execute!(
-            stdout(),
-            terminal::EnterAlternateScreen,
-            terminal::DisableLineWrap,
-            cursor::Hide
-        )?;
-        Ok(screen)
-    }
-
-    fn show(&self, picker: &mut Picker) -> Result<()> {
-        let (width, height) = terminal::size()?;
-        let (lines, selected) = picker.draw(width.into(), height.into());
-        let mut out = stdout().lock();
-        for (row, line) in lines.iter().enumerate() {
-            queue!(out, cursor::MoveTo(0, row as u16))?;
-            if row == selected {
-                // The whole line, so that it is easy to see.
-                let space = usize::from(width).saturating_sub(line.width());
-                let line = format!("{line}{}", " ".repeat(space));
-                queue!(out, SetAttribute(Attribute::Reverse), Print(line))?;
-                queue!(out, SetAttribute(Attribute::Reset))?;
-            } else {
-                queue!(out, Print(line), Clear(ClearType::UntilNewLine))?;
-            }
-        }
-        queue!(out, Clear(ClearType::FromCursorDown))?;
-        Ok(out.flush()?)
-    }
-}
-
-impl Drop for Screen {
-    fn drop(&mut self) {
-        let _ = execute!(
-            stdout(),
-            cursor::Show,
-            terminal::EnableLineWrap,
-            terminal::LeaveAlternateScreen
-        );
-        let _ = terminal::disable_raw_mode();
-    }
+/// Draws the picker on the whole screen.
+fn show(screen: &Screen, picker: &mut Picker) -> Result<()> {
+    let (width, height) = screen.size()?;
+    let (lines, selected) = picker.draw(width, height);
+    let lines = lines.iter().enumerate().map(|(row, line)| {
+        // The whole line, so that it is easy to see.
+        let line = if row == selected {
+            Span::new(fit(line, width), Style::Selected)
+        } else {
+            Span::new(line, Style::Plain)
+        };
+        vec![line]
+    });
+    screen.show(&lines.collect::<Vec<_>>())
 }
 
 /// How often to look for new items while no key is pressed.
@@ -413,7 +354,7 @@ async fn choose(home: &Home, node: &Node) -> Result<()> {
     }
     let screen = Screen::open()?;
     let copied = loop {
-        screen.show(&mut picker)?;
+        show(&screen, &mut picker)?;
         if poll(LOOK_EVERY)?
             && let Event::Key(key) = read()?
             && key.kind != KeyEventKind::Release
@@ -465,6 +406,8 @@ pub fn cleanup(home: &Home) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use unicode_width::UnicodeWidthStr;
+
     use super::*;
 
     fn entry(number: usize, text: &str) -> Entry {
@@ -568,9 +511,6 @@ mod tests {
             assert!((width - 1..=width).contains(&lines[0].width()), "{width}");
             assert!(lines[0].ends_with('…'));
         }
-        assert_eq!(cut("漢字", 4), "漢字");
-        assert_eq!(cut("漢字", 3), "漢…");
-        assert_eq!(cut("漢字", 0), "");
     }
 
     #[test]

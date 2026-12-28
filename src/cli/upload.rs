@@ -1,16 +1,16 @@
 //! `upload`. Talks to the peer directly, without the background program.
 
-use std::io::{IsTerminal, stderr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 
-use super::clean;
 use super::fetch::{explain, plain, split};
-use super::receive::{describe, interrupted};
-use super::send::{pack, show};
+use super::receive::describe;
+use super::screen::clean;
+use super::send::{Progress, pack, show_until_stopped};
 use crate::client::{Client, Payload};
 use crate::config::Home;
 use crate::content::archive::Archive;
@@ -45,7 +45,9 @@ pub async fn run(home: &Home, upload: Upload) -> Result<()> {
     );
     let archive = tokio::task::spawn_blocking(move || pack(&paths)).await??;
     let client = Client::new(node.clone())?;
-    let uploaded = send(&client, &peer, archive, &folder, force).await;
+    let progress = Progress::default();
+    let stop = show_until_stopped(&progress);
+    let uploaded = send(&client, &peer, archive, &folder, force, &progress, stop).await;
     let uploaded = uploaded.map_err(|error| explain(&node, &peer, error))?;
     println!("Uploaded {} to {name}:", uploaded.what);
     for path in uploaded.paths {
@@ -61,13 +63,15 @@ pub struct Uploaded {
     pub paths: Vec<String>,
 }
 
-/// Uploads files and folders into a folder of a peer.
+/// Uploads files and folders into a folder of a peer, unless `stop` ends first.
 pub async fn send(
     client: &Client,
     peer: &Peer,
     archive: Archive,
     folder: &str,
     force: bool,
+    progress: &Progress,
+    stop: impl Future<Output = Result<()>>,
 ) -> Result<Uploaded> {
     let items = archive.top_level().map(|(name, is_folder)| {
         let text = name.to_str().map(str::to_owned);
@@ -95,16 +99,14 @@ pub async fn send(
         ..offer.part.clone()
     }]);
     let names: Vec<_> = offer.items.iter().map(|item| item.name.clone()).collect();
-    let (length, sent) = (archive.length(), Arc::default());
+    progress.total.store(archive.length(), Ordering::Relaxed);
     let content = Payload::Files {
         archive: Arc::new(archive),
-        sent: Arc::clone(&sent),
+        sent: progress.done.clone(),
     };
-    let progress = stderr().is_terminal().then_some((sent, length));
     let folder = tokio::select! {
         folder = client.upload(peer, offer, &content) => folder?,
-        () = show(progress) => unreachable!("progress is shown until the end"),
-        result = interrupted() => {
+        result = stop => {
             result?;
             bail!("stopped. Nothing was saved, unless all of it had arrived already");
         }

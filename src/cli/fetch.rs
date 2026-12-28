@@ -1,19 +1,20 @@
 //! `fetch`. Talks to the peer directly, without the background program.
 
-use std::io::{IsTerminal, stderr};
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use clap::Args;
 
-use super::receive::{describe, interrupted};
-use super::send::show;
-use super::{ago, clean, count, readable_size};
+use super::receive::describe;
+use super::screen::clean;
+use super::send::{Progress, show_until_stopped};
+use super::{ago, count, readable_size};
 use crate::client::{CallError, Client, Folder, TOO_OLD};
 use crate::config::Home;
-use crate::content::files::{check_name_is_free, save_as};
+use crate::content::files::{ADD_FORCE, check_name_is_free, save_as};
 use crate::content::pipe::pipe;
 use crate::db::Peer;
 use crate::node::Node;
@@ -54,7 +55,9 @@ pub async fn run(home: &Home, fetch: Fetch) -> Result<()> {
         return print_folder(&from, plain.is_empty(), listed);
     }
     let folder = std::path::absolute(folder.unwrap_or(".".into()))?;
-    let saved = download(&client, &peer, &plain, &folder, force);
+    let progress = Progress::default();
+    let stop = show_until_stopped(&progress);
+    let saved = download(&client, &peer, &plain, &folder, force, &progress, stop);
     let saved = saved.await.map_err(|error| explain(&node, &peer, error))?;
     println!("Fetched {} from {name}:", saved.what);
     for path in saved.paths {
@@ -92,13 +95,15 @@ pub struct Saved {
     pub left_out: u64,
 }
 
-/// Downloads a file or folder into a folder of this device.
+/// Downloads a file or folder into a folder of this device, unless `stop` ends first.
 pub async fn download(
     client: &Client,
     peer: &Peer,
     path: &str,
     folder: &Path,
     force: bool,
+    progress: &Progress,
+    stop: impl Future<Output = Result<()>>,
 ) -> Result<Saved> {
     let name = path.rsplit('/').next().unwrap_or(path);
     let place = folder.join(name);
@@ -106,7 +111,15 @@ pub async fn download(
         // Before anything is asked, because it doesn't matter what it is.
         check_name_is_free(&place, false, false)?;
     }
-    let download = client.open_file(peer, path).await?;
+    let stopped = |result: Result<()>| match result {
+        Ok(()) => anyhow!("stopped. Nothing was saved"),
+        Err(error) => error,
+    };
+    let mut stop = pin!(stop);
+    let download = tokio::select! {
+        download = client.open_file(peer, path) => download?,
+        result = &mut stop => return Err(stopped(result)),
+    };
     let opened = download.opened.clone();
     check_name_is_free(&place, opened.is_folder, force)?;
     let (writer, reader) = pipe();
@@ -114,18 +127,11 @@ pub async fn download(
     let names = [name.into()];
     let saving = move || save_as(reader, &part, &names, &target, force);
     let saving = tokio::task::spawn_blocking(saving);
-    let received = Arc::new(AtomicU64::new(0));
-    let progress = stderr()
-        .is_terminal()
-        .then(|| (received.clone(), opened.length));
+    progress.total.store(opened.length, Ordering::Relaxed);
     // Dropping the writer before the end removes what arrived so far.
     let received = tokio::select! {
-        result = client.download(&download, writer, &received) => result.map_err(Into::into),
-        () = show(progress) => unreachable!("progress is shown until the end"),
-        result = interrupted() => Err(match result {
-            Ok(()) => anyhow!("stopped. Nothing was saved"),
-            Err(error) => error,
-        }),
+        result = client.download(&download, writer, &progress.done) => result.map_err(Into::into),
+        result = &mut stop => Err(stopped(result)),
     };
     let saved = saving.await?;
     // If saving failed, the connection was only closed because of that.
@@ -139,7 +145,10 @@ pub async fn download(
     })
 }
 
-fn print_folder(place: &str, has_mounts: bool, Folder { mut entries, cut }: Folder) -> Result<()> {
+fn print_folder(place: &str, has_mounts: bool, listed: Folder) -> Result<()> {
+    let Folder {
+        mut entries, cut, ..
+    } = listed;
     if entries.is_empty() {
         println!("There is nothing in {place}");
         return Ok(());
@@ -189,10 +198,9 @@ pub fn explain(node: &Node, peer: &Peer, error: impl Into<anyhow::Error>) -> any
         CallError::Files(FileProblem::NoMount) => {
             anyhow!("{name} has no such mount. See what it has with: beam fetch {name}:")
         }
-        CallError::Files(problem @ FileProblem::Exists(_)) => anyhow!(
-            "{name}: {}. Add --force to replace it",
-            clean(&problem.to_string())
-        ),
+        CallError::Files(problem @ FileProblem::Exists(_)) => {
+            anyhow!("{name}: {}. {ADD_FORCE}", clean(&problem.to_string()))
+        }
         CallError::Files(problem) => anyhow!("{name}: {}", clean(&problem.to_string())),
         CallError::Unreachable(tried) if tried.contains(TOO_OLD) => anyhow!("{name}: {tried}"),
         CallError::Unreachable(tried) => anyhow!(

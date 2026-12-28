@@ -39,6 +39,10 @@ impl Server {
     fn answer(&self, request: &Verified, asked: FileRequest) -> Response {
         let (node, serving, peer) = (&self.node, &self.serving, &request.peer);
         type Answer<T> = Result<T, FileProblem>;
+        let done = |what| {
+            tracing::info!("{} {what}", peer.name);
+            request.reply_to(node, Ok(Answer::Ok(())))
+        };
         let problem = match asked {
             FileRequest::List { path } => match serving.list(peer, &path) {
                 Ok((listing, entries)) => {
@@ -68,6 +72,32 @@ impl Server {
                 }
                 Err(Refusal::Files(problem)) => problem,
                 Err(refusal) => return request.reply_to::<()>(node, Err(refusal)),
+            },
+            FileRequest::Count { path } => match serving.count(peer, &path) {
+                Ok(counted) => return request.reply_to(node, Ok(Answer::Ok(counted))),
+                Err(problem) => problem,
+            },
+            FileRequest::Start { path } => match serving.start(peer, &path) {
+                Ok(text) => {
+                    tracing::debug!("{} looked into a file", peer.name);
+                    let is_text = text.is_some();
+                    let text = text.unwrap_or_default();
+                    let write = move |out: &mut dyn Write| Ok(out.write_all(text.as_bytes())?);
+                    return request.reply_with(node, Answer::Ok(is_text), write);
+                }
+                Err(problem) => problem,
+            },
+            FileRequest::Move { from, to } => match serving.move_to(peer, &from, &to) {
+                Ok(()) => return done("moved something"),
+                Err(problem) => problem,
+            },
+            FileRequest::CreateFolder { path } => match serving.create_folder(peer, &path) {
+                Ok(()) => return done("created a folder"),
+                Err(problem) => problem,
+            },
+            FileRequest::Delete { path } => match serving.delete(peer, &path) {
+                Ok(()) => return done("deleted something"),
+                Err(problem) => problem,
             },
         };
         let reason = problem.for_log();

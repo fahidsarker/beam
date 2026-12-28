@@ -17,6 +17,8 @@ use linux as system;
 #[cfg(target_os = "macos")]
 use macos as system;
 
+pub use system::rename_new;
+
 /// Moves something where the disk can't make sure that nothing is replaced.
 fn rename_in_two_steps(from: &Path, to: &Path) -> io::Result<()> {
     if to.symlink_metadata().is_ok() {

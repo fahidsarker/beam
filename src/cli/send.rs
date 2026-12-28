@@ -10,7 +10,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use bytes::Bytes;
 use clap::Args;
 
-use super::receive::describe;
+use super::receive::{describe, interrupted};
 use crate::client::{CallError, Client, Payload};
 use crate::clipboard::{Clipboard, Content, Found, SystemClipboard};
 use crate::config::{Home, Size};
@@ -73,10 +73,11 @@ pub async fn deliver(
     let offer = Offer::new(now_ms(), parts, true);
     let client = Client::new(node.clone())?;
     let progress = match &payload {
-        Payload::Files { sent, .. } if show_progress && stderr().is_terminal() => {
-            Some((sent.clone(), payload.length()))
-        }
-        _ => None,
+        Payload::Files { sent, .. } if show_progress => Progress {
+            done: sent.clone(),
+            total: payload.length().into(),
+        },
+        _ => Progress::default(),
     };
     let kept = payload.clone();
     let mut accepted = false;
@@ -84,7 +85,7 @@ pub async fn deliver(
         let sending = client.send_by_hand(&peer, &offer, payload, || accepted = true);
         tokio::select! {
             answer = sending => answer,
-            () = show(progress) => unreachable!("progress is shown until the end"),
+            () = show(&progress) => unreachable!("progress is shown until the end"),
         }
     };
     let content = match &kept {
@@ -196,18 +197,41 @@ pub fn pack(paths: &[PathBuf]) -> Result<Archive> {
     Ok(archive)
 }
 
-/// Shows how much was sent or received until it is dropped.
-pub async fn show(progress: Option<(Arc<AtomicU64>, u64)>) {
-    let Some((sent, total)) = progress else {
-        return std::future::pending().await;
-    };
-    let _line = Line;
+/// How much was sent or received, in bytes.
+#[derive(Default)]
+pub struct Progress {
+    pub done: Arc<AtomicU64>,
+    /// 0 until it is known.
+    pub total: AtomicU64,
+}
+
+impl Progress {
+    /// Like `45% of 1.2GB`.
+    pub fn text(&self) -> Option<String> {
+        let total = self.total.load(Ordering::Relaxed);
+        let percent = (self.done.load(Ordering::Relaxed) * 100).checked_div(total)?;
+        Some(format!("{percent}% of {}", super::readable_size(total)))
+    }
+}
+
+/// Shows the progress on the terminal until it is dropped.
+async fn show(progress: &Progress) {
+    let mut line = None;
     loop {
         tokio::time::sleep(Duration::from_millis(200)).await;
-        let sent = sent.load(Ordering::Relaxed);
-        let percent = (sent * 100).checked_div(total).unwrap_or(100);
-        eprint!("\r\x1b[K{percent}% of {}", super::readable_size(total));
-        let _ = stderr().flush();
+        if let Some(text) = progress.text().filter(|_| stderr().is_terminal()) {
+            line.get_or_insert(Line);
+            eprint!("\r\x1b[K{text}");
+            let _ = stderr().flush();
+        }
+    }
+}
+
+/// Shows the progress on the terminal until the user stops the command.
+pub async fn show_until_stopped(progress: &Progress) -> Result<()> {
+    tokio::select! {
+        () = show(progress) => unreachable!("progress is shown until the end"),
+        result = interrupted() => result,
     }
 }
 

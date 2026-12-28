@@ -288,6 +288,10 @@ fn folders_can_be_shared_while_beam_is_stopped() {
         (&["upload", "photo.jpg"], "PEER:FOLDER"),
         (&["upload", "photo.jpg", "images"], "laptop:videos"),
         (&["upload", "photo.jpg", "nobody:images"], "beam peers"),
+        (&["browse", "nobody"], "beam peers"),
+        (&["nobody"], "no command or peer called \"nobody\""),
+        (&["nobody:images/2026"], "beam peers"),
+        (&["fetc", "a:images"], "Did you mean `beam fetch`?"),
     ] {
         let error = fails(home, arguments);
         assert!(error.contains(expected), "{arguments:?}: {error}");
@@ -314,7 +318,8 @@ fn completions_know_the_commands() {
     for shell in ["zsh", "bash", "fish"] {
         assert!(succeeds(home, &["completions", shell]).contains("receive"));
     }
-    // Asking for them must not set anything up.
+    // Asking for them must not set anything up, and neither must a typo.
+    assert!(fails(home, &["fetc"]).contains("beam fetch"));
     assert!(!home.exists());
 }
 

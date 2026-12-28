@@ -1,12 +1,12 @@
 //! Mounts: folders that the peers chosen with `beam serve` may use.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirEntryExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::{
@@ -14,23 +14,29 @@ use std::sync::{
 };
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use anyhow::Result;
+use anyhow::{Context, Result, anyhow};
 use tokio::time::sleep;
 
 use crate::config::{Config, Home, Mount};
 use crate::content::archive::Archive;
 use crate::content::files::{Arriving, TEMPORARY, belongs_to_beam, check_name_is_free};
 use crate::content::pipe::PipeReader;
+use crate::content::rename_new;
 use crate::db::Peer;
 use crate::node::Node;
 use crate::protocol::{
-    Entry, EntryKind, FileProblem, Listing, MAX_UPLOADS, Opened, PIECE, UploadOffer,
+    Counted, Entry, EntryKind, FileProblem, Link, Listing, MAX_UPLOADS, Opened, PIECE, UploadOffer,
 };
 use crate::util::random;
 
 /// The most entries of a folder that are listed, and how many bytes they may take.
-const MAX_ENTRIES: usize = if cfg!(test) { 1000 } else { 100_000 };
+pub const MAX_ENTRIES: usize = if cfg!(test) { 1000 } else { 100_000 };
 pub const MAX_LISTING: usize = 32 << 20;
+
+/// How much of a file is read to show its start.
+pub const START: usize = 64 * 1024;
+/// How long counting files may take.
+const COUNTING: Duration = Duration::from_secs(2);
 
 /// How long a download stays open after its last piece.
 const DOWNLOAD_LIFETIME: Duration = Duration::from_secs(10 * 60);
@@ -46,6 +52,8 @@ pub struct Serving {
     /// network.
     disk: RwLock<()>,
     downloads: Mutex<HashMap<String, Arc<Download>>>,
+    /// The folders in which uploads are arriving. Moving one away would leave something behind.
+    arriving: Mutex<Vec<PathBuf>>,
 }
 
 /// A file or folder that a peer is downloading.
@@ -110,6 +118,7 @@ impl Serving {
             node,
             disk: RwLock::default(),
             downloads: Mutex::default(),
+            arriving: Mutex::default(),
         }
     }
 
@@ -209,9 +218,17 @@ impl Serving {
             for mount in self.mounts() {
                 add(&describe_mount(&own, mount));
             }
-            return Ok((Listing { cut: false }, lines));
+            let listing = Listing {
+                cut: false,
+                read_only: false,
+            };
+            return Ok((listing, lines));
         }
         let place = self.find(&own, path)?;
+        let mut listing = Listing {
+            cut: false,
+            read_only: !place.mount.writable,
+        };
         let entries = fs::read_dir(&place.path).map_err(|error| match error.kind() {
             ErrorKind::NotADirectory => FileProblem::NotAFolder,
             _ => FileProblem::Unreadable(format!("can't read {path}: {error}")),
@@ -227,7 +244,8 @@ impl Serving {
                 continue;
             }
             if count == MAX_ENTRIES {
-                return Ok((Listing { cut: true }, lines));
+                listing.cut = true;
+                break;
             }
             count += 1;
             let kind = kind(&details);
@@ -240,12 +258,142 @@ impl Serving {
                     EntryKind::Link => check(&own, &place.root, &path).is_ok(),
                     EntryKind::Other => false,
                 };
-            let name = name.to_string_lossy().into_owned();
-            if add(&describe(name, &details, can_open)) > MAX_LISTING - MAX_ENTRY {
-                return Ok((Listing { cut: true }, lines));
+            if add(&describe(&path, &details, can_open)) > MAX_LISTING - MAX_ENTRY {
+                listing.cut = true;
+                break;
             }
         }
-        Ok((Listing { cut: false }, lines))
+        Ok((listing, lines))
+    }
+
+    /// Counts what is in a file or folder, without what is hidden there.
+    pub fn count(&self, peer: &Peer, path: &str) -> Result<Counted, FileProblem> {
+        self.check_access(peer)?;
+        let _reading = self.reading();
+        let own = Own::of(&self.home);
+        let place = self.find(&own, path)?;
+        Ok(count(&own, &place.path, Instant::now() + COUNTING))
+    }
+
+    /// The start of a file, if it is text.
+    pub fn start(&self, peer: &Peer, path: &str) -> Result<Option<String>, FileProblem> {
+        self.check_access(peer)?;
+        let _reading = self.reading();
+        let place = self.find(&Own::of(&self.home), path)?;
+        if !place.path.is_file() {
+            return Err(FileProblem::Unsupported);
+        }
+        start_of(&place.path)
+            .with_context(|| format!("can't read {path}"))
+            .map_err(|error| unreadable(&place.mount, &place.root, &error))
+    }
+
+    /// Finds something to change. If it is a link, that means the link itself. It doesn't have to
+    /// exist, but the folder around it does.
+    fn find_to_change(&self, own: &Own, path: &str) -> Result<Place, FileProblem> {
+        let (mount, root, inside) = self.locate(path)?;
+        writable(&mount)?;
+        let Some(inside) = inside else {
+            let reason = "a mount can only be changed on the device that shares it";
+            return Err(FileProblem::NotChanged(reason.into()));
+        };
+        let (folder, name) = inside.rsplit_once('/').unwrap_or(("", inside));
+        if is_temporary(name.as_bytes()) {
+            return Err(FileProblem::NotChanged(taken_by_beam()));
+        }
+        let folder = check(own, &root, &root.join(folder))?;
+        if !folder.is_dir() {
+            return Err(FileProblem::NotAFolder);
+        }
+        Ok(Place {
+            path: folder.join(name),
+            name: name.into(),
+            mount,
+            root,
+        })
+    }
+
+    /// Finds something to move or delete. Neither works with beam's own files, or a folder that they
+    /// are in.
+    fn find_to_remove(&self, own: &Own, path: &str) -> Result<(Place, Metadata), FileProblem> {
+        let place = self.find_to_change(own, path)?;
+        let details = fs::symlink_metadata(&place.path).map_err(|_| FileProblem::NotFound)?;
+        if own.is(&details) {
+            return Err(FileProblem::NotFound);
+        }
+        let refuse = |reason: &str| Err(FileProblem::NotChanged(format!("{path} {reason}")));
+        if own.is_on_the_way(&self.home, &details) {
+            return refuse("has files of beam itself in it, so it can't be moved or deleted");
+        }
+        let arriving = self.arriving();
+        if arriving.iter().any(|folder| is_in(folder, &details)) {
+            return refuse(
+                "is in use, because something is being uploaded into it. Try again later",
+            );
+        }
+        Ok((place, details))
+    }
+
+    /// Moves or renames something within its mount. Nothing is ever replaced.
+    pub fn move_to(&self, peer: &Peer, from: &str, to: &str) -> Result<(), FileProblem> {
+        let _changing = self.changing();
+        self.check_access(peer)?;
+        let own = Own::of(&self.home);
+        let (old, details) = self.find_to_remove(&own, from)?;
+        let new = self.find_to_change(&own, to)?;
+        if old.mount.name != new.mount.name {
+            let reason = "nothing can be moved from one mount to another";
+            return Err(FileProblem::NotChanged(reason.into()));
+        }
+        if is_in(new.path.parent().unwrap_or(&new.path), &details) {
+            let reason = format!("{from} can't be moved into itself");
+            return Err(FileProblem::NotChanged(reason));
+        }
+        // Some systems would say that this worked.
+        if old.path == new.path {
+            return Err(FileProblem::Exists(to.into()));
+        }
+        let moved = match rename_new(&old.path, &new.path) {
+            // Some disks see the new name as the old one.
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                if !is_same_name(&old.path, &new.path, &details) {
+                    return Err(FileProblem::Exists(to.into()));
+                }
+                fs::rename(&old.path, &new.path)
+            }
+            moved => moved,
+        };
+        not_changed(moved, &old, format!("can't move {from}"))
+    }
+
+    pub fn create_folder(&self, peer: &Peer, path: &str) -> Result<(), FileProblem> {
+        let _changing = self.changing();
+        self.check_access(peer)?;
+        let place = self.find_to_change(&Own::of(&self.home), path)?;
+        match fs::create_dir(&place.path) {
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                Err(FileProblem::Exists(path.into()))
+            }
+            created => not_changed(created, &place, format!("can't create {path}")),
+        }
+    }
+
+    /// Deletes something for good.
+    pub fn delete(&self, peer: &Peer, path: &str) -> Result<(), FileProblem> {
+        let _changing = self.changing();
+        self.check_access(peer)?;
+        let (place, details) = self.find_to_remove(&Own::of(&self.home), path)?;
+        if details.is_dir() {
+            let problem = format!("can't delete all of {path}. Some of it may be gone");
+            not_changed(fs::remove_dir_all(&place.path), &place, problem)
+        } else {
+            let problem = format!("can't delete {path}");
+            not_changed(fs::remove_file(&place.path), &place, problem)
+        }
+    }
+
+    fn arriving(&self) -> MutexGuard<'_, Vec<PathBuf>> {
+        self.arriving.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Prepares a download. The files in it are read later, and have to stay the same until then.
@@ -355,9 +503,12 @@ impl Serving {
             self.check_upload(upload)?;
             self.find_target(own, &upload.offer)
         };
+        // Outlives the temporary folder.
+        let _in_use;
         let (arriving, target) = {
             let _changing = self.changing();
             let target = find(&Own::of(&self.home))?;
+            _in_use = InUse::new(self, &target.existing);
             (Arriving::near(&target.existing), target)
         };
         let not_saved = |target: &Target, error| {
@@ -391,8 +542,7 @@ impl Serving {
             .chain(names)
             .any(|name| is_temporary(name.as_bytes()))
         {
-            let reason = format!("names can't start with {TEMPORARY}, which beam uses itself");
-            return Err(FileProblem::NotSaved(reason));
+            return Err(FileProblem::NotSaved(taken_by_beam()));
         }
         let mut folder = check(own, &root, &root)?;
         let mut existing = folder.clone();
@@ -447,12 +597,31 @@ impl Serving {
     fn open_file(&self, root: &Path, path: &Path) -> io::Result<File> {
         let _reading = self.reading();
         match check(&Own::of(&self.home), root, path) {
-            Ok(real) if real == path => OpenOptions::new()
-                .read(true)
-                // Never waits for a program at the other end of a pipe.
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(path),
+            Ok(real) if real == path => open_real(path),
             _ => Err(ErrorKind::NotFound.into()),
+        }
+    }
+}
+
+/// Marks a folder in which an upload is arriving, until it is dropped.
+struct InUse<'a> {
+    serving: &'a Serving,
+    folder: PathBuf,
+}
+
+impl<'a> InUse<'a> {
+    fn new(serving: &'a Serving, folder: &Path) -> Self {
+        let folder = folder.to_owned();
+        serving.arriving().push(folder.clone());
+        Self { serving, folder }
+    }
+}
+
+impl Drop for InUse<'_> {
+    fn drop(&mut self) {
+        let mut arriving = self.serving.arriving();
+        if let Some(place) = arriving.iter().position(|folder| *folder == self.folder) {
+            arriving.swap_remove(place);
         }
     }
 }
@@ -493,7 +662,7 @@ impl Piece {
 }
 
 /// More than one entry of a listing can take.
-const MAX_ENTRY: usize = 4 * 1024;
+const MAX_ENTRY: usize = 32 * 1024;
 
 /// What no peer may see or reach, whichever way leads there: beam's own folder, which has its key,
 /// and its settings file.
@@ -512,6 +681,16 @@ impl Own {
         self.0.contains(&identity(details))
     }
 
+    /// Whether beam would lose its files without this: a folder around them, or a link that leads
+    /// there.
+    fn is_on_the_way(&self, home: &Home, details: &Metadata) -> bool {
+        let mut way = HashSet::new();
+        for path in [home.dir(), home.config()] {
+            add_way(path, &mut way);
+        }
+        way.contains(&identity(details))
+    }
+
     /// Whether to leave this out of a folder. That is also what is still arriving.
     fn hides(&self, path: &Path, details: &Metadata) -> bool {
         self.is(details)
@@ -526,8 +705,114 @@ fn identity(details: &Metadata) -> (u64, u64) {
     (details.dev(), details.ino())
 }
 
+/// Adds a path, everything around it, and where the links in it lead.
+fn add_way(path: &Path, way: &mut HashSet<(u64, u64)>) {
+    for place in path.ancestors() {
+        let Ok(details) = fs::symlink_metadata(place) else {
+            continue;
+        };
+        let is_new = way.insert(identity(&details));
+        if is_new && let (Ok(target), Some(folder)) = (fs::read_link(place), place.parent()) {
+            add_way(&folder.join(target), way);
+        }
+    }
+}
+
+/// Whether a path is this file or folder, or inside of it.
+fn is_in(path: &Path, details: &Metadata) -> bool {
+    path.ancestors()
+        .filter_map(|around| fs::symlink_metadata(around).ok())
+        .any(|around| identity(&around) == identity(details))
+}
+
+/// Whether two different names mean the same file, as `a` and `A` do on most Macs. Then the second one
+/// only seems to exist. Two names of a file with hard links are not the same.
+fn is_same_name(old: &Path, new: &Path, details: &Metadata) -> bool {
+    let is_there = fs::symlink_metadata(new).is_ok_and(|new| identity(&new) == identity(details));
+    let Some(folder) = old
+        .parent()
+        .filter(|_| old.parent() == new.parent() && is_there)
+    else {
+        return false;
+    };
+    let Ok(entries) = fs::read_dir(folder) else {
+        return false;
+    };
+    let names = entries
+        .flatten()
+        .filter(|entry| entry.ino() == details.ino());
+    let names: Vec<_> = names.map(|entry| entry.path()).collect();
+    names.len() == 1 && names[0] != new
+}
+
+fn taken_by_beam() -> String {
+    format!("names can't start with {TEMPORARY}, which beam uses itself")
+}
+
+fn not_changed(result: io::Result<()>, place: &Place, problem: String) -> Result<(), FileProblem> {
+    result.map_err(|error| {
+        let error = anyhow!(error).context(problem);
+        FileProblem::NotChanged(explain(&place.mount, &place.root, &error))
+    })
+}
+
+/// Counts the files in a folder until this time, without following links.
+fn count(own: &Own, path: &Path, until: Instant) -> Counted {
+    let mut counted = Counted::default();
+    let mut left = vec![path.to_owned()];
+    while let Some(path) = left.pop() {
+        if Instant::now() >= until {
+            counted.more = true;
+            break;
+        }
+        let Ok(details) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if own.hides(&path, &details) {
+            continue;
+        }
+        if !details.is_dir() {
+            counted.files += 1;
+            counted.size += details.len();
+            continue;
+        }
+        match fs::read_dir(&path) {
+            Ok(entries) => left.extend(entries.flatten().map(|entry| entry.path())),
+            Err(_) => counted.more = true,
+        }
+    }
+    counted
+}
+
+/// Opens a file whose path was checked.
+fn open_real(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        // Never waits for a program at the other end of a pipe.
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
+/// The start of a file, if it is text.
+pub fn start_of(path: &Path) -> io::Result<Option<String>> {
+    let mut start = Vec::new();
+    open_real(path)?
+        .take(START as u64)
+        .read_to_end(&mut start)?;
+    // The last character may be cut.
+    let end = match str::from_utf8(&start) {
+        Err(error) if error.error_len().is_some() => return Ok(None),
+        Err(error) => error.valid_up_to(),
+        Ok(_) => start.len(),
+    };
+    start.truncate(end);
+    Ok(String::from_utf8(start)
+        .ok()
+        .filter(|text| !text.contains('\0')))
+}
+
 /// Whether this is the name of one file or folder, and not a path that leads somewhere else.
-fn is_plain(name: &str) -> bool {
+pub fn is_plain(name: &str) -> bool {
     let first = Path::new(name).components().next();
     !name.contains('/') && matches!(first, Some(Component::Normal(_)))
 }
@@ -540,7 +825,7 @@ fn writable(mount: &Mount) -> Result<(), FileProblem> {
     }
 }
 
-fn is_temporary(name: &[u8]) -> bool {
+pub fn is_temporary(name: &[u8]) -> bool {
     name.starts_with(TEMPORARY.as_bytes())
 }
 
@@ -579,38 +864,48 @@ fn kind(details: &Metadata) -> EntryKind {
     }
 }
 
-fn describe(name: String, details: &Metadata, can_open: bool) -> Entry {
+/// Describes something in a folder. A link can only be opened if what it leads to was checked.
+pub fn describe(path: &Path, details: &Metadata, can_open: bool) -> Entry {
     let modified = details.modified().ok();
     let modified = modified.and_then(|time| time.duration_since(UNIX_EPOCH).ok());
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    let link = details.is_symlink().then(|| Link {
+        target: fs::read_link(path)
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        is_folder: can_open && path.is_dir(),
+    });
     Entry {
-        name,
+        name: name.to_string_lossy().into_owned(),
         kind: kind(details),
         size: details.len(),
         modified: modified.map_or(0, |time| time.as_millis() as i64),
         mode: details.mode() & 0o7777,
         can_open,
         read_only: false,
+        link,
     }
 }
 
 fn describe_mount(own: &Own, mount: Mount) -> Entry {
     let found = mount_root(&mount).and_then(|root| {
         check(own, &root, &root)?;
-        fs::metadata(&root).map_err(|_| FileProblem::FolderGone)
+        let details = fs::metadata(&root).map_err(|_| FileProblem::FolderGone)?;
+        Ok(describe(&root, &details, true))
     });
-    let entry = match found {
-        Ok(details) => describe(mount.name, &details, true),
-        Err(_) => Entry {
-            name: mount.name,
-            kind: EntryKind::Folder,
-            size: 0,
-            modified: 0,
-            mode: 0,
-            can_open: false,
-            read_only: false,
-        },
-    };
+    let entry = found.unwrap_or(Entry {
+        name: String::new(),
+        kind: EntryKind::Folder,
+        size: 0,
+        modified: 0,
+        mode: 0,
+        can_open: false,
+        read_only: false,
+        link: None,
+    });
     Entry {
+        name: mount.name,
         read_only: !mount.writable,
         ..entry
     }
@@ -626,5 +921,45 @@ fn explain(mount: &Mount, root: &Path, error: &anyhow::Error) -> String {
     match root.to_str() {
         None | Some("/") => text,
         Some(root) => text.replace(root, &mount.name),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_another_spelling_of_a_name_is_the_same_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = |name: &str| temp.path().join(name);
+        fs::write(path("a"), "x").unwrap();
+        fs::write(path("b"), "x").unwrap();
+        fs::create_dir(path("dir")).unwrap();
+        let is_same = |old: &str, new: &str| {
+            let details = fs::symlink_metadata(path(old)).unwrap();
+            is_same_name(&path(old), &path(new), &details)
+        };
+        let ignores_case = path("A").exists();
+        assert_eq!(is_same("a", "A"), ignores_case);
+        assert_eq!(is_same("dir", "DIR"), ignores_case);
+        for new in ["a", "b", "B", "new", "dir"] {
+            assert!(!is_same("a", new), "{new}");
+        }
+        fs::hard_link(path("a"), path("twin")).unwrap();
+        for (old, new) in [("a", "twin"), ("a", "TWIN"), ("twin", "A"), ("a", "A")] {
+            assert!(!is_same(old, new), "{new}");
+        }
+        fs::hard_link(path("b"), path("dir/b")).unwrap();
+        assert!(!is_same("b", "dir/b"));
+    }
+
+    #[test]
+    fn counting_stops_in_time() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("a"), "x").unwrap();
+        let count = |until| count(&Own(Vec::new()), temp.path(), until);
+        let all = count(Instant::now() + COUNTING);
+        assert_eq!((all.files, all.size, all.more), (1, 1, false));
+        assert!(count(Instant::now()).more);
     }
 }

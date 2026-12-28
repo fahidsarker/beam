@@ -2,8 +2,9 @@
 //! that the clipboard of this computer isn't touched, and nothing is added to its login items.
 
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::thread::sleep;
@@ -494,6 +495,131 @@ fn stopping_an_upload_leaves_nothing_behind() {
     }
 }
 
+/// Runs a command in a terminal of its own.
+struct Terminal {
+    running: Child,
+    ours: fs::File,
+    /// Kept open, because its settings are gone with the last one that uses it.
+    theirs: fs::File,
+    shown: String,
+}
+
+impl Terminal {
+    fn run(mut command: Command) -> Self {
+        let (mut ours, mut theirs) = (0, 0);
+        let mut size = libc::winsize {
+            ws_row: 20,
+            ws_col: 100,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let none = std::ptr::null_mut;
+        // SAFETY: the two numbers and the size are valid, and the others may be missing.
+        let result =
+            unsafe { libc::openpty(&mut ours, &mut theirs, none(), none().cast(), &raw mut size) };
+        assert_eq!(result, 0);
+        // SAFETY: both were just opened, and nothing else uses them.
+        let [ours, theirs] = [ours, theirs].map(|file| unsafe { fs::File::from_raw_fd(file) });
+        let stdio = || Stdio::from(theirs.try_clone().unwrap());
+        command.stdin(stdio()).stdout(stdio()).stderr(stdio());
+        Self {
+            running: command.spawn().unwrap(),
+            ours,
+            theirs,
+            shown: String::new(),
+        }
+    }
+
+    /// Reads until this was shown.
+    fn shows(&mut self, text: &str) {
+        let start = Instant::now();
+        while !self.shown.contains(text) {
+            assert!(start.elapsed() < Duration::from_secs(10), "{}", self.shown);
+            let mut data = [0; 4096];
+            let count = self.ours.read(&mut data).unwrap();
+            self.shown += &String::from_utf8_lossy(&data[..count]);
+        }
+    }
+
+    fn types(&mut self, text: &str) {
+        self.ours.write_all(text.as_bytes()).unwrap();
+    }
+
+    /// Its settings, without the note that there may be something to read again.
+    fn settings(&self) -> [libc::tcflag_t; 4] {
+        // SAFETY: all of it is numbers, so zeros are valid, and the call fills it in.
+        let settings = unsafe {
+            let mut settings = std::mem::zeroed::<libc::termios>();
+            assert_eq!(libc::tcgetattr(self.theirs.as_raw_fd(), &mut settings), 0);
+            settings
+        };
+        [
+            settings.c_iflag,
+            settings.c_oflag,
+            settings.c_cflag,
+            settings.c_lflag & !libc::PENDIN,
+        ]
+    }
+}
+
+#[test]
+fn a_peer_can_be_browsed_in_a_terminal_that_is_as_before_afterwards() {
+    let temp = tempfile::tempdir().unwrap();
+    let [mut a, mut b] = ["a", "b"].map(|name| Beam::new(temp.path(), name, None));
+    a.run();
+    b.run();
+    pair(&a, &b);
+    let shared = temp.path().join("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::write(shared.join("notes.txt"), "the text in it").unwrap();
+    a.succeeds(&["mount", &format!("files:{}", shared.display())]);
+    a.succeeds(&["serve", "on", "b"]);
+    // `beam` alone has the option after the name.
+    let short = |place: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_beam"));
+        command.env_remove("BEAM_HOME").env_remove("BEAM_CONFIG");
+        command.arg(place).arg("--home").arg(&b.home);
+        command
+    };
+    let error = short("a").stdin(Stdio::null()).output().unwrap().stderr;
+    let error = String::from_utf8(error).unwrap();
+    assert!(error.contains("beam fetch a:"), "{error}");
+
+    for (place, end) in [
+        ("a", "q"),
+        ("a:files", "\x03"),
+        ("a:files/notes.txt", "kill"),
+    ] {
+        let mut terminal = Terminal::run(short(place));
+        terminal.shows("\x1b[?1049h");
+        if place == "a" {
+            terminal.shows("files/");
+            terminal.types("l");
+        }
+        terminal.shows("the text in it");
+        let during = terminal.settings();
+        if end == "kill" {
+            let id = terminal.running.id().to_string();
+            assert!(Command::new("kill").arg(id).status().unwrap().success());
+        } else {
+            terminal.types(end);
+        }
+        terminal.shows("\x1b[?1049l");
+        assert!(terminal.running.wait().unwrap().success());
+        assert!(terminal.shown.contains("\x1b[?25h"), "the cursor is back");
+        let after = terminal.settings();
+        assert_ne!(during, after);
+        let untouched = Terminal::run(Command::new("true"));
+        assert_eq!(after, untouched.settings(), "{end}");
+    }
+
+    // A command wins over a peer with the same name, which `beam browse` still finds.
+    b.succeeds(&["peers", "rename", "a", "status"]);
+    assert!(b.succeeds(&["status"]).contains("Clipboard:"));
+    let error = b.fails(&["browse", "status"]);
+    assert!(error.contains("beam fetch status:"), "{error}");
+}
+
 #[test]
 fn forgetting_the_settings_file_of_a_running_beam_is_explained() {
     let temp = tempfile::tempdir().unwrap();
@@ -539,7 +665,6 @@ fn forgetting_the_settings_file_of_a_running_beam_is_explained() {
 /// On Linux, desktops can run without a screen, and the background program doesn't need systemd.
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;

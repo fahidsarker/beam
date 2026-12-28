@@ -11,9 +11,9 @@ use super::{CallError, Client, Content, Payload, SILENCE, describe};
 use crate::content::pipe::PipeWriter;
 use crate::db::Peer;
 use crate::protocol::*;
-use crate::serving::MAX_LISTING;
+use crate::serving::{MAX_LISTING, START, is_plain};
 
-/// How long a peer may take to list everything in a folder.
+/// How long a peer may take to list, or change, everything in a folder.
 const PREPARING: Duration = Duration::from_secs(5 * 60);
 /// How often to try again without getting any further.
 const TRIES: u32 = 3;
@@ -27,6 +27,7 @@ pub struct Folder {
     pub entries: Vec<Entry>,
     /// Whether there is more.
     pub cut: bool,
+    pub read_only: bool,
 }
 
 /// What [`Client::open_file`] prepared.
@@ -58,21 +59,44 @@ impl Client {
         let (listing, mut content, address) =
             self.ask_files::<Listing>(peer, &request, SILENCE).await?;
         let read = async {
-            let mut lines = Vec::new();
-            while let Some(data) = content.next().await? {
-                lines.extend(data);
-                ensure!(lines.len() <= MAX_LISTING, "its answer is too long");
-            }
+            let lines = read_all(&mut content, MAX_LISTING).await?;
             let lines = lines.split(|byte| *byte == b'\n');
             let lines = lines.filter(|line| !line.is_empty());
             Ok(lines
                 .map(serde_json::from_slice)
-                .collect::<Result<_, _>>()?)
+                .collect::<Result<Vec<Entry>, _>>()?)
         };
+        let mut entries = read.await.map_err(|error| broken(&address, &error))?;
+        // Otherwise the peer could choose where a download goes.
+        entries.retain(|entry| is_plain(&entry.name));
         Ok(Folder {
-            entries: read.await.map_err(|error| broken(&address, &error))?,
+            entries,
             cut: listing.cut,
+            read_only: listing.read_only,
         })
+    }
+
+    /// Counts what is in a file or folder of a peer.
+    pub async fn count_files(&self, peer: &Peer, path: &str) -> Result<Counted, CallError> {
+        let request = FileRequest::Count { path: path.into() };
+        let (counted, _, _) = self.ask_files(peer, &request, SILENCE).await?;
+        Ok(counted)
+    }
+
+    /// The start of a file of a peer, if it is text.
+    pub async fn read_start(&self, peer: &Peer, path: &str) -> Result<Option<String>, CallError> {
+        let request = FileRequest::Start { path: path.into() };
+        let (is_text, mut content, address) =
+            self.ask_files::<bool>(peer, &request, SILENCE).await?;
+        let text = read_all(&mut content, START).await;
+        let text = text.map_err(|error| broken(&address, &error))?;
+        Ok(is_text.then(|| String::from_utf8_lossy(&text).into_owned()))
+    }
+
+    /// Moves, creates or deletes something in a mount.
+    pub async fn change_files(&self, peer: &Peer, change: &FileRequest) -> Result<(), CallError> {
+        let ((), _, _) = self.ask_files(peer, change, PREPARING).await?;
+        Ok(())
     }
 
     /// Prepares the download of a file or folder.
@@ -160,6 +184,15 @@ impl Client {
             .await?;
         Ok(accepted.folder)
     }
+}
+
+async fn read_all(content: &mut Content, limit: usize) -> anyhow::Result<Vec<u8>> {
+    let mut all = Vec::new();
+    while let Some(data) = content.next().await? {
+        all.extend(data);
+        ensure!(all.len() <= limit, "its answer is too long");
+    }
+    Ok(all)
 }
 
 /// The connection broke off while the content of a reply was on its way.
